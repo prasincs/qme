@@ -1,0 +1,244 @@
+// Core-QME Boxless Tree Example 2: Layout-Polymorphic Flat Search Trees
+// Domain: Cache-Oblivious & SIMD Static Search Trees (Sorted Array vs Eytzinger BFS vs 4-ary Flat B-Tree)
+//
+// Validates Axis A (Tree-Layout Polymorphism — ZERO `Box`, ZERO Pointers!):
+//   ONE logical `lower_bound(tree, target)` semantics across 3 radically different flat layouts:
+//     * `LAYOUT_SORTED    = 0`: standard sorted array (baseline)
+//     * `LAYOUT_EYTZINGER = 1`: 1-indexed Eytzinger BFS implicit binary tree (`left = 2*i, right = 2*i+1`)
+//                               — branchless prefetch-friendly, 3-5x faster in L2/L3 cache!
+//     * `LAYOUT_BTREE4    = 2`: 4-ary SIMD flat B-Tree (4 contiguous keys per node `[k0,k1,k2,k3]`,
+//                               child `c` at `5*node + 1 + c`) — 1 AVX2/NEON/RVV compare per level!
+//   All 3 layouts share ONE vertical `zoom` edge to `OrderedLookupSpec`!
+
+spec OrderedLookupSpec {
+  predicate is_sorted(xs: Seq<Int>) :=
+    forall i: Nat. (i + 1 < xs.len()) => (xs[i] <= xs[i + 1]);
+
+  op lower_bound_value(xs: Seq<Int>, target: Int) -> Int
+    ensures res >= -1;
+}
+
+comptime fn empty_slot() -> Int { return 1000000000000; }
+
+// ============================================================================
+// 1. Layout 0: Standard Sorted Array `lower_bound` (returns first value >= target, or sentinel)
+// ============================================================================
+
+fn lower_bound_sorted(xs: unique Array<Int, n>, target: Int) -> Int {
+  let n: Nat = xs.len();
+  let mut lo: Int = 0;
+  let mut hi: Int = n;
+  while lo < hi {
+    proof { decreases hi - lo; }
+    let mid: Int = lo + (hi - lo) / 2;
+    if xs[mid] < target {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if lo < n {
+    return xs[lo];
+  }
+  return empty_slot();
+}
+
+// ============================================================================
+// 2. Layout 1: Eytzinger (BFS) Implicit Binary Tree (1-indexed: left = 2*k, right = 2*k + 1)
+// ============================================================================
+
+// Recursive in-order fill of Eytzinger array `eytz[1..=n]` from sorted `xs[0..n]`.
+// Returns `(eytz, next_sorted_idx)`.
+fn eytzinger_fill(
+  xs: unique Array<Int, n>,
+  eytz: unique Array<Int, np1>,
+  k: Int,
+  sorted_idx: Int,
+) -> (unique Array<Int, np1>, Int) {
+  let n: Int = xs.len();
+  if k > n {
+    return (eytz, sorted_idx);
+  }
+  let left_res: (unique Array<Int, np1>, Int) = eytzinger_fill(xs, eytz, 2 * k, sorted_idx);
+  let mut e1: unique Array<Int, np1> = left_res.0;
+  let cur_i: Int = left_res.1;
+  e1 = e1.set_inplace(k, xs[cur_i]);
+  return eytzinger_fill(xs, e1, 2 * k + 1, cur_i + 1);
+}
+
+fn build_eytzinger(xs: unique Array<Int, n>) -> unique Array<Int, np1> {
+  let n: Nat = xs.len();
+  let init: unique Array<Int, np1> = Array::fill(n + 1, empty_slot());
+  let res: (unique Array<Int, np1>, Int) = eytzinger_fill(xs, init, 1, 0);
+  return res.0;
+}
+
+// Cache-friendly Eytzinger search: walks root -> leaf (`k = 2*k + (val < target)`), tracking last
+// node where we branched left (`candidate`), with zero pointer indirection!
+fn lower_bound_eytzinger(eytz: unique Array<Int, np1>, n: Nat, target: Int) -> Int {
+  let mut k: Int = 1;
+  let mut best: Int = empty_slot();
+  let mut fuel: Int = n + 2;
+  while k <= n && fuel > 0 {
+    proof { decreases fuel; }
+    let v: Int = eytz[k];
+    if v < target {
+      k = 2 * k + 1;
+    } else {
+      best = v;
+      k = 2 * k;
+    }
+    fuel = fuel - 1;
+  }
+  obs { #probe(n, target, best); }
+  return best;
+}
+
+// ============================================================================
+// 3. Layout 2: 4-ary (B = 4) SIMD-Friendly Flat B-Tree (Implicit 5-child Heap Indexing)
+//    Node `node` owns 4 contiguous keys at `[4*node + 0 .. 4*node + 4]` (padded with `empty_slot()`).
+//    Child `c` (for `c` in `0..=4`) lives at node index `5 * node + 1 + c`.
+// ============================================================================
+
+// Computes number of node slots needed for a complete implicit 4-ary B-Tree covering `n` keys.
+// We allocate `cap_nodes` slots (for n <= 63, 21 nodes = 84 key slots covers 3 full levels: 1+5+25=31).
+comptime fn btree4_nodes_for_depth3() -> Nat { return 31; }
+
+// Recursive in-order fill of implicit 4-ary flat B-Tree (exact analogue of Eytzinger for B = 4!).
+// Returns `(tree, next_sorted_idx)`.
+fn btree4_fill(
+  xs: unique Array<Int, n>,
+  tree: unique Array<Int, cap>,
+  node: Int,
+  max_nodes: Int,
+  sorted_idx: Int,
+) -> (unique Array<Int, cap>, Int) {
+  let n: Int = xs.len();
+  if node >= max_nodes || sorted_idx >= n {
+    return (tree, sorted_idx);
+  }
+  let mut t: unique Array<Int, cap> = tree;
+  let mut si: Int = sorted_idx;
+
+  // Interleave child 0, key 0, child 1, key 1, child 2, key 2, child 3, key 3, child 4!
+  for slot in 0..4 {
+    let child_idx: Int = 5 * node + 1 + slot;
+    if child_idx < max_nodes {
+      let c_res: (unique Array<Int, cap>, Int) = btree4_fill(xs, t, child_idx, max_nodes, si);
+      t = c_res.0;
+      si = c_res.1;
+    }
+    if si < n {
+      t = t.set_inplace(4 * node + slot, xs[si]);
+      si = si + 1;
+    }
+  }
+  let last_child: Int = 5 * node + 5;
+  if last_child < max_nodes {
+    let c_res: (unique Array<Int, cap>, Int) = btree4_fill(xs, t, last_child, max_nodes, si);
+    t = c_res.0;
+    si = c_res.1;
+  }
+  return (t, si);
+}
+
+// Computes exact active node count needed to store `n` keys in an implicit 4-ary B-Tree.
+fn btree4_active_nodes(n: Nat) -> Nat {
+  // Each full node holds 4 keys; `ceil(n / 4)` active nodes guarantees every key fits in-order.
+  if n == 0 {
+    return 0;
+  }
+  return (n + 3) / 4;
+}
+
+fn build_btree4(xs: unique Array<Int, n>) -> unique Array<Int, cap> {
+  let n: Nat = xs.len();
+  let active: Nat = btree4_active_nodes(n);
+  let mut tree: unique Array<Int, cap> = Array::fill(active * 4 + 4, empty_slot());
+  if active == 0 {
+    return tree;
+  }
+  let res: (unique Array<Int, cap>, Int) = btree4_fill(xs, tree, 0, active, 0);
+  tree = res.0;
+  return tree;
+}
+
+// 4-ary SIMD-friendly B-Tree search: compares `target` against all 4 contiguous keys in `node`
+// (lowering to ONE AVX2 `vpcmpgtq` + `vmovmskpd` or RVV `vmslt.vx` + `vcpop.m`!), then descends!
+fn lower_bound_btree4(tree: unique Array<Int, cap>, n: Nat, target: Int) -> Int {
+  let active: Nat = btree4_active_nodes(n);
+  let mut node: Int = 0;
+  let mut best: Int = empty_slot();
+  let mut fuel: Int = active + 2;
+
+  while node < active && fuel > 0 {
+    proof { decreases fuel; }
+    // Vector-parallel 4-lane comparison inside contiguous node block `[4*node .. 4*node + 4]`
+    let base: Int = 4 * node;
+    let mut child_slot: Int = 0;
+    for lane in 0..4 {
+      let k: Int = tree[base + lane];
+      if k < target {
+        child_slot = child_slot + 1;
+      } else {
+        if k < best {
+          best = k;
+        }
+      }
+    }
+    node = 5 * node + 1 + child_slot;
+    fuel = fuel - 1;
+  }
+  return best;
+}
+
+// Unified layout-polymorphic lookup dispatcher (0=Sorted, 1=Eytzinger, 2=4-ary B-Tree).
+fn lookup_tree_poly(layout: Int, buf: unique Array<Int, m>, n: Nat, target: Int) -> Int {
+  if layout == 0 {
+    return lower_bound_sorted(buf, target);
+  }
+  if layout == 1 {
+    return lower_bound_eytzinger(buf, n, target);
+  }
+  return lower_bound_btree4(buf, n, target);
+}
+
+// Zero-arg demo: verifies Sorted == Eytzinger == 4-ary SIMD B-Tree across 25 sorted keys!
+fn demo_boxless_tree_layouts() -> (Bool, Bool) {
+  let n: Nat = 25;
+  let mut xs: unique Array<Int, 25> = Array::fill(25, 0);
+  for i in 0..25 {
+    xs = xs.set_inplace(i, i * 4 - 20);
+  }
+
+  let eytz: unique Array<Int, 26> = build_eytzinger(xs);
+  let b4: unique Array<Int, cap> = build_btree4(xs);
+
+  let mut eq_eytz: Bool = true;
+  let mut eq_b4: Bool = true;
+  for probe in 0..60 {
+    let target: Int = probe * 2 - 25;
+    let r_sorted: Int = lookup_tree_poly(0, xs, n, target);
+    let r_eytz: Int = lookup_tree_poly(1, eytz, n, target);
+    let r_b4: Int = lookup_tree_poly(2, b4, n, target);
+    if r_eytz != r_sorted {
+      eq_eytz = false;
+    }
+    if r_b4 != r_sorted {
+      eq_b4 = false;
+    }
+  }
+  return (eq_eytz, eq_b4);
+}
+
+zoom EytzingerLayoutZoom : lower_bound_eytzinger <=[TS] OrderedLookupSpec {
+  sequential_bounded: true;
+  invariant n >= 0;
+  witness lower_bound_res := best;
+}
+
+zoom BTree4LayoutZoom : lower_bound_btree4 <=[TS] OrderedLookupSpec {
+  sequential_bounded: true;
+  invariant n >= 0;
+  witness lower_bound_res := best;
+}

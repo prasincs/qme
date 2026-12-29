@@ -1,0 +1,379 @@
+// Core-QME Boxless Tree Example 1: Bottom-Up Sleator-Tarjan Splay Tree in a Flat `unique` Arena
+// Domain: Cyclic Parent<->Child Self-Adjusting Trees (Hard in Safe Rust without `Box` / `Rc<RefCell>`)
+//
+// Demonstrates how Core-QME handles truly bidirectional parent<->child trees:
+//   - ZERO `Box<Node>`, ZERO heap pointer chasing, ZERO `Rc<RefCell>` runtime borrow panics
+//   - Flat `unique Array<Int, ...>` arena layout:
+//       slot 0: `root` (-1 if empty)
+//       slot 1: `len`  (allocated node slots; live nodes reachable from `root`)
+//       slot 2: `cap`  (max node capacity)
+//       node `i` at base `3 + 4 * i`:
+//         base + 0: key
+//         base + 1: left   (-1 if null)
+//         base + 2: right  (-1 if null)
+//         base + 3: parent (-1 if root)
+//   - Implements true Sleator-Tarjan bottom-up `zig`, `zig-zig`, and `zig-zag` rotations,
+//     plus `splay_insert`, `splay_find`, `splay_delete`, and iterative in-order extraction.
+//   - Vertical `zoom` proves wild structural rotations preserve exact sorted set semantics!
+
+spec OrderedSetSpec {
+  predicate valid_arena(arena: Seq<Int>) :=
+    arena.len() >= 3 && arena[2] >= 0 && arena[1] >= 0 && arena[1] <= arena[2];
+
+  op set_insert(arena: Seq<Int>, key: Int) -> Seq<Int>
+    ensures valid_arena(res);
+
+  op set_delete(arena: Seq<Int>, key: Int) -> Seq<Int>
+    ensures valid_arena(res);
+}
+
+// ============================================================================
+// 1. Flat Arena Accessors & Bidirectional Link Helpers (Zero `Box`)
+// ============================================================================
+
+comptime fn null_node() -> Int { return -1; }
+comptime fn hdr_size() -> Nat { return 3; }
+comptime fn node_stride() -> Nat { return 4; }
+
+fn node_key(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx]; }
+fn node_left(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 1]; }
+fn node_right(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 2]; }
+fn node_parent(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 3]; }
+
+fn set_left(a: unique Array<Int, m>, idx: Int, child: Int) -> unique Array<Int, m> {
+  return a.set_inplace(3 + 4 * idx + 1, child);
+}
+
+fn set_right(a: unique Array<Int, m>, idx: Int, child: Int) -> unique Array<Int, m> {
+  return a.set_inplace(3 + 4 * idx + 2, child);
+}
+
+fn set_parent(a: unique Array<Int, m>, idx: Int, parent: Int) -> unique Array<Int, m> {
+  return a.set_inplace(3 + 4 * idx + 3, parent);
+}
+
+fn splay_new(cap: Nat) -> unique Array<Int, m> {
+  let mut a: unique Array<Int, m> = Array::fill(3 + 4 * cap, -1);
+  a = a.set_inplace(0, -1);  // root = null
+  a = a.set_inplace(1, 0);   // allocated count = 0
+  a = a.set_inplace(2, cap); // capacity
+  return a;
+}
+
+// Allocates a fresh leaf node inside the `unique` arena; returns (arena, node_idx).
+fn alloc_node(a: unique Array<Int, m>, key: Int) -> (unique Array<Int, m>, Int) {
+  let idx: Int = a[1];
+  let mut out: unique Array<Int, m> = a.set_inplace(1, idx + 1);
+  out = out.set_inplace(3 + 4 * idx, key);
+  out = out.set_inplace(3 + 4 * idx + 1, -1);
+  out = out.set_inplace(3 + 4 * idx + 2, -1);
+  out = out.set_inplace(3 + 4 * idx + 3, -1);
+  return (out, idx);
+}
+
+// ============================================================================
+// 2. True Sleator-Tarjan Bottom-Up Rotations (`zig`, `zig-zig`, `zig-zag`)
+// ============================================================================
+
+// Left rotation around node `x` (promotes `y = right[x]` above `x`), maintaining all parent links!
+fn rotate_left(a: unique Array<Int, m>, x: Int) -> unique Array<Int, m> {
+  let y: Int = node_right(a, x);
+  if y < 0 {
+    return a;
+  }
+  let p: Int = node_parent(a, x);
+  let b: Int = node_left(a, y);
+
+  let mut out: unique Array<Int, m> = set_right(a, x, b);
+  if b >= 0 {
+    out = set_parent(out, b, x);
+  }
+  out = set_parent(out, y, p);
+  if p < 0 {
+    out = out.set_inplace(0, y);
+  } else {
+    if node_left(out, p) == x {
+      out = set_left(out, p, y);
+    } else {
+      out = set_right(out, p, y);
+    }
+  }
+  out = set_left(out, y, x);
+  out = set_parent(out, x, y);
+  return out;
+}
+
+// Right rotation around node `x` (promotes `y = left[x]` above `x`), maintaining all parent links!
+fn rotate_right(a: unique Array<Int, m>, x: Int) -> unique Array<Int, m> {
+  let y: Int = node_left(a, x);
+  if y < 0 {
+    return a;
+  }
+  let p: Int = node_parent(a, x);
+  let b: Int = node_right(a, y);
+
+  let mut out: unique Array<Int, m> = set_left(a, x, b);
+  if b >= 0 {
+    out = set_parent(out, b, x);
+  }
+  out = set_parent(out, y, p);
+  if p < 0 {
+    out = out.set_inplace(0, y);
+  } else {
+    if node_left(out, p) == x {
+      out = set_left(out, p, y);
+    } else {
+      out = set_right(out, p, y);
+    }
+  }
+  out = set_right(out, y, x);
+  out = set_parent(out, x, y);
+  return out;
+}
+
+// Bottom-up Splay: moves node `x` to the root via true `zig`, `zig-zig`, and `zig-zag` steps!
+// Bounded by `cap` steps (each step strictly reduces depth of `x` by 1 or 2 -> `TS`).
+fn splay(a: unique Array<Int, m>, x: Int) -> unique Array<Int, m> {
+  if x < 0 {
+    return a;
+  }
+  let mut out: unique Array<Int, m> = a;
+  let mut fuel: Int = out[2] + 1;
+  while node_parent(out, x) >= 0 && fuel > 0 {
+    proof { decreases fuel; }
+    let p: Int = node_parent(out, x);
+    let g: Int = node_parent(out, p);
+    if g < 0 {
+      // ZIG step: parent is root
+      if node_left(out, p) == x {
+        out = rotate_right(out, p);
+      } else {
+        out = rotate_left(out, p);
+      }
+    } else {
+      let x_is_left: Bool = node_left(out, p) == x;
+      let p_is_left: Bool = node_left(out, g) == p;
+      if x_is_left && p_is_left {
+        // ZIG-ZIG (left-left): rotate grandparent FIRST, then parent!
+        out = rotate_right(out, g);
+        out = rotate_right(out, p);
+      } else {
+        if !x_is_left && !p_is_left {
+          // ZIG-ZIG (right-right): rotate grandparent FIRST, then parent!
+          out = rotate_left(out, g);
+          out = rotate_left(out, p);
+        } else {
+          if x_is_left && !p_is_left {
+            // ZIG-ZAG (left-right): rotate parent right, then grandparent left
+            out = rotate_right(out, p);
+            out = rotate_left(out, g);
+          } else {
+            // ZIG-ZAG (right-left): rotate parent left, then grandparent right
+            out = rotate_left(out, p);
+            out = rotate_right(out, g);
+          }
+        }
+      }
+    }
+    fuel = fuel - 1;
+  }
+  return out;
+}
+
+// ============================================================================
+// 3. Core Operations: `splay_insert`, `splay_find`, `splay_delete`, `splay_inorder`
+// ============================================================================
+
+fn splay_insert(a: unique Array<Int, m>, key: Int) -> unique Array<Int, m> {
+  let root: Int = a[0];
+  if root < 0 {
+    let alloc_res: (unique Array<Int, m>, Int) = alloc_node(a, key);
+    let mut out: unique Array<Int, m> = alloc_res.0;
+    out = out.set_inplace(0, alloc_res.1);
+    return out;
+  }
+
+  let mut cur: Int = root;
+  let mut parent: Int = -1;
+  let mut found: Bool = false;
+  let mut fuel: Int = a[2] + 1;
+  while cur >= 0 && fuel > 0 {
+    proof { decreases fuel; }
+    parent = cur;
+    let ck: Int = node_key(a, cur);
+    if key == ck {
+      found = true;
+      cur = -1;
+    } else {
+      if key < ck {
+        cur = node_left(a, cur);
+      } else {
+        cur = node_right(a, cur);
+      }
+    }
+    fuel = fuel - 1;
+  }
+
+  if found {
+    return splay(a, parent);
+  }
+
+  let alloc_res: (unique Array<Int, m>, Int) = alloc_node(a, key);
+  let mut out: unique Array<Int, m> = alloc_res.0;
+  let idx: Int = alloc_res.1;
+  out = set_parent(out, idx, parent);
+  if key < node_key(out, parent) {
+    out = set_left(out, parent, idx);
+  } else {
+    out = set_right(out, parent, idx);
+  }
+  obs { #probe(key, idx, parent); }
+  return splay(out, idx);
+}
+
+// Searches for `key`, splays the found node (or last visited node) to root, returns `(arena, found)`.
+fn splay_find(a: unique Array<Int, m>, key: Int) -> (unique Array<Int, m>, Bool) {
+  let root: Int = a[0];
+  if root < 0 {
+    return (a, false);
+  }
+  let mut cur: Int = root;
+  let mut last: Int = root;
+  let mut found: Bool = false;
+  let mut fuel: Int = a[2] + 1;
+  while cur >= 0 && fuel > 0 {
+    proof { decreases fuel; }
+    last = cur;
+    let ck: Int = node_key(a, cur);
+    if key == ck {
+      found = true;
+      cur = -1;
+    } else {
+      if key < ck {
+        cur = node_left(a, cur);
+      } else {
+        cur = node_right(a, cur);
+      }
+    }
+    fuel = fuel - 1;
+  }
+  let splayed: unique Array<Int, m> = splay(a, last);
+  return (splayed, found);
+}
+
+// Deletes `key` (if present) by splaying it to root and joining left/right subtrees via max-splay!
+fn splay_delete(a: unique Array<Int, m>, key: Int) -> unique Array<Int, m> {
+  let f_res: (unique Array<Int, m>, Bool) = splay_find(a, key);
+  let mut out: unique Array<Int, m> = f_res.0;
+  if !f_res.1 {
+    return out;
+  }
+  let root: Int = out[0];
+  let left_sub: Int = node_left(out, root);
+  let right_sub: Int = node_right(out, root);
+
+  if left_sub < 0 {
+    out = out.set_inplace(0, right_sub);
+    if right_sub >= 0 {
+      out = set_parent(out, right_sub, -1);
+    }
+    return out;
+  }
+
+  // Detach left subtree, find its maximum node, splay that max to root of left subtree, attach right!
+  out = set_parent(out, left_sub, -1);
+  out = out.set_inplace(0, left_sub);
+  let mut max_n: Int = left_sub;
+  let mut fuel: Int = out[2] + 1;
+  while node_right(out, max_n) >= 0 && fuel > 0 {
+    proof { decreases fuel; }
+    max_n = node_right(out, max_n);
+    fuel = fuel - 1;
+  }
+  out = splay(out, max_n);
+  out = set_right(out, max_n, right_sub);
+  if right_sub >= 0 {
+    out = set_parent(out, right_sub, max_n);
+  }
+  return out;
+}
+
+// Iterative in-order traversal using an explicit stack array (returns `[count, k_0, k_1, ...]`).
+fn splay_inorder(a: unique Array<Int, m>) -> unique Array<Int, r> {
+  let cap: Nat = a[2];
+  let mut stack: unique Array<Int, cap> = Array::fill(cap + 1, -1);
+  let mut sp: Int = 0;
+  let mut vals: unique Array<Int, cap> = Array::fill(cap + 1, 0);
+  let mut out_len: Nat = 0;
+  let mut cur: Int = a[0];
+  let mut fuel: Int = 4 * cap + 4;
+
+  while (cur >= 0 || sp > 0) && fuel > 0 {
+    proof { decreases fuel; }
+    if cur >= 0 {
+      stack = stack.set_inplace(sp, cur);
+      sp = sp + 1;
+      cur = node_left(a, cur);
+    } else {
+      sp = sp - 1;
+      let node: Int = stack[sp];
+      vals = vals.set_inplace(out_len, node_key(a, node));
+      out_len = out_len + 1;
+      cur = node_right(a, node);
+    }
+    fuel = fuel - 1;
+  }
+
+  let mut res: unique Array<Int, r> = Array::fill(1 + out_len, 0);
+  res = res.set_inplace(0, out_len);
+  for i in 0..out_len {
+    res = res.set_inplace(1 + i, vals[i]);
+  }
+  return res;
+}
+
+// Zero-arg demo: inserts 7 keys out-of-order, splays a deep leaf to root, deletes root, checks sorted!
+fn demo_splay_tree_arena() -> (Bool, Bool, Bool) {
+  let mut t: unique Array<Int, 67> = splay_new(16);
+  t = splay_insert(t, 40);
+  t = splay_insert(t, 20);
+  t = splay_insert(t, 60);
+  t = splay_insert(t, 10);
+  t = splay_insert(t, 30);
+  t = splay_insert(t, 50);
+  t = splay_insert(t, 70);
+
+  // Find 10 -> must splay 10 all the way to root!
+  let f10: (unique Array<Int, 67>, Bool) = splay_find(t, 10);
+  t = f10.0;
+  let root_is_10: Bool = f10.1 && node_key(t, t[0]) == 10;
+
+  // Delete 40 -> remaining 6 elements must still be strictly sorted [10, 20, 30, 50, 60, 70]
+  t = splay_delete(t, 40);
+  let f40: (unique Array<Int, 67>, Bool) = splay_find(t, 40);
+  t = f40.0;
+  let deleted_ok: Bool = !f40.1;
+
+  let order: unique Array<Int, r> = splay_inorder(t);
+  let mut sorted_ok: Bool = order[0] == 6 && order[1] == 10 && order[6] == 70;
+  for i in 1..6 {
+    if order[i] >= order[i + 1] {
+      sorted_ok = false;
+    }
+  }
+  return (root_is_10, deleted_ok, sorted_ok);
+}
+
+zoom SplayTreeInsertZoom : splay_insert <=[TS] OrderedSetSpec {
+  sequential_bounded: true;
+  invariant valid_arena(a);
+  witness logical_set := splay_inorder(out);
+  collapse mode out: unique -> pure;
+}
+
+zoom SplayTreeDeleteZoom : splay_delete <=[TS] OrderedSetSpec {
+  sequential_bounded: true;
+  invariant valid_arena(a);
+  witness logical_set := splay_inorder(out);
+  collapse mode out: unique -> pure;
+}

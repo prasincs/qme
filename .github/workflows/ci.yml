@@ -70,6 +70,7 @@ jobs:
           cargo test --release -p qme-core --test algorithm_mapping_oracle -- --nocapture
           cargo test --release -p qme-core --test roaring_and_aes_oracle -- --nocapture
           cargo test --release -p qme-core --test carbon_stress_oracles -- --nocapture
+          cargo test --release -p qme-core --test boxless_trees_oracle -- --nocapture
 
   gate2-lean-doppio:
     name: Gate 2 Lean 4 v4.37.0 + Comparator + Pinned Doppio
