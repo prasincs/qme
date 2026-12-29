@@ -166,7 +166,35 @@ impl DebugZoomCollector {
                     }
                     self.walk_expr(value);
                 }
+                Stmt::LetTuple {
+                    bindings,
+                    grade,
+                    mode,
+                    value,
+                    ..
+                } => {
+                    for b in bindings {
+                        if b.name == "_" {
+                            continue;
+                        }
+                        if mode.uniqueness == Uniqueness::Unique {
+                            self.unique_set
+                                .insert(format!("local `{}` ({grade}, {mode})", b.name));
+                            if mode.linearity == Linearity::Many {
+                                self.internal_unique.insert(b.name.clone());
+                            }
+                        }
+                        if mode.linearity == Linearity::Once {
+                            self.once_set.insert(b.name.clone());
+                        }
+                    }
+                    self.walk_expr(value);
+                }
                 Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+                    self.walk_expr(value);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    self.walk_expr(index);
                     self.walk_expr(value);
                 }
                 Stmt::Defer {
@@ -240,9 +268,25 @@ impl DebugZoomCollector {
             Expr::Unary { operand, .. } => {
                 self.walk_expr(operand);
             }
-            Expr::Call { args, .. } | Expr::Tuple(args, _) => {
+            Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
                 for a in args {
                     self.walk_expr(a);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.walk_expr(v);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.walk_expr(scrutinee);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.walk_expr(g);
+                    }
+                    self.walk_expr(&arm.body);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {

@@ -1,11 +1,27 @@
 //! Fail-Closed Tier-1 SMT Proof-Checker Kernel (`crates/qme-smt`, `ADR-007`).
 //!
-//! Unchecked solver `Unsat` verdicts are NEVER trusted. [`kernel::ProofCert`] keeps all
-//! fields strictly private so ONLY [`kernel::verify_resolution_proof`] (alias
-//! [`kernel::verify_certificate`]) can mint [`SmtVerdict::Verified`]. Any malformed,
-//! skipped, or unsound derivation downgrades fail-closed to [`SmtVerdict::Unknown`].
+//! Pure-Rust `oxiz` (`oxiz-sat` + `oxiz-solver` + `oxiz-core` `0.3.4`) is strictly
+//! isolated behind the small trusted proof-checker kernel in [`kernel`].
+//!
+//! Unchecked solver `Unsat` verdicts are NEVER trusted. [`kernel::ProofCert`] and
+//! [`kernel::ArithProofCert`] (alias [`kernel::FarkasCert`]) keep all fields strictly
+//! private so ONLY [`kernel`] verifiers ([`kernel::verify_resolution_proof`],
+//! [`kernel::verify_certificate`], [`kernel::verify_lrat_proof`], and
+//! [`kernel::verify_farkas_certificate`]) can mint [`SmtVerdict::Verified`]. Any missing,
+//! malformed, tampered, or unsound derivation downgrades fail-closed to
+//! [`SmtVerdict::Unknown`] with an explicit rejection reason.
 
 #![forbid(unsafe_code)]
+
+pub mod arith;
+pub mod kernel;
+pub mod solver;
+
+pub use arith::{
+    ArithAtom, ArithOp, ChvatalCut, CounterexampleModel, FarkasObligationProof, FarkasProof,
+    LinearConstraint, LinearExpr, RefinementVc,
+};
+pub use solver::{OXIZ_CRATE_VERSION, OxizSolver, RefinementSolver, SolverConfig, verify_cnf_model};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -16,6 +32,9 @@ pub struct SmtTelemetry {
     pub solver_backend: String,
     pub fuel_used: u64,
     pub trigger_matches: u64,
+    /// Explicit fail-closed rejection reason when downgraded to [`SmtVerdict::Unknown`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_reason: Option<String>,
 }
 
 impl SmtTelemetry {
@@ -24,7 +43,19 @@ impl SmtTelemetry {
             solver_backend: solver_backend.into(),
             fuel_used,
             trigger_matches,
+            rejection_reason: None,
         }
+    }
+
+    /// Attach an explicit fail-closed rejection reason to this telemetry record.
+    pub fn with_rejection_reason(mut self, reason: impl Into<String>) -> Self {
+        self.rejection_reason = Some(reason.into());
+        self
+    }
+
+    /// Read the fail-closed rejection reason, if any.
+    pub fn rejection_reason(&self) -> Option<&str> {
+        self.rejection_reason.as_deref()
     }
 }
 
@@ -125,170 +156,228 @@ pub struct ResolutionProof {
     pub steps: Vec<ResolutionStep>,
 }
 
+/// Single step in an untrusted LRAT (Linear Resolution Asymmetric Tautology) proof stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LratStep {
+    /// Derive clause `clause` with assigned clause ID `id` via RUP hint chain `hints`.
+    Add {
+        id: u64,
+        clause: Clause,
+        hints: Vec<u64>,
+    },
+    /// Delete previously active clause IDs from the proof database.
+    Delete { ids: Vec<u64> },
+}
+
+/// Untrusted candidate LRAT refutation proof emitted by `oxiz-sat` or another SAT solver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LratProof {
+    /// Optional prefix count of original clauses registered with IDs `1..=k`
+    /// (needed when `oxiz-sat` detects early level-0 conflict on a prefix of the CNF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_clause_count: Option<usize>,
+    /// Optional SHA-256 commitment to the full [`CnfFormula`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_formula_sha256: Option<String>,
+    /// Ordered LRAT addition and deletion steps.
+    pub steps: Vec<LratStep>,
+}
+
+impl LratProof {
+    /// Parse standard text-format LRAT proof lines emitted by `oxiz-sat 0.3.4`.
+    pub fn parse_lrat_text(
+        text: &str,
+        original_clause_count: Option<usize>,
+        expected_formula_sha256: Option<String>,
+    ) -> Result<Self, String> {
+        let mut steps = Vec::new();
+        for (line_no, raw_line) in text.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 3 {
+                return Err(format!(
+                    "LRAT line {}: malformed line (too few tokens): `{line}`",
+                    line_no + 1
+                ));
+            }
+            let first_id: u64 = tokens[0].parse().map_err(|e| {
+                format!(
+                    "LRAT line {}: invalid clause id `{}`: {e}",
+                    line_no + 1,
+                    tokens[0]
+                )
+            })?;
+
+            if tokens[1] == "d" {
+                let mut ids = Vec::new();
+                let mut saw_zero = false;
+                for &tok in &tokens[2..] {
+                    let v: i64 = tok.parse().map_err(|e| {
+                        format!(
+                            "LRAT line {}: invalid deletion id `{tok}`: {e}",
+                            line_no + 1
+                        )
+                    })?;
+                    if v == 0 {
+                        saw_zero = true;
+                        break;
+                    }
+                    if v < 0 {
+                        return Err(format!(
+                            "LRAT line {}: negative deletion id `{v}`",
+                            line_no + 1
+                        ));
+                    }
+                    ids.push(v as u64);
+                }
+                if !saw_zero {
+                    return Err(format!(
+                        "LRAT line {}: deletion line missing terminating 0",
+                        line_no + 1
+                    ));
+                }
+                steps.push(LratStep::Delete { ids });
+            } else {
+                if first_id == 0 {
+                    return Err(format!(
+                        "LRAT line {}: addition clause id must be >= 1",
+                        line_no + 1
+                    ));
+                }
+                let mut idx = 1;
+                let mut lits = Vec::new();
+                let mut saw_lit_zero = false;
+                while idx < tokens.len() {
+                    let v: i32 = tokens[idx].parse().map_err(|e| {
+                        format!(
+                            "LRAT line {}: invalid literal `{}`: {e}",
+                            line_no + 1,
+                            tokens[idx]
+                        )
+                    })?;
+                    idx += 1;
+                    if v == 0 {
+                        saw_lit_zero = true;
+                        break;
+                    }
+                    if v == i32::MIN {
+                        return Err(format!(
+                            "LRAT line {}: literal i32::MIN out of range",
+                            line_no + 1
+                        ));
+                    }
+                    let lit = if v > 0 {
+                        Literal::pos(v as u32)
+                    } else {
+                        Literal::neg(v.unsigned_abs())
+                    };
+                    lits.push(lit);
+                }
+                if !saw_lit_zero {
+                    return Err(format!(
+                        "LRAT line {}: addition line missing literal terminator 0",
+                        line_no + 1
+                    ));
+                }
+
+                let mut hints = Vec::new();
+                let mut saw_hint_zero = false;
+                while idx < tokens.len() {
+                    let h: i64 = tokens[idx].parse().map_err(|e| {
+                        format!(
+                            "LRAT line {}: invalid hint `{}`: {e}",
+                            line_no + 1,
+                            tokens[idx]
+                        )
+                    })?;
+                    idx += 1;
+                    if h == 0 {
+                        saw_hint_zero = true;
+                        break;
+                    }
+                    if h < 0 {
+                        return Err(format!(
+                            "LRAT line {}: negative RAT hint `{h}` is not supported by pure RUP kernel",
+                            line_no + 1
+                        ));
+                    }
+                    hints.push(h as u64);
+                }
+                if !saw_hint_zero || idx != tokens.len() {
+                    return Err(format!(
+                        "LRAT line {}: addition line missing hint terminator 0 or has trailing tokens",
+                        line_no + 1
+                    ));
+                }
+                steps.push(LratStep::Add {
+                    id: first_id,
+                    clause: Clause::new(lits),
+                    hints,
+                });
+            }
+        }
+        Ok(Self {
+            original_clause_count,
+            expected_formula_sha256,
+            steps,
+        })
+    }
+}
+
 /// Result returned by the Tier-1 SMT kernel boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtVerdict {
-    /// Mathematically verified proof certificate minted ONLY by [`kernel`].
+    /// Mathematically verified `Unsat` proof certificate minted ONLY by [`kernel`].
     Verified(kernel::ProofCert),
-    /// Satisfying counterexample model falsifying the refinement obligation.
+    /// Independently verified satisfying counterexample model falsifying the obligation.
+    Sat(CounterexampleModel),
+    /// Legacy string-formatted counterexample variant preserved for compatibility.
     Counterexample(String),
     /// Fail-closed fallback whenever proof verification fails, is missing, or hits limits.
     Unknown(SmtTelemetry),
 }
 
-/// Small trusted proof-checker kernel (`ProofCert` is opaque outside this module).
-pub mod kernel {
-    use super::{Clause, CnfFormula, Literal, ResolutionProof, SmtTelemetry, SmtVerdict};
-    use sha2::{Digest, Sha256};
-
-    /// Kernel-verified proof certificate.
-    ///
-    /// All fields are strictly private so external code (including untrusted solver adapters)
-    /// CANNOT fabricate a `ProofCert` without passing [`verify_resolution_proof`].
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct ProofCert {
-        formula_sha256: String,
-        steps_verified: usize,
-        backend: String,
+impl SmtVerdict {
+    /// Returns `true` iff the verdict carries a kernel-verified [`kernel::ProofCert`].
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified(_))
     }
 
-    impl ProofCert {
-        pub fn formula_sha256(&self) -> &str {
-            &self.formula_sha256
-        }
+    /// Returns `true` iff the verdict is a verified `Sat` counterexample model.
+    pub fn is_sat(&self) -> bool {
+        matches!(self, Self::Sat(_) | Self::Counterexample(_))
+    }
 
-        pub fn steps_verified(&self) -> usize {
-            self.steps_verified
-        }
+    /// Returns `true` iff the verdict failed closed to `Unknown`.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown(_))
+    }
 
-        pub fn backend(&self) -> &str {
-            &self.backend
+    /// Borrow the verified [`kernel::ProofCert`] if present.
+    pub fn cert(&self) -> Option<&kernel::ProofCert> {
+        match self {
+            Self::Verified(c) => Some(c),
+            _ => None,
         }
     }
 
-    /// Independently checks a CNF resolution refutation proof step-by-step.
-    ///
-    /// Returns [`SmtVerdict::Verified`] ONLY when:
-    /// 1. Every formula clause contains valid 1-indexed variables (`var > 0`).
-    /// 2. Every step references in-bounds parent clauses (`left_idx`, `right_idx`).
-    /// 3. One parent contains `+pivot_var` and the other contains `-pivot_var`.
-    /// 4. The step's claimed `resolvent` equals the exact canonical resolution of the parents.
-    /// 5. The final derived clause is strictly empty (`[]`, i.e., `False`).
-    ///
-    /// Any discrepancy fails closed to [`SmtVerdict::Unknown`].
-    pub fn verify_resolution_proof(
-        formula: &CnfFormula,
-        proof: &ResolutionProof,
-        telemetry: SmtTelemetry,
-    ) -> SmtVerdict {
-        // Validate formula literals (1-indexed variables only)
-        let mut derived: Vec<Clause> = Vec::with_capacity(formula.clauses.len() + proof.steps.len());
-        for clause in &formula.clauses {
-            if clause.literals.iter().any(|l| l.var == 0) {
-                return SmtVerdict::Unknown(telemetry);
-            }
-            derived.push(clause.canonicalized());
+    /// Borrow the structured [`CounterexampleModel`] if present.
+    pub fn counterexample_model(&self) -> Option<&CounterexampleModel> {
+        match self {
+            Self::Sat(m) => Some(m),
+            _ => None,
         }
-
-        if proof.steps.is_empty() {
-            // Only accept a zero-step refutation if the input formula itself already contains `[]`.
-            if derived.iter().any(Clause::is_empty) {
-                let formula_sha256 = hash_formula(&derived);
-                return SmtVerdict::Verified(ProofCert {
-                    formula_sha256,
-                    steps_verified: 0,
-                    backend: telemetry.solver_backend,
-                });
-            }
-            return SmtVerdict::Unknown(telemetry);
-        }
-
-        for step in &proof.steps {
-            if step.pivot_var == 0 {
-                return SmtVerdict::Unknown(telemetry);
-            }
-            if step.resolvent.literals.iter().any(|l| l.var == 0) {
-                return SmtVerdict::Unknown(telemetry);
-            }
-            let Some(left) = derived.get(step.left_idx) else {
-                return SmtVerdict::Unknown(telemetry);
-            };
-            let Some(right) = derived.get(step.right_idx) else {
-                return SmtVerdict::Unknown(telemetry);
-            };
-
-            let pos = Literal::pos(step.pivot_var);
-            let neg = Literal::neg(step.pivot_var);
-
-            let (left_piv, right_piv) = if left.contains(pos) && right.contains(neg) {
-                (pos, neg)
-            } else if left.contains(neg) && right.contains(pos) {
-                (neg, pos)
-            } else {
-                return SmtVerdict::Unknown(telemetry);
-            };
-
-            let mut expected_lits = Vec::with_capacity(left.literals.len() + right.literals.len());
-            for &lit in &left.literals {
-                if lit != left_piv {
-                    expected_lits.push(lit);
-                }
-            }
-            for &lit in &right.literals {
-                if lit != right_piv {
-                    expected_lits.push(lit);
-                }
-            }
-            let expected = Clause::new(expected_lits);
-            let claimed = step.resolvent.canonicalized();
-
-            if expected != claimed {
-                return SmtVerdict::Unknown(telemetry);
-            }
-            derived.push(expected);
-        }
-
-        // Must derive the empty clause `[]` as the final step.
-        if !derived.last().is_some_and(Clause::is_empty) {
-            return SmtVerdict::Unknown(telemetry);
-        }
-
-        let formula_sha256 = hash_formula(&derived[..formula.clauses.len()]);
-        SmtVerdict::Verified(ProofCert {
-            formula_sha256,
-            steps_verified: proof.steps.len(),
-            backend: telemetry.solver_backend,
-        })
     }
 
-    /// Canonical entrypoint alias matching `PROJECT.md` Interface Contract #3.
-    pub fn verify_certificate(
-        formula: &CnfFormula,
-        proof: &ResolutionProof,
-        telemetry: SmtTelemetry,
-    ) -> SmtVerdict {
-        verify_resolution_proof(formula, proof, telemetry)
-    }
-
-    fn hash_formula(clauses: &[Clause]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update((clauses.len() as u64).to_le_bytes());
-        for clause in clauses {
-            hasher.update(b"[");
-            hasher.update((clause.literals.len() as u64).to_le_bytes());
-            for lit in &clause.literals {
-                hasher.update(lit.var.to_le_bytes());
-                hasher.update([u8::from(lit.negated)]);
-            }
-            hasher.update(b"]");
+    /// Borrow the [`SmtTelemetry`] attached to an [`SmtVerdict::Unknown`] downgrade.
+    pub fn unknown_telemetry(&self) -> Option<&SmtTelemetry> {
+        match self {
+            Self::Unknown(t) => Some(t),
+            _ => None,
         }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        hex
     }
 }
 
@@ -337,6 +426,7 @@ mod tests {
                 assert_eq!(cert.steps_verified(), 2);
                 assert_eq!(cert.backend(), "oxiz-lrat-kernel");
                 assert_eq!(cert.formula_sha256().len(), 64);
+                assert_eq!(cert.kind(), kernel::ProofKind::Resolution);
             }
             other => panic!("expected Verified(ProofCert), got {other:?}"),
         }
@@ -355,10 +445,12 @@ mod tests {
             }],
         };
         let telemetry = SmtTelemetry::new("oxiz-untrusted", 5, 1);
-        assert!(matches!(
-            kernel::verify_resolution_proof(&formula, &tampered, telemetry),
-            SmtVerdict::Unknown(_)
-        ));
+        match kernel::verify_resolution_proof(&formula, &tampered, telemetry) {
+            SmtVerdict::Unknown(t) => {
+                assert!(t.rejection_reason().is_some());
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
     }
 
     #[test]

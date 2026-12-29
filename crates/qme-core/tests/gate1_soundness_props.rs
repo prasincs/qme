@@ -1575,6 +1575,9 @@ fn block_contains_grade0(block: &Block) -> bool {
             Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => return true,
             Stmt::Let {
                 grade, ty, value, ..
+            }
+            | Stmt::LetTuple {
+                grade, ty, value, ..
             } => {
                 if grade.is_erased()
                     || ty.as_ref().is_some_and(|t| t.is_view())
@@ -1585,6 +1588,11 @@ fn block_contains_grade0(block: &Block) -> bool {
             }
             Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
                 if expr_contains_grade0(value) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                if expr_contains_grade0(index) || expr_contains_grade0(value) {
                     return true;
                 }
             }
@@ -1651,8 +1659,19 @@ fn expr_contains_grade0(expr: &Expr) -> bool {
         Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
             expr_contains_grade0(operand)
         }
-        Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::Perform { args, .. } => {
-            args.iter().any(expr_contains_grade0)
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => args.iter().any(expr_contains_grade0),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_grade0(v)),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_contains_grade0(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard.as_ref().is_some_and(expr_contains_grade0)
+                        || expr_contains_grade0(&arm.body)
+                })
         }
         Expr::MethodCall { receiver, args, .. } => {
             expr_contains_grade0(receiver) || args.iter().any(expr_contains_grade0)

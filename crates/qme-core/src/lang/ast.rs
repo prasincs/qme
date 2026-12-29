@@ -32,9 +32,44 @@ pub struct Program {
 pub enum Item {
     Effect(EffectDecl),
     Spec(SpecDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
     Fn(FnDecl),
     Zoom(ZoomDecl),
     ZoomChain(ZoomChainDecl),
+}
+
+/// `struct Point { x: Int, y: Int }`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructField {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// `enum RBTree { Leaf, Node(Int, RBTree, Int, RBTree) }`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    /// Optional per-variant `Prop_0` refinement invariant (`where pred`) per `ADR-018`.
+    #[serde(default)]
+    pub refinement: Option<Expr>,
+    pub span: Span,
 }
 
 /// `effect Yield : LinearOneShot { op yield() -> () }`
@@ -98,15 +133,19 @@ pub struct Param {
     pub name: String,
     pub grade: Grade,
     pub mode: Mode,
+    #[serde(default)]
+    pub is_secret: bool,
     pub ty: TypeExpr,
     pub span: Span,
 }
 
-/// Qualified type expression with optional QTT grade, 3-axis mode, dependent indices, or refinement.
+/// Qualified type expression with optional QTT grade, 3-axis mode, `secret` qualifier, dependent indices, or refinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeExpr {
     pub grade: Grade,
     pub mode: Mode,
+    #[serde(default)]
+    pub is_secret: bool,
     pub kind: TypeKind,
 }
 
@@ -115,6 +154,7 @@ impl TypeExpr {
         Self {
             grade: Grade::Omega,
             mode: Mode::global_shared(),
+            is_secret: false,
             kind: TypeKind::Unit,
         }
     }
@@ -123,6 +163,7 @@ impl TypeExpr {
         Self {
             grade: Grade::Omega,
             mode: Mode::global_shared(),
+            is_secret: false,
             kind: TypeKind::Named {
                 name: name.into(),
                 type_args: Vec::new(),
@@ -239,6 +280,14 @@ pub enum ProofStmt {
     DefEq { lhs: Expr, rhs: Expr, span: Span },
 }
 
+/// Single binding inside a tuple destructuring `let (a, mut b) = expr;`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TupleBinding {
+    pub name: String,
+    pub mutable: bool,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stmt {
     Let {
@@ -246,12 +295,36 @@ pub enum Stmt {
         mutable: bool,
         grade: Grade,
         mode: Mode,
+        #[serde(default)]
+        is_secret: bool,
+        #[serde(default)]
+        is_comptime: bool,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    /// Tuple destructuring binding: `let (a, b) = expr;`
+    LetTuple {
+        bindings: Vec<TupleBinding>,
+        grade: Grade,
+        mode: Mode,
+        #[serde(default)]
+        is_secret: bool,
+        #[serde(default)]
+        is_comptime: bool,
         ty: Option<TypeExpr>,
         value: Expr,
         span: Span,
     },
     Assign {
         name: String,
+        value: Expr,
+        span: Span,
+    },
+    /// In-place array index assignment sugar: `arr[i] = val;` (requires `unique` mode).
+    IndexAssign {
+        target: String,
+        index: Expr,
         value: Expr,
         span: Span,
     },
@@ -371,6 +444,116 @@ impl fmt::Display for UnOp {
     }
 }
 
+/// Pattern inside a `match` arm supporting nested ADTs, tuples, structs, literals, and wildcards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pattern {
+    Wildcard(Span),
+    Unit(Span),
+    Int(i128, Span),
+    Bool(bool, Span),
+    Var(String, Span),
+    Tuple(Vec<Pattern>, Span),
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+        rest: bool,
+        span: Span,
+    },
+    Enum {
+        enum_name: Option<String>,
+        variant: String,
+        fields: Vec<Pattern>,
+        span: Span,
+    },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Wildcard(s)
+            | Self::Unit(s)
+            | Self::Int(_, s)
+            | Self::Bool(_, s)
+            | Self::Var(_, s)
+            | Self::Tuple(_, s)
+            | Self::Struct { span: s, .. }
+            | Self::Enum { span: s, .. } => *s,
+        }
+    }
+}
+
+impl fmt::Display for Pattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wildcard(_) => write!(f, "_"),
+            Self::Unit(_) => write!(f, "()"),
+            Self::Int(n, _) => write!(f, "{n}"),
+            Self::Bool(b, _) => write!(f, "{b}"),
+            Self::Var(v, _) => write!(f, "{v}"),
+            Self::Tuple(pats, _) => {
+                write!(f, "(")?;
+                for (i, p) in pats.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ")")
+            }
+            Self::Struct {
+                name, fields, rest, ..
+            } => {
+                write!(f, "{name} {{ ")?;
+                for (i, (k, p)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {p}")?;
+                }
+                if *rest {
+                    if !fields.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "..")?;
+                }
+                write!(f, " }}")
+            }
+            Self::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                if let Some(en) = enum_name {
+                    write!(f, "{en}::{variant}")?;
+                } else {
+                    write!(f, "{variant}")?;
+                }
+                if !fields.is_empty() {
+                    write!(f, "(")?;
+                    for (i, p) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{p}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Single arm inside a `match` expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Unit(Span),
@@ -410,6 +593,20 @@ pub enum Expr {
         span: Span,
     },
     Tuple(Vec<Expr>, Span),
+    /// Array literal `[e1, e2, e3]`
+    ArrayLit(Vec<Expr>, Span),
+    /// Struct literal `Point { x: 1, y: 2 }`
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    /// Exhaustive/wildcard pattern matching expression `match scrutinee { pat => body, ... }`
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     /// Lexical local region: `region r { ... }` (prevents `local` values escaping without `'a`).
     Region {
         name: String,
@@ -490,6 +687,9 @@ impl Expr {
             | Self::Field { span: s, .. }
             | Self::Index { span: s, .. }
             | Self::Tuple(_, s)
+            | Self::ArrayLit(_, s)
+            | Self::StructLit { span: s, .. }
+            | Self::Match { span: s, .. }
             | Self::Region { span: s, .. }
             | Self::Provide { span: s, .. }
             | Self::Perform { span: s, .. }
@@ -563,6 +763,38 @@ impl fmt::Display for Expr {
                     write!(f, "{e}")?;
                 }
                 write!(f, ")")
+            }
+            Self::ArrayLit(elems, _) => {
+                write!(f, "[")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                write!(f, "]")
+            }
+            Self::StructLit { name, fields, .. } => {
+                write!(f, "{name} {{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, " }}")
+            }
+            Self::Match {
+                scrutinee, arms, ..
+            } => {
+                write!(f, "match {scrutinee} {{ ")?;
+                for (i, arm) in arms.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{} => {}", arm.pattern, arm.body)?;
+                }
+                write!(f, " }}")
             }
             Self::Region { name, .. } => write!(f, "region {name} {{ ... }}"),
             Self::Provide {

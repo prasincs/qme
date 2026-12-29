@@ -1,11 +1,15 @@
-//! Self-contained Pure-Rust HTML5 + Inline SVG M0 Inspection Snapshot (`crates/qme-viz`).
+//! Self-contained Pure-Rust HTML5 + Inline SVG Inspection Snapshot (`crates/qme-viz`).
 //!
-//! Zero external CDNs, zero Node.js/JS build chains, and zero GUI headers (`ADR-008`).
+//! Zero external CDNs, zero Node.js/JS build chains, zero `std::fs`/`std::process`,
+//! and zero native GUI headers (`ADR-008`, `ADR-015`).
 
+use crate::graph::{ModeGraphOptions, build_effect_graph, build_mode_graph};
 use crate::svg::{
     default_effect_tree, default_mode_graph, escape_xml, render_effect_tree_svg,
     render_mode_graph_svg, render_zoom_lattice_svg,
 };
+use qme_core::lang::checker::CheckReport;
+use qme_core::lang::debug_zoom::AutoBadge;
 use qme_core::qtt::Grade;
 use qme_core::zoom::VerifiedZoomChain;
 use std::fmt::Write as _;
@@ -187,118 +191,42 @@ where
     html
 }
 
-use crate::graph::{VizEdge, VizGraph, VizNode};
-use qme_core::effects::ControlFlowLinearity;
-use qme_core::lang::checker::CheckReport;
-use qme_core::lang::debug_zoom::AutoBadge;
-use qme_core::modes::{Linearity, Locality, Uniqueness};
-
 /// Generates a standalone zero-JS HTML5/SVG Grade-0 (`Obs_0`) inspection report for any
-/// checked `.qme` source file, including dynamic Ownership Mode Graph, Effect Tree,
-/// Inferred `Obs_0` Debug Zoom (`ADR-012`), and any opt-in Verified Semantic Zoom lattice.
+/// checked `.qme` source file using default v0.2 `ADR-015` options (collapsing trivial
+/// scalar `SHARED` bindings into a compact summary node with an expandable HTML5 `<details>` toggle).
 pub fn render_qme_report_html(title: &str, source: &str, report: &CheckReport) -> String {
-    let mut mode_nodes = Vec::new();
-    for f in &report.functions {
-        for (idx, (bname, grade, mode)) in f.bindings.iter().enumerate() {
-            let (badge, color) = if mode.linearity == Linearity::Once {
-                ("ONCE", "#f59e0b")
-            } else if mode.uniqueness == Uniqueness::Unique {
-                ("UNIQUE", "#38bdf8")
-            } else if mode.locality == Locality::Local {
-                ("LOCAL", "#a78bfa")
-            } else {
-                ("SHARED", "#64748b")
-            };
-            let id = format!("{}_{idx}_{bname}", f.name);
-            mode_nodes.push(VizNode {
-                id,
-                label: format!("{}::{}", f.name, bname),
-                subtitle: format!("grade={grade} | {mode}"),
-                badge: Some(badge.to_string()),
-                accent: color.to_string(),
-            });
-        }
-    }
-    if mode_nodes.is_empty() {
-        mode_nodes.push(VizNode {
-            id: "empty".to_string(),
-            label: "No runtime bindings in module".to_string(),
-            subtitle: "pure spec or zoom module".to_string(),
-            badge: Some("PURE".to_string()),
-            accent: "#10b981".to_string(),
-        });
-    }
-    let mode_graph = VizGraph::new(
-        "Ownership & 3-Axis Mode Graph (Obs_0 — From Checked .qme)",
-        mode_nodes,
-        Vec::new(),
-    );
+    render_qme_report_html_with_options(title, source, report, ModeGraphOptions::default())
+}
 
-    let mut eff_nodes = Vec::new();
-    let mut eff_edges = Vec::new();
-    for eff in &report.effects {
-        let (badge, color, desc) = match eff.cfl {
-            ControlFlowLinearity::LinearOneShot => (
-                "1-SHOT",
-                "#10b981",
-                "LinearOneShot (1) — preserves unique/once",
-            ),
-            ControlFlowLinearity::AbortiveOneShot => (
-                "DEFER",
-                "#f59e0b",
-                "AbortiveOneShot (0..1) — per-binding defer required",
-            ),
-            ControlFlowLinearity::Multishot => (
-                "MULTI",
-                "#ef4444",
-                "Multishot (0..N) — rejects once/unique/non-omega",
-            ),
-        };
-        eff_nodes.push(VizNode {
-            id: format!("eff_{}", eff.name),
-            label: format!("effect {}", eff.name),
-            subtitle: desc.to_string(),
-            badge: Some(badge.to_string()),
-            accent: color.to_string(),
-        });
-    }
-    for f in &report.functions {
-        if !f.effects.is_empty() {
-            let fid = format!("fn_{}", f.name);
-            eff_nodes.push(VizNode {
-                id: fid.clone(),
-                label: format!("fn {}", f.name),
-                subtitle: format!("declares ! ({})", f.effects.join(" + ")),
-                badge: Some("FN".to_string()),
-                accent: "#38bdf8".to_string(),
-            });
-            for eff in &f.effects {
-                eff_edges.push(VizEdge {
-                    from: fid.clone(),
-                    to: format!("eff_{eff}"),
-                    label: "performs".to_string(),
-                    badge: None,
-                });
-            }
-        }
-    }
-    if eff_nodes.is_empty() {
-        eff_nodes.push(VizNode {
-            id: "pure_eff".to_string(),
-            label: "Pure module (ζ = ∅)".to_string(),
-            subtitle: "Zero algebraic effects declared".to_string(),
-            badge: Some("PURE".to_string()),
-            accent: "#10b981".to_string(),
-        });
-    }
-    let eff_graph = VizGraph::new(
-        "Lexical Effects & Control-Flow Linearity (F°_eff)",
-        eff_nodes,
-        eff_edges,
-    );
+/// Generates a standalone zero-JS HTML5/SVG Grade-0 (`Obs_0`) inspection report with explicit
+/// [`ModeGraphOptions`] (allowing callers/WASM hosts to toggle trivial `SHARED` collapsing).
+pub fn render_qme_report_html_with_options(
+    title: &str,
+    source: &str,
+    report: &CheckReport,
+    options: ModeGraphOptions,
+) -> String {
+    let mode_proj = build_mode_graph(report, options);
+    let eff_graph = build_effect_graph(report);
 
-    let mode_svg = render_mode_graph_svg(&mode_graph);
+    let mode_svg = render_mode_graph_svg(&mode_proj.graph);
     let effect_svg = render_effect_tree_svg(&eff_graph);
+
+    let collapsed_shared_html = if mode_proj.collapsed_shared_count > 0 {
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "<details class=\"shared-toggle\"><summary>Collapsed {} trivial <code>SHARED</code> (aliased, many, global) binding(s) — click to inspect ({} resource-critical node(s) prominently expanded)</summary><ul>",
+            mode_proj.collapsed_shared_count, mode_proj.resource_critical_count
+        );
+        for item in &mode_proj.collapsed_shared_bindings {
+            let _ = writeln!(s, "<li><code>{}</code></li>", escape_xml(item));
+        }
+        s.push_str("</ul></details>");
+        s
+    } else {
+        String::new()
+    };
 
     let mut debug_zoom_html = String::new();
     for dz in &report.debug_zooms {
@@ -402,6 +330,9 @@ pub fn render_qme_report_html(title: &str, source: &str, report: &CheckReport) -
     .dz-card {{ border: 1px solid #334155; border-radius: 8px; padding: 0.9rem; margin-bottom: 0.9rem; background: #0b1220; }}
     .dz-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.8rem; font-size: 0.86rem; }}
     .dz-grid ul {{ margin: 0.35rem 0 0 1.1rem; padding: 0; color: #cbd5e1; }}
+    details.shared-toggle {{ margin-top: 0.85rem; padding: 0.7rem 0.9rem; border: 1px dashed #475569; border-radius: 8px; background: #0b1220; font-size: 0.86rem; color: #cbd5e1; }}
+    details.shared-toggle summary {{ cursor: pointer; color: #94a3b8; font-weight: 600; }}
+    details.shared-toggle ul {{ margin: 0.5rem 0 0 1.1rem; padding: 0; }}
     pre {{ background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 0.9rem; overflow-x: auto; font-family: ui-monospace, Menlo, monospace; font-size: 0.83rem; color: #e2e8f0; }}
     svg {{ max-width: 100%; height: auto; display: block; margin: 0.5rem auto 0 auto; }}
   </style>
@@ -413,12 +344,13 @@ pub fn render_qme_report_html(title: &str, source: &str, report: &CheckReport) -
       <p class="meta">
         {status_pill}
         <span class="pill pill-ok">PURE RUST</span>
+        <span class="pill pill-ok">VIZ v0.2 (ADR-015)</span>
         <span class="pill pill-warn">AUTO DEBUG ZOOM = Obs_0 (UNPROVEN)</span>
       </p>
     </header>
     <section><h2>1. Diagnostics</h2>{diag_html}</section>
     <section><h2>2. Inferred Debug Zoom (Obs_0 — Zero Boilerplate)</h2>{debug_zoom_html}</section>
-    <section><h2>3. Ownership &amp; 3-Axis Mode Graph</h2>{mode_svg}</section>
+    <section><h2>3. Ownership &amp; 3-Axis Mode Graph</h2>{mode_svg}{collapsed_shared_html}</section>
     <section><h2>4. Lexical Effect &amp; Control-Flow Linearity Tree</h2>{effect_svg}</section>
     <section><h2>5. Opt-In Verified Semantic Zoom (Prop_0)</h2>{zoom_section}</section>
     <section><h2>6. Checked Source</h2><pre>{source_esc}</pre></section>
@@ -464,6 +396,18 @@ mod tests {
         let html = render_qme_report_html("demo.qme", src, &report);
         assert!(html.contains("AUTO [TS"));
         assert!(html.contains("Inferred Debug Zoom"));
+        assert!(html.contains("OBS_0"));
+        assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn renders_zero_js_expandable_details_for_collapsed_shared_bindings() {
+        let src = "fn add3(a: Int, b: Int, c: Int, buf: 1 unique Array<Int>) -> Int { let _u = buf; return a + b + c; }";
+        let report = check_source(src);
+        let html = render_qme_report_html("add3.qme", src, &report);
+        assert!(html.contains("details class=\"shared-toggle\""));
+        assert!(html.contains("SHARED x3"));
+        assert!(html.contains("add3::buf"));
         assert!(!html.contains("<script"));
     }
 }

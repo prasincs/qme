@@ -1,4 +1,6 @@
 //! Deterministic pure-Rust SVG emitters for Core-QME Grade-0 (`Obs_0`) projections.
+//!
+//! Strictly pure-Rust and WASM-compatible: ZERO `std::fs`, `std::process`, or native GUI dependencies.
 
 use crate::graph::{VizEdge, VizGraph, VizNode};
 use qme_core::zoom::{LivenessBadge, VerifiedZoomEdge};
@@ -19,6 +21,20 @@ pub fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = collected
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{trimmed}…")
+    } else {
+        collected
+    }
 }
 
 /// Default M0 Ownership & 3-Axis OxCaml Mode Graph showcasing `unique`/`aliased`, `once`/`many`, `local`/`global`.
@@ -100,7 +116,12 @@ pub fn default_effect_tree() -> VizGraph {
         vec![
             VizEdge::new("sched", "cancel", "row split: Yield ⊙ Cancel", None),
             VizEdge::new("cancel", "probe", "Grade-0 read-only inspect", None),
-            VizEdge::new("sched", "choice", "static E-CFL guard", Some("REJECT once/unique".to_string())),
+            VizEdge::new(
+                "sched",
+                "choice",
+                "static E-CFL guard",
+                Some("REJECT once/unique".to_string()),
+            ),
         ],
     )
 }
@@ -135,11 +156,11 @@ fn render_box_graph_svg(graph: &VizGraph, width: usize, height: usize, id_prefix
     </marker>
   </defs>
   <rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="24" y="34" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700">{}</text>"##,
-        escape_xml(&graph.title)
+  <text x="24" y="34" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">{}</text>"##,
+        escape_xml(&truncate_chars(&graph.title, 96))
     );
 
-    // Deterministic 2x2 grid placement for clean readability with zero external layout deps.
+    // Deterministic 2-column grid placement for clean readability with zero external layout deps.
     let cols = 2usize;
     let box_w = 370usize;
     let box_h = 84usize;
@@ -183,36 +204,50 @@ fn render_box_graph_svg(graph: &VizGraph, width: usize, height: usize, id_prefix
                 mid_x.saturating_sub(110),
                 mid_y.saturating_sub(13),
                 mid_y + 1,
-                escape_xml(&label_text)
+                escape_xml(&truncate_chars(&label_text, 34))
             );
         }
     }
 
-    // Draw nodes
+    // Draw nodes (resource-critical nodes use solid borders; collapsed SHARED summary uses dashed)
     for node in &graph.nodes {
         if let Some(&(x, y, w, h)) = centers.get(node.id.as_str()) {
+            let (fill, dash_attr) = if node.is_summary {
+                ("#0b1220", r#" stroke-dasharray="6 4""#)
+            } else {
+                ("#1e293b", "")
+            };
+            let badge_w = node
+                .badge
+                .as_ref()
+                .map_or(0, |b| (b.chars().count() * 7 + 16).clamp(62, 128));
+            let label_max_chars = if badge_w > 0 {
+                (w.saturating_sub(badge_w + 32) / 8).max(16)
+            } else {
+                42
+            };
             let _ = writeln!(
                 svg,
-                r##"  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="#1e293b" stroke="{}" stroke-width="2"/>
-  <text x="{}" y="{}" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">{}</text>
-  <text x="{}" y="{}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">{}</text>"##,
+                r##"  <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" fill="{fill}" stroke="{}" stroke-width="2"{dash_attr}/>
+  <text x="{}" y="{}" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">{}</text>
+  <text x="{}" y="{}" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">{}</text>"##,
                 escape_xml(&node.accent),
                 x + 14,
                 y + 32,
-                escape_xml(&node.label),
+                escape_xml(&truncate_chars(&node.label, label_max_chars)),
                 x + 14,
                 y + 58,
-                escape_xml(&node.subtitle)
+                escape_xml(&truncate_chars(&node.subtitle, 52))
             );
             if let Some(badge) = &node.badge {
-                let bx = x + w - 78;
+                let bx = x + w - badge_w - 12;
                 let by = y + 12;
                 let _ = writeln!(
                     svg,
-                    r##"  <rect x="{bx}" y="{by}" width="66" height="20" rx="5" fill="{}"/>
+                    r##"  <rect x="{bx}" y="{by}" width="{badge_w}" height="20" rx="5" fill="{}"/>
   <text x="{}" y="{}" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">{}</text>"##,
                     escape_xml(&node.accent),
-                    bx + 33,
+                    bx + badge_w / 2,
                     by + 14,
                     escape_xml(badge)
                 );
@@ -364,5 +399,24 @@ mod tests {
             .expect("canonical chain");
         let z1 = render_zoom_lattice_svg(chain.edges());
         assert!(z1.contains("LIVE") && z1.contains("TS") && z1.contains("witness"));
+    }
+
+    #[test]
+    fn summary_nodes_render_with_dashed_border_and_dynamic_badge_pill() {
+        let g = VizGraph::new(
+            "Summary Test",
+            vec![VizNode::collapsed_summary(
+                "shared_summary",
+                "12 trivial SHARED binding(s) collapsed",
+                "f::a, f::b, f::c, +9 more",
+                "SHARED x12",
+                "#64748b",
+                vec!["f::a".to_string()],
+            )],
+            Vec::new(),
+        );
+        let svg = render_mode_graph_svg(&g);
+        assert!(svg.contains(r#"stroke-dasharray="6 4""#));
+        assert!(svg.contains("SHARED x12"));
     }
 }

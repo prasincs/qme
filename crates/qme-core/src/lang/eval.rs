@@ -4,7 +4,7 @@
 //! `defeq(...)`, and `while ... decreases` clause with unit `()` / erased form prior to MIR
 //! lowering, and evaluates pure zero-argument functions to verify operational equivalence.
 
-use crate::lang::ast::{BinOp, Block, Expr, FnDecl, Item, Program, Stmt, UnOp};
+use crate::lang::ast::{BinOp, Block, Expr, FnDecl, Item, MatchArm, Pattern, Program, Stmt, UnOp};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -16,6 +16,15 @@ pub enum EvalValue {
     Bool(bool),
     Tuple(Vec<EvalValue>),
     Array(Vec<EvalValue>),
+    Struct {
+        name: String,
+        fields: BTreeMap<String, EvalValue>,
+    },
+    Enum {
+        enum_name: String,
+        variant: String,
+        fields: Vec<EvalValue>,
+    },
 }
 
 impl fmt::Display for EvalValue {
@@ -43,6 +52,34 @@ impl fmt::Display for EvalValue {
                     write!(f, "{e}")?;
                 }
                 write!(f, "]")
+            }
+            Self::Struct { name, fields } => {
+                write!(f, "{name} {{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, " }}")
+            }
+            Self::Enum {
+                enum_name,
+                variant,
+                fields,
+            } => {
+                write!(f, "{enum_name}::{variant}")?;
+                if !fields.is_empty() {
+                    write!(f, "(")?;
+                    for (i, e) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{e}")?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
             }
         }
     }
@@ -78,6 +115,8 @@ fn erase_block(block: &Block) -> Block {
                 mutable,
                 grade,
                 mode,
+                is_secret,
+                is_comptime,
                 ty,
                 value,
                 span,
@@ -90,6 +129,33 @@ fn erase_block(block: &Block) -> Block {
                         mutable: *mutable,
                         grade: *grade,
                         mode: *mode,
+                        is_secret: *is_secret,
+                        is_comptime: *is_comptime,
+                        ty: ty.clone(),
+                        value: erase_expr(value),
+                        span: *span,
+                    });
+                }
+            }
+            Stmt::LetTuple {
+                bindings,
+                grade,
+                mode,
+                is_secret,
+                is_comptime,
+                ty,
+                value,
+                span,
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(|t| t.is_view()) {
+                    // Grade-0 / Obs_0 binding erases completely
+                } else {
+                    stmts.push(Stmt::LetTuple {
+                        bindings: bindings.clone(),
+                        grade: *grade,
+                        mode: *mode,
+                        is_secret: *is_secret,
+                        is_comptime: *is_comptime,
                         ty: ty.clone(),
                         value: erase_expr(value),
                         span: *span,
@@ -98,6 +164,17 @@ fn erase_block(block: &Block) -> Block {
             }
             Stmt::Assign { name, value, span } => stmts.push(Stmt::Assign {
                 name: name.clone(),
+                value: erase_expr(value),
+                span: *span,
+            }),
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                span,
+            } => stmts.push(Stmt::IndexAssign {
+                target: target.clone(),
+                index: erase_expr(index),
                 value: erase_expr(value),
                 span: *span,
             }),
@@ -216,6 +293,34 @@ fn erase_expr(expr: &Expr) -> Expr {
             span: *span,
         },
         Expr::Tuple(elems, span) => Expr::Tuple(elems.iter().map(erase_expr).collect(), *span),
+        Expr::ArrayLit(elems, span) => {
+            Expr::ArrayLit(elems.iter().map(erase_expr).collect(), *span)
+        }
+        Expr::StructLit { name, fields, span } => Expr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), erase_expr(v)))
+                .collect(),
+            span: *span,
+        },
+        Expr::Match {
+            scrutinee,
+            arms,
+            span,
+        } => Expr::Match {
+            scrutinee: Box::new(erase_expr(scrutinee)),
+            arms: arms
+                .iter()
+                .map(|arm| MatchArm {
+                    pattern: arm.pattern.clone(),
+                    guard: arm.guard.as_ref().map(erase_expr),
+                    body: erase_expr(&arm.body),
+                    span: arm.span,
+                })
+                .collect(),
+            span: *span,
+        },
         Expr::Region { name, body, span } => Expr::Region {
             name: name.clone(),
             body: erase_block(body),
@@ -296,8 +401,31 @@ fn pretty_block(block: &Block, indent: usize, out: &mut String) {
                 let mut_kw = if *mutable { "mut " } else { "" };
                 let _ = writeln!(out, "{pad}let {mut_kw}{name} = {value};");
             }
+            Stmt::LetTuple {
+                bindings, value, ..
+            } => {
+                let names: Vec<String> = bindings
+                    .iter()
+                    .map(|b| {
+                        if b.mutable {
+                            format!("mut {}", b.name)
+                        } else {
+                            b.name.clone()
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "{pad}let ({}) = {value};", names.join(", "));
+            }
             Stmt::Assign { name, value, .. } => {
                 let _ = writeln!(out, "{pad}{name} = {value};");
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let _ = writeln!(out, "{pad}{target}[{index}] = {value};");
             }
             Stmt::Return { value, .. } => {
                 let _ = writeln!(out, "{pad}return {value};");
@@ -432,14 +560,33 @@ fn eval_fn_with_args(
         env.insert(param.name.clone(), val);
     }
     let mut fuel = 5_000_000usize;
-    match eval_block(&f.body, &mut env, fns, &mut fuel)? {
-        Control::Return(v) | Control::Value(v) => Ok(v),
+    match eval_block(&f.body, &mut env, fns, &mut fuel) {
+        Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+        Err(EvalErr::Error(msg)) => Err(msg),
     }
 }
 
-enum Control {
-    Value(EvalValue),
+/// Evaluates a pure expression against a constant environment (used by `comptime.rs`).
+pub(crate) fn eval_expr_in_env(
+    expr: &Expr,
+    env: &BTreeMap<String, EvalValue>,
+    fns: &BTreeMap<String, FnDecl>,
+) -> Result<EvalValue, String> {
+    let mut local_env = env.clone();
+    let mut fuel = 1_000_000usize;
+    match eval_expr(expr, &mut local_env, fns, &mut fuel) {
+        Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+        Err(EvalErr::Error(msg)) => Err(msg),
+    }
+}
+
+enum EvalErr {
     Return(EvalValue),
+    Error(String),
+}
+
+fn eval_err(msg: impl Into<String>) -> EvalErr {
+    EvalErr::Error(msg.into())
 }
 
 fn eval_block(
@@ -447,10 +594,10 @@ fn eval_block(
     env: &mut BTreeMap<String, EvalValue>,
     fns: &BTreeMap<String, FnDecl>,
     fuel: &mut usize,
-) -> Result<Control, String> {
+) -> Result<EvalValue, EvalErr> {
     for stmt in &block.stmts {
         if *fuel == 0 {
-            return Err("pure evaluator exceeded step fuel (50,000 steps)".to_string());
+            return Err(eval_err("pure evaluator exceeded step fuel"));
         }
         *fuel -= 1;
         match stmt {
@@ -468,12 +615,76 @@ fn eval_block(
                 let v = eval_expr(value, env, fns, fuel)?;
                 env.insert(name.clone(), v);
             }
+            Stmt::LetTuple {
+                bindings,
+                grade,
+                ty,
+                value,
+                ..
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(|t| t.is_view()) {
+                    continue;
+                }
+                let v = eval_expr(value, env, fns, fuel)?;
+                let EvalValue::Tuple(elems) = v else {
+                    return Err(eval_err(format!(
+                        "tuple destructuring expected Tuple, got {v}"
+                    )));
+                };
+                if elems.len() != bindings.len() {
+                    return Err(eval_err(format!(
+                        "tuple destructuring arity mismatch: expected {} element(s), got {}",
+                        bindings.len(),
+                        elems.len()
+                    )));
+                }
+                for (b, elem) in bindings.iter().zip(elems) {
+                    if b.name != "_" {
+                        env.insert(b.name.clone(), elem);
+                    }
+                }
+            }
             Stmt::Assign { name, value, .. } => {
                 let v = eval_expr(value, env, fns, fuel)?;
                 env.insert(name.clone(), v);
             }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let idx = match eval_expr(index, env, fns, fuel)? {
+                    EvalValue::Int(n) if n >= 0 => n as usize,
+                    other => {
+                        return Err(eval_err(format!(
+                            "index assignment expected Int >= 0, got {other}"
+                        )));
+                    }
+                };
+                let val = eval_expr(value, env, fns, fuel)?;
+                let slot_ref = env.get_mut(target).ok_or_else(|| {
+                    eval_err(format!("unbound variable `{target}` in index assignment"))
+                })?;
+                match slot_ref {
+                    EvalValue::Array(elems) => {
+                        let len = elems.len();
+                        let slot = elems.get_mut(idx).ok_or_else(|| {
+                            eval_err(format!(
+                                "index assignment `{target}[{idx}]` out of bounds (len {len})"
+                            ))
+                        })?;
+                        *slot = val;
+                    }
+                    other => {
+                        return Err(eval_err(format!(
+                            "cannot index-assign into `{target}` of value `{other}`"
+                        )));
+                    }
+                }
+            }
             Stmt::Return { value, .. } => {
-                return Ok(Control::Return(eval_expr(value, env, fns, fuel)?));
+                return Err(EvalErr::Return(eval_expr(value, env, fns, fuel)?));
             }
             Stmt::For {
                 var,
@@ -485,22 +696,28 @@ fn eval_block(
             } => {
                 let s = match eval_expr(start, env, fns, fuel)? {
                     EvalValue::Int(n) => n,
-                    other => return Err(format!("`for` range start expected Int, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "`for` range start expected Int, got {other}"
+                        )));
+                    }
                 };
                 let e = match eval_expr(end, env, fns, fuel)? {
                     EvalValue::Int(n) => n,
-                    other => return Err(format!("`for` range end expected Int, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "`for` range end expected Int, got {other}"
+                        )));
+                    }
                 };
                 let prev = env.get(var).cloned();
                 let mut cur = s;
                 while if *inclusive { cur <= e } else { cur < e } {
                     env.insert(var.clone(), EvalValue::Int(cur));
-                    if let Control::Return(v) = eval_block(body, env, fns, fuel)? {
-                        return Ok(Control::Return(v));
-                    }
+                    eval_block(body, env, fns, fuel)?;
                     cur = cur
                         .checked_add(1)
-                        .ok_or_else(|| "integer overflow in `for` loop".to_string())?;
+                        .ok_or_else(|| eval_err("integer overflow in `for` loop"))?;
                 }
                 match prev {
                     Some(old) => {
@@ -514,11 +731,13 @@ fn eval_block(
             Stmt::While { cond, body, .. } => {
                 while match eval_expr(cond, env, fns, fuel)? {
                     EvalValue::Bool(b) => b,
-                    other => return Err(format!("`while` condition expected Bool, got {other}")),
-                } {
-                    if let Control::Return(v) = eval_block(body, env, fns, fuel)? {
-                        return Ok(Control::Return(v));
+                    other => {
+                        return Err(eval_err(format!(
+                            "`while` condition expected Bool, got {other}"
+                        )));
                     }
+                } {
+                    eval_block(body, env, fns, fuel)?;
                 }
             }
             Stmt::If {
@@ -529,25 +748,23 @@ fn eval_block(
             } => {
                 let b = match eval_expr(cond, env, fns, fuel)? {
                     EvalValue::Bool(b) => b,
-                    other => return Err(format!("`if` condition expected Bool, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "`if` condition expected Bool, got {other}"
+                        )));
+                    }
                 };
                 if b {
-                    if let Control::Return(v) = eval_block(then_block, env, fns, fuel)? {
-                        return Ok(Control::Return(v));
-                    }
-                } else if let Some(eb) = else_block
-                    && let Control::Return(v) = eval_block(eb, env, fns, fuel)?
-                {
-                    return Ok(Control::Return(v));
+                    eval_block(then_block, env, fns, fuel)?;
+                } else if let Some(eb) = else_block {
+                    eval_block(eb, env, fns, fuel)?;
                 }
             }
             Stmt::Defer { body, .. } => {
-                if let Control::Return(v) = eval_block(body, env, fns, fuel)? {
-                    return Ok(Control::Return(v));
-                }
+                eval_block(body, env, fns, fuel)?;
             }
             Stmt::Loop { .. } => {
-                return Err("cannot pure-eval unbounded `loop`".to_string());
+                return Err(eval_err("cannot pure-eval unbounded `loop`"));
             }
             Stmt::Expr { expr, .. } => {
                 let _ = eval_expr(expr, env, fns, fuel)?;
@@ -555,9 +772,9 @@ fn eval_block(
         }
     }
     if let Some(tail) = &block.tail_expr {
-        Ok(Control::Value(eval_expr(tail, env, fns, fuel)?))
+        eval_expr(tail, env, fns, fuel)
     } else {
-        Ok(Control::Value(EvalValue::Unit))
+        Ok(EvalValue::Unit)
     }
 }
 
@@ -566,9 +783,9 @@ fn eval_expr(
     env: &mut BTreeMap<String, EvalValue>,
     fns: &BTreeMap<String, FnDecl>,
     fuel: &mut usize,
-) -> Result<EvalValue, String> {
+) -> Result<EvalValue, EvalErr> {
     if *fuel == 0 {
-        return Err("pure evaluator exceeded step fuel".to_string());
+        return Err(eval_err("pure evaluator exceeded step fuel"));
     }
     *fuel -= 1;
     match expr {
@@ -577,23 +794,34 @@ fn eval_expr(
         }
         Expr::Int(n, _) => Ok(EvalValue::Int(*n)),
         Expr::Bool(b, _) => Ok(EvalValue::Bool(*b)),
-        Expr::Var(name, _) => env
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("unbound variable `{name}` during pure eval")),
+        Expr::Var(name, _) => {
+            if let Some(v) = env.get(name) {
+                Ok(v.clone())
+            } else if let Some((enum_name, variant)) = name.rsplit_once("::") {
+                Ok(EvalValue::Enum {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    fields: Vec::new(),
+                })
+            } else {
+                Err(eval_err(format!("unbound variable `{name}` during pure eval")))
+            }
+        }
         Expr::Unary { op, operand, .. } => match (op, eval_expr(operand, env, fns, fuel)?) {
             (UnOp::Not, EvalValue::Bool(b)) => Ok(EvalValue::Bool(!b)),
             (UnOp::Neg, EvalValue::Int(n)) => n
                 .checked_neg()
                 .map(EvalValue::Int)
-                .ok_or_else(|| "integer overflow in unary `-`".to_string()),
-            (op, val) => Err(format!("invalid unary `{op}` on `{val}`")),
+                .ok_or_else(|| eval_err("integer overflow in unary `-`")),
+            (op, val) => Err(eval_err(format!("invalid unary `{op}` on `{val}`"))),
         },
         Expr::Binary { op, lhs, rhs, .. } => {
             if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
                 let l = match eval_expr(lhs, env, fns, fuel)? {
                     EvalValue::Bool(b) => b,
-                    other => return Err(format!("invalid binary `{op}` lhs `{other}`")),
+                    other => {
+                        return Err(eval_err(format!("invalid binary `{op}` lhs `{other}`")));
+                    }
                 };
                 return match op {
                     BinOp::And => {
@@ -602,7 +830,7 @@ fn eval_expr(
                         } else {
                             match eval_expr(rhs, env, fns, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
-                                other => Err(format!("invalid binary `&&` rhs `{other}`")),
+                                other => Err(eval_err(format!("invalid binary `&&` rhs `{other}`"))),
                             }
                         }
                     }
@@ -612,7 +840,7 @@ fn eval_expr(
                         } else {
                             match eval_expr(rhs, env, fns, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
-                                other => Err(format!("invalid binary `||` rhs `{other}`")),
+                                other => Err(eval_err(format!("invalid binary `||` rhs `{other}`"))),
                             }
                         }
                     }
@@ -622,7 +850,7 @@ fn eval_expr(
                         } else {
                             match eval_expr(rhs, env, fns, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
-                                other => Err(format!("invalid binary `=>` rhs `{other}`")),
+                                other => Err(eval_err(format!("invalid binary `=>` rhs `{other}`"))),
                             }
                         }
                     }
@@ -635,15 +863,15 @@ fn eval_expr(
                 (BinOp::Add, EvalValue::Int(a), EvalValue::Int(b)) => a
                     .checked_add(b)
                     .map(EvalValue::Int)
-                    .ok_or_else(|| "integer overflow in `+`".to_string()),
+                    .ok_or_else(|| eval_err("integer overflow in `+`")),
                 (BinOp::Sub, EvalValue::Int(a), EvalValue::Int(b)) => a
                     .checked_sub(b)
                     .map(EvalValue::Int)
-                    .ok_or_else(|| "integer overflow in `-`".to_string()),
+                    .ok_or_else(|| eval_err("integer overflow in `-`")),
                 (BinOp::Mul, EvalValue::Int(a), EvalValue::Int(b)) => a
                     .checked_mul(b)
                     .map(EvalValue::Int)
-                    .ok_or_else(|| "integer overflow in `*`".to_string()),
+                    .ok_or_else(|| eval_err("integer overflow in `*`")),
                 (BinOp::Div, EvalValue::Int(a), EvalValue::Int(b)) if b != 0 => {
                     Ok(EvalValue::Int(a / b))
                 }
@@ -655,17 +883,17 @@ fn eval_expr(
                 (BinOp::BitXor, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Int(a ^ b)),
                 (BinOp::Shl, EvalValue::Int(a), EvalValue::Int(b)) => {
                     let shift = u32::try_from(b)
-                        .map_err(|_| format!("invalid negative/huge shift `{b}` in `<<`"))?;
+                        .map_err(|_| eval_err(format!("invalid negative/huge shift `{b}` in `<<`")))?;
                     a.checked_shl(shift)
                         .map(EvalValue::Int)
-                        .ok_or_else(|| format!("shift overflow `{a} << {shift}`"))
+                        .ok_or_else(|| eval_err(format!("shift overflow `{a} << {shift}`")))
                 }
                 (BinOp::Shr, EvalValue::Int(a), EvalValue::Int(b)) => {
                     let shift = u32::try_from(b)
-                        .map_err(|_| format!("invalid negative/huge shift `{b}` in `>>`"))?;
+                        .map_err(|_| eval_err(format!("invalid negative/huge shift `{b}` in `>>`")))?;
                     a.checked_shr(shift)
                         .map(EvalValue::Int)
-                        .ok_or_else(|| format!("shift overflow `{a} >> {shift}`"))
+                        .ok_or_else(|| eval_err(format!("shift overflow `{a} >> {shift}`")))
                 }
                 (BinOp::Lt, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a < b)),
                 (BinOp::Le, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a <= b)),
@@ -673,14 +901,18 @@ fn eval_expr(
                 (BinOp::Ge, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a >= b)),
                 (BinOp::Eq, a, b) => Ok(EvalValue::Bool(a == b)),
                 (BinOp::Ne, a, b) => Ok(EvalValue::Bool(a != b)),
-                (op, a, b) => Err(format!("invalid binary `{op}` on `{a}` and `{b}`")),
+                (op, a, b) => Err(eval_err(format!("invalid binary `{op}` on `{a}` and `{b}`"))),
             }
         }
         Expr::Call { callee, args, .. } => {
             if callee == "Array::fill" && args.len() == 2 {
                 let len = match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Int(n) if (0..=100_000).contains(&n) => n as usize,
-                    other => return Err(format!("Array::fill expected non-negative length, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "Array::fill expected non-negative length, got {other}"
+                        )));
+                    }
                 };
                 let init = eval_expr(&args[1], env, fns, fuel)?;
                 return Ok(EvalValue::Array(vec![init; len]));
@@ -688,17 +920,25 @@ fn eval_expr(
             if callee == "Array::clone" && args.len() == 1 {
                 return match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Array(elems) => Ok(EvalValue::Array(elems)),
-                    other => Err(format!("Array::clone expected Array, got {other}")),
+                    other => Err(eval_err(format!("Array::clone expected Array, got {other}"))),
                 };
             }
             if callee == "carry_split" && args.len() == 2 {
                 let x = match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Int(n) if n >= 0 => n,
-                    other => return Err(format!("carry_split expected non-negative Int, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "carry_split expected non-negative Int, got {other}"
+                        )));
+                    }
                 };
                 let width = match eval_expr(&args[1], env, fns, fuel)? {
                     EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
-                    other => return Err(format!("carry_split expected width in 1..126, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "carry_split expected width in 1..126, got {other}"
+                        )));
+                    }
                 };
                 let mask = (1i128 << width) - 1;
                 return Ok(EvalValue::Tuple(vec![
@@ -709,14 +949,18 @@ fn eval_expr(
             if callee == "carry_split_signed" && args.len() == 2 {
                 let x = match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Int(n) => n,
-                    other => return Err(format!("carry_split_signed expected Int, got {other}")),
+                    other => {
+                        return Err(eval_err(format!(
+                            "carry_split_signed expected Int, got {other}"
+                        )));
+                    }
                 };
                 let width = match eval_expr(&args[1], env, fns, fuel)? {
                     EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
                     other => {
-                        return Err(format!(
+                        return Err(eval_err(format!(
                             "carry_split_signed expected width in 1..126, got {other}"
-                        ));
+                        )));
                     }
                 };
                 let modulus = 1i128 << width;
@@ -727,7 +971,7 @@ fn eval_expr(
                     lo -= modulus;
                     hi = hi
                         .checked_add(1)
-                        .ok_or_else(|| "integer overflow in carry_split_signed".to_string())?;
+                        .ok_or_else(|| eval_err("integer overflow in carry_split_signed"))?;
                 }
                 return Ok(EvalValue::Tuple(vec![
                     EvalValue::Int(lo),
@@ -739,22 +983,36 @@ fn eval_expr(
             }
             if let Some(target_fn) = fns.get(callee) {
                 if target_fn.params.len() != args.len() {
-                    return Err(format!(
+                    return Err(eval_err(format!(
                         "function `{callee}` expected {} arg(s), got {}",
                         target_fn.params.len(),
                         args.len()
-                    ));
+                    )));
                 }
                 let mut call_env = BTreeMap::new();
                 for (param, arg_expr) in target_fn.params.iter().zip(args.iter()) {
                     let val = eval_expr(arg_expr, env, fns, fuel)?;
                     call_env.insert(param.name.clone(), val);
                 }
-                return match eval_block(&target_fn.body, &mut call_env, fns, fuel)? {
-                    Control::Return(v) | Control::Value(v) => Ok(v),
+                return match eval_block(&target_fn.body, &mut call_env, fns, fuel) {
+                    Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+                    Err(EvalErr::Error(msg)) => Err(EvalErr::Error(msg)),
                 };
             }
-            Err(format!("unknown pure function `{callee}` during eval"))
+            if let Some((enum_name, variant)) = callee.rsplit_once("::") {
+                let mut fields = Vec::with_capacity(args.len());
+                for a in args {
+                    fields.push(eval_expr(a, env, fns, fuel)?);
+                }
+                return Ok(EvalValue::Enum {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    fields,
+                });
+            }
+            Err(eval_err(format!(
+                "unknown pure function `{callee}` during eval"
+            )))
         }
         Expr::MethodCall {
             receiver,
@@ -767,13 +1025,17 @@ fn eval_expr(
                 (EvalValue::Array(mut elems), "set_inplace") if args.len() == 2 => {
                     let idx = match eval_expr(&args[0], env, fns, fuel)? {
                         EvalValue::Int(n) if n >= 0 => n as usize,
-                        other => return Err(format!("set_inplace expected index, got {other}")),
+                        other => {
+                            return Err(eval_err(format!(
+                                "set_inplace expected index, got {other}"
+                            )));
+                        }
                     };
                     let val = eval_expr(&args[1], env, fns, fuel)?;
                     let len = elems.len();
-                    let slot = elems
-                        .get_mut(idx)
-                        .ok_or_else(|| format!("set_inplace index {idx} out of bounds (len {len})"))?;
+                    let slot = elems.get_mut(idx).ok_or_else(|| {
+                        eval_err(format!("set_inplace index {idx} out of bounds (len {len})"))
+                    })?;
                     *slot = val;
                     Ok(EvalValue::Array(elems))
                 }
@@ -781,31 +1043,36 @@ fn eval_expr(
                 (EvalValue::Array(elems), "get") if args.len() == 1 => {
                     let idx = match eval_expr(&args[0], env, fns, fuel)? {
                         EvalValue::Int(n) if n >= 0 => n as usize,
-                        other => return Err(format!("get expected index, got {other}")),
+                        other => return Err(eval_err(format!("get expected index, got {other}"))),
                     };
-                    elems
-                        .get(idx)
-                        .cloned()
-                        .ok_or_else(|| format!("get index {idx} out of bounds (len {})", elems.len()))
+                    elems.get(idx).cloned().ok_or_else(|| {
+                        eval_err(format!(
+                            "get index {idx} out of bounds (len {})",
+                            elems.len()
+                        ))
+                    })
                 }
                 (EvalValue::Array(elems), "len") if args.is_empty() => {
                     Ok(EvalValue::Int(elems.len() as i128))
                 }
-                (other, m) => Err(format!("unsupported method `.{m}` on `{other}`")),
+                (other, m) => Err(eval_err(format!("unsupported method `.{m}` on `{other}`"))),
             }
         }
         Expr::Index { base, index, .. } => {
             let b = eval_expr(base, env, fns, fuel)?;
             let idx = match eval_expr(index, env, fns, fuel)? {
                 EvalValue::Int(n) if n >= 0 => n as usize,
-                other => return Err(format!("array index expected Int >= 0, got {other}")),
+                other => {
+                    return Err(eval_err(format!(
+                        "array index expected Int >= 0, got {other}"
+                    )));
+                }
             };
             match b {
-                EvalValue::Array(elems) => elems
-                    .get(idx)
-                    .cloned()
-                    .ok_or_else(|| format!("index {idx} out of bounds (len {})", elems.len())),
-                other => Err(format!("cannot index into `{other}`")),
+                EvalValue::Array(elems) => elems.get(idx).cloned().ok_or_else(|| {
+                    eval_err(format!("index {idx} out of bounds (len {})", elems.len()))
+                }),
+                other => Err(eval_err(format!("cannot index into `{other}`"))),
             }
         }
         Expr::Tuple(elems, _) => {
@@ -815,23 +1082,88 @@ fn eval_expr(
             }
             Ok(EvalValue::Tuple(vals))
         }
+        Expr::ArrayLit(elems, _) => {
+            let mut vals = Vec::with_capacity(elems.len());
+            for e in elems {
+                vals.push(eval_expr(e, env, fns, fuel)?);
+            }
+            Ok(EvalValue::Array(vals))
+        }
+        Expr::StructLit { name, fields, .. } => {
+            let mut map = BTreeMap::new();
+            for (k, vexpr) in fields {
+                let v = eval_expr(vexpr, env, fns, fuel)?;
+                map.insert(k.clone(), v);
+            }
+            Ok(EvalValue::Struct {
+                name: name.clone(),
+                fields: map,
+            })
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            let scrut_val = eval_expr(scrutinee, env, fns, fuel)?;
+            for arm in arms {
+                let mut bindings = Vec::new();
+                if match_pattern(&arm.pattern, &scrut_val, &mut bindings) {
+                    let mut saved = Vec::with_capacity(bindings.len());
+                    for (k, v) in bindings {
+                        let prev = env.insert(k.clone(), v);
+                        saved.push((k, prev));
+                    }
+                    let guard_ok = if let Some(guard) = &arm.guard {
+                        match eval_expr(guard, env, fns, fuel) {
+                            Ok(EvalValue::Bool(b)) => b,
+                            Ok(other) => {
+                                restore_env(env, saved);
+                                return Err(eval_err(format!(
+                                    "match guard expected Bool, got {other}"
+                                )));
+                            }
+                            Err(e) => {
+                                restore_env(env, saved);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if guard_ok {
+                        let res = eval_expr(&arm.body, env, fns, fuel);
+                        restore_env(env, saved);
+                        return res;
+                    }
+                    restore_env(env, saved);
+                }
+            }
+            Err(eval_err(format!(
+                "non-exhaustive match at runtime for value `{scrut_val}`"
+            )))
+        }
         Expr::Field { base, field, .. } => {
             let b = eval_expr(base, env, fns, fuel)?;
             match b {
                 EvalValue::Tuple(elems) => {
                     let idx: usize = field
                         .parse()
-                        .map_err(|_| format!("invalid tuple field `.{field}`"))?;
+                        .map_err(|_| eval_err(format!("invalid tuple field `.{field}`")))?;
                     elems.get(idx).cloned().ok_or_else(|| {
-                        format!("tuple field `.{idx}` out of bounds (len {})", elems.len())
+                        eval_err(format!(
+                            "tuple field `.{idx}` out of bounds (len {})",
+                            elems.len()
+                        ))
                     })
                 }
-                other => Err(format!("unsupported field `.{field}` on `{other}`")),
+                EvalValue::Struct { name, fields } => fields.get(field).cloned().ok_or_else(|| {
+                    eval_err(format!("unknown field `.{field}` on struct `{name}`"))
+                }),
+                other => Err(eval_err(format!("unsupported field `.{field}` on `{other}`"))),
             }
         }
         Expr::Region { name, body, .. } => {
             let prev = env.insert(name.clone(), EvalValue::Unit);
-            let res = eval_block(body, env, fns, fuel)?;
+            let res = eval_block(body, env, fns, fuel);
             match prev {
                 Some(old) => {
                     env.insert(name.clone(), old);
@@ -840,14 +1172,115 @@ fn eval_expr(
                     env.remove(name);
                 }
             }
-            match res {
-                Control::Return(v) | Control::Value(v) => Ok(v),
+            res
+        }
+        Expr::Block(body) => eval_block(body, env, fns, fuel),
+        other => Err(eval_err(format!(
+            "pure evaluator does not execute `{other}`"
+        ))),
+    }
+}
+
+fn restore_env(env: &mut BTreeMap<String, EvalValue>, saved: Vec<(String, Option<EvalValue>)>) {
+    for (k, prev) in saved.into_iter().rev() {
+        match prev {
+            Some(old) => {
+                env.insert(k, old);
+            }
+            None => {
+                env.remove(&k);
             }
         }
-        Expr::Block(body) => match eval_block(body, env, fns, fuel)? {
-            Control::Return(v) | Control::Value(v) => Ok(v),
-        },
-        other => Err(format!("pure evaluator does not execute `{other}`")),
+    }
+}
+
+fn match_pattern(
+    pat: &Pattern,
+    val: &EvalValue,
+    bindings: &mut Vec<(String, EvalValue)>,
+) -> bool {
+    match pat {
+        Pattern::Wildcard(_) => true,
+        Pattern::Unit(_) => matches!(val, EvalValue::Unit),
+        Pattern::Int(n, _) => matches!(val, EvalValue::Int(v) if v == n),
+        Pattern::Bool(b, _) => matches!(val, EvalValue::Bool(v) if v == b),
+        Pattern::Var(name, _) => {
+            if name != "_" {
+                bindings.push((name.clone(), val.clone()));
+            }
+            true
+        }
+        Pattern::Tuple(pats, _) => {
+            let EvalValue::Tuple(vals) = val else {
+                return false;
+            };
+            if pats.len() != vals.len() {
+                return false;
+            }
+            let snap = bindings.len();
+            for (p, v) in pats.iter().zip(vals.iter()) {
+                if !match_pattern(p, v, bindings) {
+                    bindings.truncate(snap);
+                    return false;
+                }
+            }
+            true
+        }
+        Pattern::Struct {
+            name, fields, rest, ..
+        } => {
+            let EvalValue::Struct {
+                name: sname,
+                fields: sfields,
+            } = val
+            else {
+                return false;
+            };
+            if sname != name || (!rest && fields.len() != sfields.len()) {
+                return false;
+            }
+            let snap = bindings.len();
+            for (fname, fpat) in fields {
+                let Some(fval) = sfields.get(fname) else {
+                    bindings.truncate(snap);
+                    return false;
+                };
+                if !match_pattern(fpat, fval, bindings) {
+                    bindings.truncate(snap);
+                    return false;
+                }
+            }
+            true
+        }
+        Pattern::Enum {
+            enum_name,
+            variant,
+            fields,
+            ..
+        } => {
+            let EvalValue::Enum {
+                enum_name: ename,
+                variant: evar,
+                fields: efields,
+            } = val
+            else {
+                return false;
+            };
+            if evar != variant
+                || enum_name.as_ref().is_some_and(|e| e != ename)
+                || fields.len() != efields.len()
+            {
+                return false;
+            }
+            let snap = bindings.len();
+            for (p, v) in fields.iter().zip(efields.iter()) {
+                if !match_pattern(p, v, bindings) {
+                    bindings.truncate(snap);
+                    return false;
+                }
+            }
+            true
+        }
     }
 }
 

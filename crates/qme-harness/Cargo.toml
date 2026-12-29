@@ -7,12 +7,16 @@ rust-version.workspace = true
 description = "Standalone Pure-Rust Three-Gate runner, governance validator, preflight checker, and runnable M0 demo for Core-QME."
 
 [dependencies]
+agent-client-protocol = { version = "5.10.0", default-features = false }
 qme-core.workspace = true
 qme-hooks.workspace = true
 qme-salsa.workspace = true
 qme-smt.workspace = true
 qme-viz.workspace = true
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
+schemars = "1.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "io-util", "io-std", "sync"] }
 toml.workspace = true

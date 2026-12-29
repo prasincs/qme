@@ -6,6 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod canonical;
+pub mod engine;
+pub mod infotree;
+
+pub use engine::{
+    Db, DefinitionInput, ParsedDefEntry, ParsedModuleIndex, QmeSalsaDb, QueryExecutionStats,
+    SalsaEngineDb, SourceModule, TransitiveFingerprint, build_definition_info_tree,
+    check_definition, definition_transitive_fingerprint, parse_module_index,
+};
+pub use infotree::{
+    BindingModeInfo, DebugZoomL0, DebugZoomL1, DebugZoomL2, DebugZoomProjection, DefCheckSummary,
+    DefInfoTree, DefKey, DefKind, ModuleInfoTree, ObsProbeKind, ObsProbeMarker,
+};
+
 use qme_core::modes::Mode;
 use qme_core::qtt::Grade;
 use serde::{Deserialize, Serialize};
@@ -18,6 +32,10 @@ use std::fmt;
 pub struct DefinitionHash(String);
 
 impl DefinitionHash {
+    pub(crate) fn from_raw_hex(hex: String) -> Self {
+        Self(hex)
+    }
+
     /// Computes the canonical content hash over a normalized definition source string.
     ///
     /// Normalizes CRLF to LF and trims outer whitespace so unrelated surrounding edits
@@ -71,6 +89,9 @@ pub struct InfoNode {
     pub effect_row: Vec<String>,
     pub smt_status: String,
 }
+
+/// Ergonomic alias for [`InfoNode`].
+pub type InfoTreeNode = InfoNode;
 
 /// Derived `InfoTree` snapshot for one Core-QME definition, keyed by [`DefinitionHash`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

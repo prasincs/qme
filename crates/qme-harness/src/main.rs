@@ -12,10 +12,12 @@
 
 #![forbid(unsafe_code)]
 
+use qme_harness::acp::{run_acp_stdio_bridge, run_acp_subprocess_probe};
 use qme_harness::demo::run_demo;
 use qme_harness::gate1::run_gate1;
 use qme_harness::gate2::run_gate2;
 use qme_harness::governance::run_governance_checks;
+use qme_harness::mcp::run_mcp_stdio_server;
 use qme_harness::playground::{CheckOptions, run_check_file, run_repl, run_suite};
 use qme_harness::preflight::{GateKind, run_gate_preflight};
 use std::env;
@@ -43,6 +45,9 @@ fn print_help() {
     println!("  qme-harness suite [<dir>]           Run `.qme` examples & adversarial soundness suite");
     println!("  qme-harness demo [--html <path>]    Run live qme-hooks + Core-QME demos & emit HTML/SVG snapshot");
     println!("  qme-harness check-governance        Validate rules, skills, agents, hooks, MCP, ADRs, & frozen specs/");
+    println!("  qme-harness mcp | mcp-serve         Start Pure-Rust rmcp stdio MCP server (5 Core-QME tools)");
+    println!("  qme-harness acp-bridge [--client <cmd> [args...] [--prompt <text>]]");
+    println!("                                      Start standalone ACP JSON-RPC 2.0 stdio bridge or probe an ACP agent");
     println!("  qme-harness gate1                   Run Gate 1 Pure-Rust soundness property fuzzing & adversarial suite");
     println!("  qme-harness gate2                   Run Gate 2 Lean 4 build, axiom audit, leanexport, & pinned doppio");
     println!("  qme-harness gate3                   Run honest Gate 3 preflight diagnostics (full gate activates in M3)");
@@ -154,6 +159,55 @@ fn main() -> ExitCode {
                     eprintln!("qme-harness demo FAILED: {err}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        "mcp" | "mcp-serve" => match run_mcp_stdio_server(repo_root) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("qme-harness mcp-serve FAILED: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "acp-bridge" => {
+            if args.len() == 1 {
+                match run_acp_stdio_bridge(repo_root) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("qme-harness acp-bridge FAILED: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else if args.get(1).map(String::as_str) == Some("--client") {
+                let Some(program) = args.get(2) else {
+                    eprintln!("qme-harness error: `acp-bridge --client` requires a program name (e.g. `agy`)");
+                    return ExitCode::FAILURE;
+                };
+                let mut client_args = Vec::new();
+                let mut prompt_text = None;
+                let mut i = 3usize;
+                while i < args.len() {
+                    if args[i] == "--prompt" {
+                        let Some(text) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--prompt` requires text");
+                            return ExitCode::FAILURE;
+                        };
+                        prompt_text = Some(text.as_str());
+                        i += 2;
+                    } else {
+                        client_args.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+                match run_acp_subprocess_probe(program, &client_args, &repo_root, prompt_text) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("qme-harness acp-bridge --client FAILED: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                eprintln!("qme-harness error: unknown arguments `{:?}` for `acp-bridge`", &args[1..]);
+                ExitCode::FAILURE
             }
         }
         "gate1" => ExitCode::from(run_gate1(&repo_root)),

@@ -259,3 +259,18 @@ Status legend:
 - **Backtrack / Migration Path:**
   - All checker tightenings, pure builtins (`carry_split_signed`, `declassify_ct`, `Array::clone`), and new adversarial tests live strictly outside frozen `specs/` and `benchmarks/frozen/`, keeping Stage A + Stage B `specs/SHA256SUMS` (`7/7`) intact.
 
+---
+
+## ADR-020: Milestone M2 Completion — Pure-Rust `salsa 0.29`, `oxiz 0.3.4` Proof Kernel, `rmcp`/`ACP`, M2 Core Language, & Data-Structure Benchmarks
+- **Decision ID & Status:** `ADR-020` — **Accepted (M2 Independently Verified: PASS, 0 Defects, 182/182 Workspace Tests)**
+- **Context & Tradeoff:** Completed all four Milestone M2 pillars strictly inside the Pure-Rust `#![forbid(unsafe_code)]` workspace without touching any frozen Stage A/Stage B files (`specs/SHA256SUMS` `7/7 OK`):
+  1. **M2 Core Language (`crates/qme-core`):** Added `struct`, recursive tagged `enum` + exhaustive `match` (`examples/fbip_rbtree.qme`), first-class `secret` constant-time qualifier (`E-CT-SecretBranch`, `E-CT-SecretIndex`, `E-CT-VarTimeOp`, `examples/ct_secret_audit.qme`, `adversarial/22..24`), `[...]` array literals, `let (a, b)` destructuring, `arr[i] = v` `unique` mutation sugar, contextual `omega`, and pure `TS` `comptime` folding (`comptime.rs`).
+  2. **Incremental `InfoTree` Engine (`crates/qme-salsa`):** Wired real `salsa 0.29.0` cleanly under `#![forbid(unsafe_code)]` with span-independent SHA-256 canonicalization, early-cutoff memoization, `0` spurious recomputations on comment/unrelated edits, and `2.2–6.9 ms` release single-definition re-check latency on large `.qme` modules (`< 250 ms` Gate 3 budget).
+  3. **Tier-1 Proof-Checked SMT (`crates/qme-smt`):** Wired pure-Rust `oxiz-core`/`oxiz-sat`/`oxiz-solver 0.3.4` strictly behind our small trusted Rust kernel (`ProofCert` and `ArithProofCert` private fields, no `Deserialize`, independent RUP-LRAT & checked-`i128` Farkas+CG verifiers; unchecked `Unsat` fails closed to `SmtVerdict::Unknown`).
+  4. **Standalone MCP/ACP & Empirical `qme-viz` v0.2 (`crates/qme-harness`, `crates/qme-viz`):** Wired `rmcp 3.17.1` (`default-features = false`, `chrono` absent per `ADR-010`) stdio MCP server (`mcp`/`mcp-serve`), official `agent-client-protocol 5.10.0` ACP stdio bridge (`acp-bridge`), and `qme-viz` trivial-`SHARED` grouping + zero-FS `wasm_api.rs` (`ADR-008`, `ADR-015`).
+  5. **Empirical Rust Head-to-Head Benchmarks (`crates/qme-core/tests/tree_perf_bench.rs`):** Validated lowered layouts in `--release`: 8-ary flat B-Tree (`107 ns`, `2.31x` vs `Vec::binary_search`, `1.61x` vs `BTreeSet` at `524k` keys), Eytzinger BFS (`46.6 ns`, `2.19x` vs `BTreeSet` at `65k` keys), flat `unique` Arena Splay (`2.08x` vs `Rc<RefCell>`), Perceus FBIP `unique` RB-Tree (`3.12x` vs `Box`, `1.66x` vs `Arc::make_mut`), and Roaring Bitmaps (`2.7x–7,808x` vs `BTreeSet<u16>`).
+- **Assumptions / Backtrack Triggers:**
+  1. Runtime comparisons against compiled languages (`anomalyco/blood-benchmarks` `bvr41`/`clbg-kernels`/`wireguard`, Perceus `rbtree-ck`, `effect-handlers-bench`) require a native/Wasm codegen backend (Cranelift/LLVM or bootstrap Rust/C MIR emitter) post-M2, while `compile-scale` incremental latency is benchmarkable directly on `qme-salsa` today.
+  2. Trigger to reverse: if `salsa 0.29` or `oxiz 0.3.4` introduces breaking macro/API regressions on future Rust toolchains, both sit behind stable Core-QME facade modules (`qme_salsa` & `qme_smt::kernel`) that can be swapped without touching `qme-core` or `proofs/`.
+- **Backtrack / Migration Path:**
+  - All M2 crate upgrades are strictly additive over M1 APIs; Gate 1 (`0` counterexamples) and Gate 2 (`35` Lean theorems, `con-ron --compare`, `doppio verdict 0`) remain untouched and green.

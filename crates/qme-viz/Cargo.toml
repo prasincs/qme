@@ -9,4 +9,6 @@ description = "Pure-Rust headless Grade-0 (Obs_0) graph layout, hygienic TextEdi
 [dependencies]
 qme-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true

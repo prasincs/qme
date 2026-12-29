@@ -7,5 +7,8 @@ rust-version.workspace = true
 description = "Fail-closed Tier-1 SMT refinement proof-checker kernel for Core-QME (isolating untrusted solvers behind ProofCert)."
 
 [dependencies]
+oxiz-core = { version = "0.3.4", default-features = false, features = ["std"] }
+oxiz-sat = { version = "0.3.4", default-features = false, features = ["std"] }
+oxiz-solver = { version = "0.3.4", default-features = false, features = ["std"] }
 serde.workspace = true
 sha2.workspace = true

@@ -8,5 +8,8 @@ description = "Content-addressed incremental query foundation and definition-has
 
 [dependencies]
 qme-core.workspace = true
+salsa = "0.29"
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
+

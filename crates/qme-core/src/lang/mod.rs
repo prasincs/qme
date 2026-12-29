@@ -6,16 +6,19 @@
 
 pub mod ast;
 pub mod checker;
+pub mod comptime;
 pub mod debug_zoom;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    BinOp, Block, EffectDecl, Expr, FnDecl, Item, Param, Program, Span, SpecDecl, Stmt, TypeExpr,
+    BinOp, Block, EffectDecl, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param, Pattern,
+    Program, Span, SpecDecl, Stmt, StructDecl, StructField, TupleBinding, TypeExpr, TypeKind,
     UnOp, WitnessDecl, ZoomChainDecl, ZoomDecl,
 };
 pub use checker::{CheckReport, CheckedFn, Diagnostic, check_program, check_source};
+pub use comptime::{ComptimeFoldReport, FoldedCall, eval_value_to_expr, fold_comptime_program};
 pub use debug_zoom::{AutoBadge, InferredDebugZoom, infer_debug_zoom};
 pub use eval::{
     EvalValue, build_fn_tables, erase_fn_grade0, eval_fn_call_in_program, eval_zero_arg_fn,

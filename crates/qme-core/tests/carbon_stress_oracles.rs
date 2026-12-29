@@ -88,7 +88,9 @@ fn count_if_stmts_in_block(block: &Block) -> usize {
                 count += count_if_stmts_in_block(body);
             }
             Stmt::Let { .. }
+            | Stmt::LetTuple { .. }
             | Stmt::Assign { .. }
+            | Stmt::IndexAssign { .. }
             | Stmt::Return { .. }
             | Stmt::ProofBlock { .. }
             | Stmt::ObsBlock { .. }

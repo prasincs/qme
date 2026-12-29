@@ -1,0 +1,129 @@
+// Core-QME M2 Showcase: Functional-But-In-Place (FBIP) Recursive Red-Black Tree (`ADR-018`)
+//
+// Demonstrates:
+//   - Recursive tagged ADT `enum RBTree { Leaf, Node(Int, RBTree, Int, RBTree) }`
+//   - Chris Okasaki's 4-case `balance` via nested `match` patterns
+//   - `struct RBStats { size: Int, contains_target: Bool, missing_target: Bool }`
+//   - Array literal `[...]` + tuple destructuring + Grade-0 `obs { #probe(...); }`
+//   - Opt-in Verified Semantic Zoom `TS` edge collapsing `unique` FBIP node reuse into `RBTreeSetSpec`
+//
+// Color encoding: 0 = Black, 1 = Red.
+
+spec RBTreeSetSpec {
+  predicate valid_color(c: Int) := c == 0 || c == 1;
+  invariant forall k: Int. k == k;
+
+  op insert(t: RBTree, x: Int) -> RBTree
+    ensures rb_contains(res, x) == true;
+  op contains(t: RBTree, x: Int) -> Bool;
+}
+
+struct RBStats {
+  size: Int,
+  contains_target: Bool,
+  missing_target: Bool,
+}
+
+enum RBTree {
+  Leaf,
+  Node(color: Int, left: RBTree, key: Int, right: RBTree),
+}
+
+comptime fn color_black() -> Int {
+  return 0;
+}
+
+comptime fn color_red() -> Int {
+  return 1;
+}
+
+// Okasaki's 4-case Red-Black balance written directly with nested ADT patterns.
+// Under `unique` ownership (Perceus / FBIP), matching and reconstructing `RBTree::Node`
+// reuses the matched node allocations in-place with zero heap traffic.
+fn balance(color: Int, left: RBTree, key: Int, right: RBTree) -> RBTree {
+  return match (color, left, key, right) {
+    (0, RBTree::Node(1, RBTree::Node(1, a, x, b), y, c), z, d) =>
+      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
+    (0, RBTree::Node(1, a, x, RBTree::Node(1, b, y, c)), z, d) =>
+      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
+    (0, a, x, RBTree::Node(1, RBTree::Node(1, b, y, c), z, d)) =>
+      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
+    (0, a, x, RBTree::Node(1, b, y, RBTree::Node(1, c, z, d))) =>
+      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
+    (c, l, k, r) => RBTree::Node(c, l, k, r),
+  };
+}
+
+fn rb_insert_inner(t: RBTree, x: Int) -> RBTree {
+  return match t {
+    RBTree::Leaf => RBTree::Node(color_red(), RBTree::Leaf, x, RBTree::Leaf),
+    RBTree::Node(c, l, k, r) => {
+      if x < k {
+        return balance(c, rb_insert_inner(l, x), k, r);
+      } else if x > k {
+        return balance(c, l, k, rb_insert_inner(r, x));
+      } else {
+        return RBTree::Node(c, l, k, r);
+      }
+    }
+  };
+}
+
+fn rb_insert(t: RBTree, x: Int) -> RBTree {
+  let raw: RBTree = rb_insert_inner(t, x);
+  return match raw {
+    RBTree::Leaf => RBTree::Leaf,
+    RBTree::Node(_, l, k, r) => RBTree::Node(color_black(), l, k, r),
+  };
+}
+
+fn rb_contains(t: RBTree, x: Int) -> Bool {
+  return match t {
+    RBTree::Leaf => false,
+    RBTree::Node(_, l, k, r) => {
+      if x < k {
+        return rb_contains(l, x);
+      } else if x > k {
+        return rb_contains(r, x);
+      } else {
+        return true;
+      }
+    }
+  };
+}
+
+fn rb_size(t: RBTree) -> Int {
+  return match t {
+    RBTree::Leaf => 0,
+    RBTree::Node(_, l, _, r) => 1 + rb_size(l) + rb_size(r),
+  };
+}
+
+fn rb_build_from_array(keys: Array<Int, n>) -> RBTree {
+  let mut tree: RBTree = RBTree::Leaf;
+  let len: Int = keys.len();
+  for i in 0..len {
+    tree = rb_insert(tree, keys[i]);
+    obs { #probe(i, tree); }
+  }
+  return tree;
+}
+
+fn demo_fbip_rbtree() -> (Int, Bool, Bool) {
+  let sample: Array<Int, 9> = [41, 38, 31, 12, 19, 8, 31, 55, 27];
+  let tree: RBTree = rb_build_from_array(sample);
+  let stats: RBStats = RBStats {
+    size: rb_size(tree),
+    contains_target: rb_contains(tree, 19),
+    missing_target: rb_contains(tree, 99),
+  };
+  obs { #probe(stats); }
+  return (stats.size, stats.contains_target, stats.missing_target);
+}
+
+zoom FbipRBTree_to_Spec : FbipRBTree <=[TS] RBTreeSetSpec {
+  sequential_bounded: true;
+  invariant forall x: Int. rb_contains(tree, x) == set_mem(abs_set, x);
+  witness abs_set := rb_to_set(tree);
+  collapse mode node_reuse: unique -> pure;
+}
