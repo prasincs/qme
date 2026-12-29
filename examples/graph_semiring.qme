@@ -111,11 +111,11 @@ fn spmv_csr(
   let zero: Int = sr_zero(sr);
   let mut y: unique Array<Int, n> = Array::fill(n, zero);
   for r in 0..n {
-    let start: Nat = row_ptr[r];
-    let end: Nat = row_ptr[r + 1];
+    let start: Int = row_ptr[r];
+    let end: Int = row_ptr[r + 1];
     let mut acc: Int = zero;
     for k in start..end {
-      let c: Nat = col_idx[k];
+      let c: Int = col_idx[k];
       acc = sr_add(sr, acc, sr_mul(sr, vals[k], x[c]));
     }
     y = y.set_inplace(r, acc);

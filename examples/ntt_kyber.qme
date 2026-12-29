@@ -47,7 +47,10 @@ comptime fn mod_pow(base: Int, exp: Nat, q: Int) -> Int {
 
 // Extended Euclidean modular inverse for prime q via Fermat's Little Theorem: a^(q-2) mod q.
 comptime fn mod_inv_prime(a: Int, q: Int) -> Int {
-  return mod_pow(a, q - 2, q);
+  if q >= 2 {
+    return mod_pow(a, q - 2, q);
+  }
+  return 0;
 }
 
 // Computes Barrett multiplier mu = floor(2^k / q) at compile time.

@@ -60,7 +60,7 @@ comptime fn radix_offsets(radix: unique Array<Int, k>) -> unique Array<Int, k> {
   return offs;
 }
 
-comptime fn pow2_factor(exp: Nat) -> Int {
+comptime fn pow2_factor(exp: Int) -> Int {
   let mut v: Int = 1;
   for _i in 0..exp {
     v = v * 2;
@@ -124,12 +124,12 @@ fn fe25519_mul(
       let prod: Int = a[i] * b[j];
       if i + j < k {
         let idx: Nat = i + j;
-        let align: Nat = (offsets[i] + offsets[j]) - offsets[idx];
+        let align: Int = (offsets[i] + offsets[j]) - offsets[idx];
         let scale: Int = pow2_factor(align);
         acc = acc.set_inplace(idx, acc[idx] + prod * scale);
       } else {
         let idx: Nat = i + j - k;
-        let align: Nat = (offsets[i] + offsets[j] - 255) - offsets[idx];
+        let align: Int = (offsets[i] + offsets[j] - 255) - offsets[idx];
         let fold_scale: Int = 19 * pow2_factor(align);
         acc = acc.set_inplace(idx, acc[idx] + prod * fold_scale);
       }

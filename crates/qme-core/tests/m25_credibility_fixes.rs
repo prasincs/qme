@@ -206,7 +206,7 @@ fn smt_discharges_valid_proof_asserts_and_refutes_false_ones() {
         smt_err.message
     );
 
-    // 4. Non-linear assertion passes cleanly without false positive (left to Tier 3 Lean)
+    // 4. Non-linear assertion MUST fail closed with `E-SMT-Unproved` (M4 Wave 2 soundness fix)
     let nonlinear = r#"
         fn sq_nonneg(x: Int) -> Int {
           proof {
@@ -217,8 +217,8 @@ fn smt_discharges_valid_proof_asserts_and_refutes_false_ones() {
     "#;
     let r_nl = check_source(nonlinear);
     assert!(
-        r_nl.is_ok(),
-        "non-linear proof assert should not false-positive: {:?}",
+        r_nl.diagnostics.iter().any(|d| d.code == "E-SMT-Unproved"),
+        "non-linear proof assert must fail closed with E-SMT-Unproved: {:?}",
         r_nl.diagnostics
     );
     assert_eq!(r_nl.smt_discharged, 0);

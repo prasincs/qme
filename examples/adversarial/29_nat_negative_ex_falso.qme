@@ -1,0 +1,12 @@
+// expect-error: E-Type-Mismatch
+// M4 Wave 2 Soundness Fix (Roast #2 Section 3):
+// Signed `Int` (`-1`) MUST NOT silently narrow into `Nat` — closing the Ex Falso hole
+// where `x >= 0 && x == -1` previously let `oxiz` prove `proof { assert 0 == 1; }`.
+
+fn bad_nat_ex_falso() -> Int {
+  let x: Nat = -1;
+  proof {
+    assert 0 == 1;
+  }
+  return x;
+}

@@ -3,37 +3,51 @@
 
 Mechanizes the concrete `L0 ⊑ L3` Event-B gluing invariant and functional refinement
 for Core-QME's flagship M3 bounded FIFO channel (`specs/async_channel_l3.md`, `ADR-013`):
-- Concrete circular ring buffer `RingL0` (`buf`, `cap`, `head`, `count`, `closed`)
-  with well-formedness `RingL0.wf`.
+- Concrete circular ring buffer `RingL0` (`buf`, `cap`, `head`, `tail`, `count`, `closed`)
+  matching `examples/async_channel_l3.qme` lines 21 & 200 with explicit mutable `tail`
+  and circular invariant `tail_eq : tail = (head + count) % cap`.
 - Concrete gluing projection `gluingSeq` mapping the circular slice `[head .. head+count) mod cap`
   to a pure mathematical `List Nat`.
-- Concrete operations `sendL0`, `sendL0Res`, `recvL0`, `closeTxL0`, and iterative FIFO
-  drain `closeRxL0` (via `drainLoop`, guaranteeing zero linear `once` payload loss).
+- Concrete operations `sendL0` (writing at `tail % cap` and advancing `tail := (tail + 1) % cap`),
+  `sendL0Res`, `recvL0` (advancing `head := (head + 1) % cap` while preserving `tail`),
+  `closeTxL0`, and iterative FIFO drain `closeRxL0` (via `drainLoop`, resetting `head := 0`,
+  `tail := 0`, `count := 0`, guaranteeing zero linear `once` payload loss).
 - Abstract functional channel `ChannelL3` (`seq`, `cap`, `closed`) and operations
   `sendL3`, `recvL3`, `closeTxL3`, `closeRxL3`.
-- Machine-checked inductive refinement theorems across circular wrap-around.
+- Machine-checked inductive refinement & `tail_eq` preservation theorems across circular wrap-around.
 -/
 
 namespace SemanticZoom.ChannelL0L3
 
-/-! ### Concrete L0 Ring Buffer & Gluing Function -/
+/-! ### Concrete L0 Ring Buffer (with Explicit Mutable `tail`) & Gluing Function -/
 
-/-- Concrete L0 circular ring-buffer state. -/
+/-- Concrete L0 circular ring-buffer state matching `examples/async_channel_l3.qme`
+    (`head`, `tail`, `count`, `cap`, `buf`, `closed`). -/
 structure RingL0 where
   buf    : List Nat
   cap    : Nat
   head   : Nat
+  tail   : Nat
   count  : Nat
   closed : Bool
   deriving DecidableEq, Repr
 
-/-- Well-formedness invariant of `RingL0`. -/
+/-- Explicit circular tail pointer invariant: `tail = (head + count) % cap`. -/
+def RingL0.tail_eq (s : RingL0) : Prop :=
+  s.tail = (s.head + s.count) % s.cap
+
+/-- Well-formedness invariant of `RingL0`, including explicit circular `tail_eq`. -/
 def RingL0.wf (s : RingL0) : Prop :=
-  0 < s.cap ∧ s.count ≤ s.cap ∧ s.buf.length = s.cap ∧ s.head < s.cap
+  0 < s.cap ∧
+  s.count ≤ s.cap ∧
+  s.buf.length = s.cap ∧
+  s.head < s.cap ∧
+  s.tail < s.cap ∧
+  s.tail = (s.head + s.count) % s.cap
 
 /-- Initial empty open ring buffer of capacity `cap`. -/
 def RingL0.empty (cap : Nat) : RingL0 :=
-  { buf := List.replicate cap 0, cap := cap, head := 0, count := 0, closed := false }
+  { buf := List.replicate cap 0, cap := cap, head := 0, tail := 0, count := 0, closed := false }
 
 /-- Event-B gluing function extracting the `count` buffered elements in FIFO order
     starting at `head` modulo `cap`. -/
@@ -48,11 +62,14 @@ inductive SendOutcome where
   | closedVal (v : Nat)
   deriving DecidableEq, Repr
 
-/-- Concrete L0 push into circular ring buffer at `(head + count) % cap`. -/
+/-- Concrete L0 push into circular ring buffer using explicit mutable `tail`:
+    writes `s.tail % s.cap` and advances `tail := (s.tail + 1) % s.cap`
+    (matching `examples/async_channel_l3.qme` lines 199-201). -/
 def sendL0 (s : RingL0) (v : Nat) : RingL0 :=
   if !s.closed && s.count < s.cap then
-    let tailIdx := (s.head + s.count) % s.cap
-    { s with buf := s.buf.set tailIdx v, count := s.count + 1 }
+    let slot := s.tail % s.cap
+    let nextTail := (s.tail + 1) % s.cap
+    { s with buf := s.buf.set slot v, tail := nextTail, count := s.count + 1 }
   else
     s
 
@@ -65,16 +82,18 @@ def sendL0Res (s : RingL0) (v : Nat) : RingL0 × SendOutcome :=
   else
     (s, .full v)
 
-/-- Concrete L0 pop from circular ring buffer at `head`, advancing `(head + 1) % cap`. -/
+/-- Concrete L0 pop from circular ring buffer at `head`, advancing `(head + 1) % cap`
+    while keeping `tail` invariant. -/
 def recvL0 (s : RingL0) : RingL0 × Option Nat :=
   if 0 < s.count then
-    let v := s.buf.getD s.head 0
+    let slot := s.head % s.cap
+    let v := s.buf.getD slot 0
     let nextHead := (s.head + 1) % s.cap
     ({ s with head := nextHead, count := s.count - 1 }, some v)
   else
     (s, none)
 
-/-- Concrete L0 sender-side close (marks closed, preserves buffered items for receiver). -/
+/-- Concrete L0 sender-side close (marks closed, preserves buffered items and `tail` for receiver). -/
 def closeTxL0 (s : RingL0) : RingL0 :=
   { s with closed := true }
 
@@ -83,10 +102,11 @@ def drainLoop (buf : List Nat) (cap head : Nat) : Nat → List Nat
   | 0     => []
   | n + 1 => buf.getD head 0 :: drainLoop buf cap ((head + 1) % cap) n
 
-/-- Concrete L0 receiver-side close: marks closed, resets `count = 0`, and drains all
-    remaining buffered elements in strict FIFO order (`ADR-013`). -/
+/-- Concrete L0 receiver-side close: marks closed, resets `head = 0`, `tail = 0`, `count = 0`
+    (matching `examples/async_channel_l3.qme` lines 402-406), and drains all remaining
+    buffered elements in strict FIFO order (`ADR-013`). -/
 def closeRxL0 (s : RingL0) : RingL0 × List Nat :=
-  ({ s with count := 0, closed := true }, drainLoop s.buf s.cap s.head s.count)
+  ({ s with head := 0, tail := 0, count := 0, closed := true }, drainLoop s.buf s.cap s.head s.count)
 
 /-! ### Abstract L3 Functional Specification (`specs/async_channel_l3.md`) -/
 
@@ -184,6 +204,16 @@ private theorem mod_nextHead_shift (cap head i : Nat) :
     ((head + 1) % cap + i) % cap = (head + (i + 1)) % cap := by
   rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc, Nat.add_comm 1 i]
 
+private theorem mod_tail_succ (head count cap : Nat) :
+    ((head + count) % cap + 1) % cap = (head + (count + 1)) % cap := by
+  rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_assoc]
+
+private theorem mod_head_succ_count_pred {head count cap : Nat} (hPos : 0 < count) :
+    ((head + 1) % cap + (count - 1)) % cap = (head + count) % cap := by
+  rw [Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+  congr 1
+  omega
+
 private theorem drainLoop_eq_range_map (buf : List Nat) (cap : Nat) (hCap : 0 < cap) :
     ∀ (n head : Nat), head < cap →
       drainLoop buf cap head n = (List.range n).map (fun i => buf.getD ((head + i) % cap) 0)
@@ -202,12 +232,17 @@ private theorem drainLoop_eq_range_map (buf : List Nat) (cap : Nat) (hCap : 0 < 
     simp only [Function.comp_apply]
     rw [mod_nextHead_shift]
 
-/-! ### Headline M3 Refinement Theorems (`L0 ⊑ L3`) -/
+/-! ### Headline M3 Refinement & `tail_eq` Preservation Theorems (`L0 ⊑ L3`) -/
 
-/-- Empty ring buffer satisfies `RingL0.wf` whenever `0 < cap`. -/
+/-- Any well-formed `RingL0` satisfies the circular tail invariant `tail = (head + count) % cap`. -/
+theorem ring_l0_tail_eq {s : RingL0} (hwf : s.wf) : s.tail_eq :=
+  hwf.2.2.2.2.2
+
+/-- Empty ring buffer satisfies `RingL0.wf` (including `tail_eq`) whenever `0 < cap`. -/
 theorem ring_l0_empty_wf {cap : Nat} (hCap : 0 < cap) :
     (RingL0.empty cap).wf := by
-  refine ⟨hCap, Nat.zero_le cap, List.length_replicate, hCap⟩
+  refine ⟨hCap, Nat.zero_le cap, List.length_replicate, hCap, hCap, ?_⟩
+  simp [RingL0.empty]
 
 /-- Exact capacity bound: `(gluingSeq s).length = s.count` and `≤ s.cap`. -/
 theorem ring_l0_capacity_bound {s : RingL0} (hwf : s.wf) :
@@ -221,32 +256,44 @@ theorem ring_l0_glue_wf {s : RingL0} (hwf : s.wf) :
     (glueL0ToL3 s).wf := by
   exact ⟨hwf.1, (ring_l0_capacity_bound hwf).2⟩
 
-/-- `sendL0` preserves `RingL0.wf`. -/
+/-- `sendL0` preserves `RingL0.wf`, including `tail < cap` and `tail = (head + count) % cap`. -/
 theorem ring_l0_send_wf {s : RingL0} {v : Nat} (hwf : s.wf) :
     (sendL0 s v).wf := by
-  rcases hwf with ⟨hCap, hCount, hBufLen, hHead⟩
+  rcases hwf with ⟨hCap, hCount, hBufLen, hHead, hTail, hTailEq⟩
   unfold sendL0
   split
   · rename_i hCond
     have hLt : s.count < s.cap := by
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
       exact hCond.2
-    refine ⟨hCap, Nat.succ_le_of_lt hLt, ?_, hHead⟩
-    simp [hBufLen]
-  · exact ⟨hCap, hCount, hBufLen, hHead⟩
+    refine ⟨hCap, Nat.succ_le_of_lt hLt, ?_, hHead, Nat.mod_lt _ hCap, ?_⟩
+    · simp [hBufLen]
+    · simp only
+      rw [hTailEq, mod_tail_succ]
+  · exact ⟨hCap, hCount, hBufLen, hHead, hTail, hTailEq⟩
 
-/-- Exact FIFO append refinement across circular wrap-around:
+/-- Explicit theorem: `sendL0` preserves the circular invariant `tail = (head + count) % cap`. -/
+theorem ring_l0_send_preserves_tail_eq {s : RingL0} {v : Nat} (hwf : s.wf) :
+    (sendL0 s v).tail_eq :=
+  (ring_l0_send_wf hwf).2.2.2.2.2
+
+/-- Exact FIFO append refinement across circular wrap-around using explicit mutable `tail`:
     when open with available capacity, `gluingSeq (sendL0 s v) = gluingSeq s ++ [v]`
     and `glueL0ToL3 (sendL0 s v) = (sendL3 (glueL0ToL3 s) v).1`. -/
 theorem ring_l0_send_refines_l3 {s : RingL0} {v : Nat}
     (hwf : s.wf) (hOpen : s.closed = false) (hLt : s.count < s.cap) :
     gluingSeq (sendL0 s v) = gluingSeq s ++ [v] ∧
     glueL0ToL3 (sendL0 s v) = (sendL3 (glueL0ToL3 s) v).1 := by
-  rcases hwf with ⟨hCap, _, hBufLen, hHead⟩
+  rcases hwf with ⟨hCap, _, hBufLen, hHead, hTail, hTailEq⟩
+  have hSlotEq : s.tail % s.cap = (s.head + s.count) % s.cap := by
+    rw [Nat.mod_eq_of_lt hTail, hTailEq]
   have hSendEq :
       sendL0 s v =
-        { s with buf := s.buf.set ((s.head + s.count) % s.cap) v, count := s.count + 1 } := by
-    simp [sendL0, hOpen, hLt]
+        { s with
+          buf := s.buf.set ((s.head + s.count) % s.cap) v,
+          tail := (s.tail + 1) % s.cap,
+          count := s.count + 1 } := by
+    simp [sendL0, hOpen, hLt, hSlotEq]
   have hTailLt : (s.head + s.count) % s.cap < s.buf.length := by
     rw [hBufLen]
     exact Nat.mod_lt _ hCap
@@ -280,24 +327,31 @@ theorem ring_l0_send_res_refines_l3 {s : RingL0} {v : Nat} (hwf : s.wf) :
     by_cases hLt : s.count < s.cap
     · have hLenLt : (gluingSeq s).length < s.cap := by simpa [gluingSeq] using hLt
       have ⟨hSeq, _⟩ := ring_l0_send_refines_l3 (v := v) hwf hCl hLt
-      have hSendEq :
-          sendL0 s v =
-            { s with buf := s.buf.set ((s.head + s.count) % s.cap) v, count := s.count + 1 } := by
+      have hSendClosed : (sendL0 s v).closed = false := by
         simp [sendL0, hCl, hLt]
-      simp only [sendL0Res, sendL3, glueL0ToL3, hCl, Bool.false_eq_true, ↓reduceIte, hLt, hLenLt, hSeq]
-      rw [hSendEq]
-      simp [hCl]
+      have hSendCap : (sendL0 s v).cap = s.cap := by
+        simp [sendL0, hCl, hLt]
+      simp only [sendL0Res, sendL3, glueL0ToL3, hCl, Bool.false_eq_true, ↓reduceIte, hLt, hLenLt,
+        hSeq, hSendClosed, hSendCap]
     · have hNotLenLt : ¬ (gluingSeq s).length < s.cap := by simpa [gluingSeq] using hLt
       simp [sendL0Res, sendL3, glueL0ToL3, hCl, hLt, hNotLenLt]
 
-/-- `recvL0` preserves `RingL0.wf`. -/
+/-- `recvL0` preserves `RingL0.wf`, including `tail = (head + count) % cap`. -/
 theorem ring_l0_recv_wf {s : RingL0} (hwf : s.wf) :
     (recvL0 s).1.wf := by
-  rcases hwf with ⟨hCap, hCount, hBufLen, hHead⟩
+  rcases hwf with ⟨hCap, hCount, hBufLen, hHead, hTail, hTailEq⟩
   unfold recvL0
   split
-  · refine ⟨hCap, Nat.le_trans (Nat.sub_le _ _) hCount, hBufLen, Nat.mod_lt _ hCap⟩
-  · exact ⟨hCap, hCount, hBufLen, hHead⟩
+  · rename_i hPos
+    refine ⟨hCap, Nat.le_trans (Nat.sub_le _ _) hCount, hBufLen, Nat.mod_lt _ hCap, hTail, ?_⟩
+    simp only
+    rw [hTailEq, mod_head_succ_count_pred hPos]
+  · exact ⟨hCap, hCount, hBufLen, hHead, hTail, hTailEq⟩
+
+/-- Explicit theorem: `recvL0` preserves the circular invariant `tail = (head + count) % cap`. -/
+theorem ring_l0_recv_preserves_tail_eq {s : RingL0} (hwf : s.wf) :
+    (recvL0 s).1.tail_eq :=
+  (ring_l0_recv_wf hwf).2.2.2.2.2
 
 /-- Exact FIFO pop refinement across circular wrap-around:
     when non-empty (`0 < s.count`), `recvL0 s` returns `(gluingSeq s).head?`,
@@ -307,14 +361,15 @@ theorem ring_l0_recv_refines_l3 {s : RingL0}
     (recvL0 s).2 = (gluingSeq s).head? ∧
     gluingSeq (recvL0 s).1 = (gluingSeq s).tail ∧
     (glueL0ToL3 (recvL0 s).1, (recvL0 s).2) = recvL3 (glueL0ToL3 s) := by
-  rcases hwf with ⟨hCap, _, _, hHead⟩
+  rcases hwf with ⟨hCap, _, _, hHead, _, _⟩
   obtain ⟨m, hm⟩ := Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hPos)
+  have hHeadMod : s.head % s.cap = s.head := Nat.mod_eq_of_lt hHead
   have hRecvEq :
       recvL0 s =
         ({ s with head := (s.head + 1) % s.cap, count := m }, some (s.buf.getD s.head 0)) := by
-    simp [recvL0, hm]
+    simp [recvL0, hm, hHeadMod]
   have hHeadZero : (s.head + 0) % s.cap = s.head := by
-    rw [Nat.add_zero, Nat.mod_eq_of_lt hHead]
+    rw [Nat.add_zero, hHeadMod]
   have hGluingCons :
       gluingSeq s =
         s.buf.getD s.head 0 ::
@@ -337,25 +392,46 @@ theorem ring_l0_recv_refines_l3 {s : RingL0}
     simp
   exact ⟨hHeadEq, hTailEq, hSim⟩
 
-/-- Sender-side close preserves `RingL0.wf` and refines `closeTxL3`. -/
+/-- Total simulation of `recvL0` against `recvL3` covering both empty and non-empty states. -/
+theorem ring_l0_recv_total_refines_l3 {s : RingL0} (hwf : s.wf) :
+    (glueL0ToL3 (recvL0 s).1, (recvL0 s).2) = recvL3 (glueL0ToL3 s) := by
+  by_cases hPos : 0 < s.count
+  · exact (ring_l0_recv_refines_l3 hwf hPos).2.2
+  · have hZero : s.count = 0 := by omega
+    simp [recvL0, recvL3, glueL0ToL3, gluingSeq, hZero]
+
+/-- Sender-side close preserves `RingL0.wf` (including `tail_eq`) and refines `closeTxL3`. -/
 theorem ring_l0_close_tx_refines_l3 {s : RingL0} (hwf : s.wf) :
     (closeTxL0 s).wf ∧ glueL0ToL3 (closeTxL0 s) = closeTxL3 (glueL0ToL3 s) := by
   refine ⟨hwf, ?_⟩
   rfl
 
-/-- Receiver-side close (`closeRxL0`) sets `closed = true`, `count = 0`, preserves `wf`,
-    drains the exact `gluingSeq s` in FIFO order (zero `once` payload loss), and
-    simulates `closeRxL3`. -/
+/-- Explicit theorem: `closeTxL0` preserves the circular invariant `tail = (head + count) % cap`. -/
+theorem ring_l0_close_tx_preserves_tail_eq {s : RingL0} (hwf : s.wf) :
+    (closeTxL0 s).tail_eq :=
+  (ring_l0_close_tx_refines_l3 hwf).1.2.2.2.2.2
+
+/-- Receiver-side close (`closeRxL0`) sets `closed = true`, resets `head = tail = count = 0`,
+    preserves `wf` (including `tail_eq`), drains the exact `gluingSeq s` in FIFO order
+    (zero `once` payload loss), and simulates `closeRxL3`. -/
 theorem ring_l0_close_rx_drains_exact {s : RingL0} (hwf : s.wf) :
     (closeRxL0 s).1.closed = true ∧
     (closeRxL0 s).1.count = 0 ∧
     (closeRxL0 s).1.wf ∧
     (closeRxL0 s).2 = gluingSeq s ∧
     (glueL0ToL3 (closeRxL0 s).1, (closeRxL0 s).2) = closeRxL3 (glueL0ToL3 s) := by
-  rcases hwf with ⟨hCap, _, hBufLen, hHead⟩
+  rcases hwf with ⟨hCap, _, hBufLen, hHead, _, _⟩
   have hDrain : drainLoop s.buf s.cap s.head s.count = gluingSeq s :=
     drainLoop_eq_range_map s.buf s.cap hCap s.count s.head hHead
-  refine ⟨rfl, rfl, ⟨hCap, Nat.zero_le s.cap, hBufLen, hHead⟩, hDrain, ?_⟩
+  have hWfClosed : (closeRxL0 s).1.wf := by
+    refine ⟨hCap, Nat.zero_le s.cap, hBufLen, hCap, hCap, ?_⟩
+    simp [closeRxL0]
+  refine ⟨rfl, rfl, hWfClosed, hDrain, ?_⟩
   simp [closeRxL0, closeRxL3, glueL0ToL3, gluingSeq, hDrain]
+
+/-- Explicit theorem: `closeRxL0` preserves the circular invariant `tail = (head + count) % cap`. -/
+theorem ring_l0_close_rx_preserves_tail_eq {s : RingL0} (hwf : s.wf) :
+    (closeRxL0 s).1.tail_eq :=
+  (ring_l0_close_rx_drains_exact hwf).2.2.1.2.2.2.2.2
 
 end SemanticZoom.ChannelL0L3

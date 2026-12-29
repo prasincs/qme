@@ -387,6 +387,7 @@ fn type_safety_float_secret_fixed_width_and_generics() {
     );
 
     // 4d. `Float` stays strictly outside exact integer `qme-smt` LIA lowering (ADR-019)
+    //     and fails closed with `E-SMT-Unproved` (never silently accepted, never spurious `E-SMT-Refuted`)
     let float_smt_isolated = r#"
         fn fp_no_lia(x: Float) -> Float {
           let y: Float = x + 1.5;
@@ -396,7 +397,12 @@ fn type_safety_float_secret_fixed_width_and_generics() {
     "#;
     let rep = check_source(float_smt_isolated);
     assert!(
-        rep.diagnostics.is_empty(),
+        rep.diagnostics.iter().any(|d| d.code == "E-SMT-Unproved"),
+        "Float proof assert must fail closed with E-SMT-Unproved: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.code == "E-SMT-Refuted"),
         "Float formulas must bypass exact integer LIA lowering without spurious E-SMT-Refuted: {:?}",
         rep.diagnostics
     );

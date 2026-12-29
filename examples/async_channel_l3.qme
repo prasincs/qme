@@ -558,8 +558,10 @@ fn channel_l0_test_close_semantics(cap: Nat) -> Bool {
   if !peek0_ok || channel_l0_available_space(ch) != safe_cap - 3 {
     ok = false;
   }
-  if channel_l0_next_slot(safe_cap - 1, safe_cap) != 0 {
-    ok = false;
+  if safe_cap > 0 {
+    if channel_l0_next_slot(safe_cap - 1, safe_cap) != 0 {
+      ok = false;
+    }
   }
 
   // Pop one item to advance head, then push two more so tail wraps around!

@@ -78,6 +78,8 @@ jobs:
           cargo test --release -p qme-core --test m25_credibility_fixes -- --nocapture
           cargo test --release -p qme-core --test m3_channel_oracle -- --nocapture
           cargo test --release -p qme-core --test m4_types_and_clbg -- --nocapture
+          cargo test --release -p qme-core --test m4_soundness_smt -- --nocapture
+          cargo test --release -p qme-core --test m4_compiled_effects -- --nocapture
           cargo test --release -p qme-core --test tree_perf_bench -- --nocapture
           cargo test --release -p qme-core --test native_codegen_bench -- --nocapture
           cargo test --release -p qme-salsa --test cross_module_compile_scale -- --nocapture

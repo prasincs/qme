@@ -300,7 +300,7 @@ fn splay_delete(a: unique Array<Int, m>, key: Int) -> unique Array<Int, m> {
 
 // Iterative in-order traversal using an explicit stack array (returns `[count, k_0, k_1, ...]`).
 fn splay_inorder(a: unique Array<Int, m>) -> unique Array<Int, r> {
-  let cap: Nat = a[2];
+  let cap: Int = a[2];
   let mut stack: unique Array<Int, cap> = Array::fill(cap + 1, -1);
   let mut sp: Int = 0;
   let mut vals: unique Array<Int, cap> = Array::fill(cap + 1, 0);

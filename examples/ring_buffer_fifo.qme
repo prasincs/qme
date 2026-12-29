@@ -15,7 +15,7 @@ fn ring_push(
   buf: unique Array<Int, cap>,
   head: Nat,
   len: Nat,
-  cap: Nat,
+  cap: { c: Nat | c > 0 },
   val: Int,
 ) -> (unique Array<Int, cap>, Nat, Nat) {
   let idx: { i: Nat | i < cap } = (head + len) % cap;
@@ -28,15 +28,19 @@ fn ring_pop(
   buf: unique Array<Int, cap>,
   head: Nat,
   len: Nat,
-  cap: Nat,
+  cap: { c: Nat | c > 0 },
 ) -> (unique Array<Int, cap>, Nat, Nat, Int) {
   let out: Int = region r {
     let view: local Array<Int, cap> = buf.borrow(r);
     view.get(head)
   };
   let next_head: { i: Nat | i < cap } = (head + 1) % cap;
+  let mut next_len: Nat = 0;
+  if len > 0 {
+    next_len = len - 1;
+  }
   obs { #probe(head, next_head, out); }
-  return (buf, next_head, len - 1, out);
+  return (buf, next_head, next_len, out);
 }
 
 // Live-evaluable harness: capacity 4, push 10, 20, 30 -> pop 10, 20 -> push 40, 50 (wraps!) -> pop 30, 40, 50.

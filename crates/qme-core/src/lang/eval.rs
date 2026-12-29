@@ -4,7 +4,12 @@
 //! `defeq(...)`, and `while ... decreases` clause with unit `()` / erased form prior to MIR
 //! lowering, and evaluates pure zero-argument functions to verify operational equivalence.
 
-use crate::lang::ast::{BinOp, Block, Expr, FnDecl, Item, MatchArm, Pattern, Program, Stmt, UnOp};
+use crate::codegen_rust::extern_fn_default_bool;
+use crate::effects::ControlFlowLinearity;
+use crate::lang::ast::{
+    BinOp, Block, EffectDecl, Expr, ExternFnDecl, FnDecl, Item, MatchArm, Pattern, Program, Stmt,
+    TypeExpr, TypeKind, UnOp,
+};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
@@ -584,6 +589,124 @@ pub fn eval_fn_call_in_program(
     eval_fn_with_args(target_fn, args, fns)
 }
 
+/// Structured abort payload produced by an `AbortiveOneShot` effect operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalAbort {
+    pub effect: String,
+    pub op: String,
+    pub code: i128,
+}
+
+/// Result of evaluating a function inside a full [`Program`] (including effects and `extern fn` hooks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalProgramOutcome {
+    pub result: Result<EvalValue, EvalAbort>,
+    pub extern_log: Vec<String>,
+}
+
+/// Evaluates any function in `program` (including functions declaring effects, `provide`/`perform`,
+/// abort-only `defer`, and `extern fn` calls) with optional boolean overrides for `extern fn` hooks.
+///
+/// Capability parameters (`Cap<Eff>`) are supplied automatically as default handlers; pass only
+/// non-capability arguments, OR pass `EvalValue::Unit` placeholders for capability parameters
+/// (either arity is accepted).
+pub fn eval_program_fn_with_hooks(
+    program: &Program,
+    callee: &str,
+    args: Vec<EvalValue>,
+    extern_bool_overrides: BTreeMap<String, bool>,
+    erased: bool,
+) -> Result<EvalProgramOutcome, String> {
+    let mut fns = BTreeMap::new();
+    let mut effects = BTreeMap::new();
+    let mut extern_fns = BTreeMap::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(f) => {
+                let decl = if erased {
+                    erase_fn_grade0(f)
+                } else {
+                    f.clone()
+                };
+                fns.insert(decl.name.clone(), decl);
+            }
+            Item::Effect(eff) => {
+                effects.insert(eff.name.clone(), eff.clone());
+            }
+            Item::ExternFn(ef) => {
+                extern_fns.insert(ef.name.clone(), ef.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let target_fn = fns
+        .get(callee)
+        .ok_or_else(|| format!("unknown function `{callee}` in program"))?
+        .clone();
+
+    let non_cap_count = target_fn
+        .params
+        .iter()
+        .filter(|p| p.ty.cap_effect_name().is_none())
+        .count();
+    let full_arity = args.len() == target_fn.params.len();
+    if !full_arity && args.len() != non_cap_count {
+        return Err(format!(
+            "function `{callee}` expected {} (or {} non-cap) arg(s), got {}",
+            target_fn.params.len(),
+            non_cap_count,
+            args.len()
+        ));
+    }
+
+    let mut ctx = EvalCtx {
+        fns: &fns,
+        effects,
+        extern_fns,
+        extern_bool_overrides,
+        extern_log: Vec::new(),
+        handlers: Vec::new(),
+        cap_bindings: BTreeMap::new(),
+    };
+
+    let mut env = BTreeMap::new();
+    let mut arg_iter = args.into_iter();
+    for param in &target_fn.params {
+        if let Some(eff_name) = param.ty.cap_effect_name() {
+            if full_arity {
+                let _ = arg_iter.next();
+            }
+            let cfl = ctx.effect_cfl(eff_name);
+            let hid = ctx.handlers.len();
+            ctx.handlers.push(EvalHandlerState {
+                effect: eff_name.to_string(),
+                cfl,
+                resumes: 0,
+                fair_turn: 0,
+                aborts: 0,
+            });
+            ctx.cap_bindings.insert(param.name.clone(), hid);
+            env.insert(param.name.clone(), EvalValue::Unit);
+        } else {
+            let val = arg_iter.next().expect("arity checked");
+            env.insert(param.name.clone(), val);
+        }
+    }
+
+    let mut fuel = 5_000_000usize;
+    let result = match eval_block(&target_fn.body, &mut env, &mut ctx, &mut fuel) {
+        Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+        Err(EvalErr::Abort(ab)) => Err(ab),
+        Err(EvalErr::Error(msg)) => return Err(msg),
+    };
+
+    Ok(EvalProgramOutcome {
+        result,
+        extern_log: ctx.extern_log,
+    })
+}
+
 fn eval_fn_with_args(
     f: &FnDecl,
     args: Vec<EvalValue>,
@@ -608,9 +731,14 @@ fn eval_fn_with_args(
     for (param, val) in f.params.iter().zip(args) {
         env.insert(param.name.clone(), val);
     }
+    let mut ctx = EvalCtx::pure_only(fns);
     let mut fuel = 5_000_000usize;
-    match eval_block(&f.body, &mut env, fns, &mut fuel) {
+    match eval_block(&f.body, &mut env, &mut ctx, &mut fuel) {
         Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+        Err(EvalErr::Abort(ab)) => Err(format!(
+            "unhandled abort from `{}.{}` (code {}) during pure eval",
+            ab.effect, ab.op, ab.code
+        )),
         Err(EvalErr::Error(msg)) => Err(msg),
     }
 }
@@ -622,15 +750,67 @@ pub(crate) fn eval_expr_in_env(
     fns: &BTreeMap<String, FnDecl>,
 ) -> Result<EvalValue, String> {
     let mut local_env = env.clone();
+    let mut ctx = EvalCtx::pure_only(fns);
     let mut fuel = 1_000_000usize;
-    match eval_expr(expr, &mut local_env, fns, &mut fuel) {
+    match eval_expr(expr, &mut local_env, &mut ctx, &mut fuel) {
         Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+        Err(EvalErr::Abort(ab)) => Err(format!(
+            "unhandled abort from `{}.{}` (code {}) during pure eval",
+            ab.effect, ab.op, ab.code
+        )),
         Err(EvalErr::Error(msg)) => Err(msg),
+    }
+}
+
+struct EvalHandlerState {
+    effect: String,
+    cfl: ControlFlowLinearity,
+    resumes: i128,
+    fair_turn: i128,
+    aborts: i128,
+}
+
+struct EvalCtx<'a> {
+    fns: &'a BTreeMap<String, FnDecl>,
+    effects: BTreeMap<String, EffectDecl>,
+    extern_fns: BTreeMap<String, ExternFnDecl>,
+    extern_bool_overrides: BTreeMap<String, bool>,
+    extern_log: Vec<String>,
+    handlers: Vec<EvalHandlerState>,
+    cap_bindings: BTreeMap<String, usize>,
+}
+
+impl<'a> EvalCtx<'a> {
+    fn pure_only(fns: &'a BTreeMap<String, FnDecl>) -> Self {
+        Self {
+            fns,
+            effects: BTreeMap::new(),
+            extern_fns: BTreeMap::new(),
+            extern_bool_overrides: BTreeMap::new(),
+            extern_log: Vec::new(),
+            handlers: Vec::new(),
+            cap_bindings: BTreeMap::new(),
+        }
+    }
+
+    fn effect_cfl(&self, eff_name: &str) -> ControlFlowLinearity {
+        if let Some(decl) = self.effects.get(eff_name) {
+            return decl.cfl;
+        }
+        let lower = eff_name.to_ascii_lowercase();
+        if lower.contains("cancel") || lower.contains("abort") || lower.contains("fail") {
+            ControlFlowLinearity::AbortiveOneShot
+        } else if lower.contains("choice") {
+            ControlFlowLinearity::Multishot
+        } else {
+            ControlFlowLinearity::LinearOneShot
+        }
     }
 }
 
 enum EvalErr {
     Return(EvalValue),
+    Abort(EvalAbort),
     Error(String),
 }
 
@@ -638,10 +818,38 @@ fn eval_err(msg: impl Into<String>) -> EvalErr {
     EvalErr::Error(msg.into())
 }
 
+fn default_value_for_type(ty: &TypeExpr) -> EvalValue {
+    match &ty.kind {
+        TypeKind::Unit | TypeKind::View | TypeKind::Cap(_) => EvalValue::Unit,
+        TypeKind::Bool => EvalValue::Bool(false),
+        TypeKind::Int
+        | TypeKind::Nat
+        | TypeKind::U8
+        | TypeKind::U32
+        | TypeKind::U64
+        | TypeKind::I64
+        | TypeKind::Usize => EvalValue::Int(0),
+        TypeKind::Float => EvalValue::Float(0.0),
+        TypeKind::String => EvalValue::Str(String::new()),
+        TypeKind::Refined { base, .. } => default_value_for_type(base),
+        TypeKind::Tuple(elems) => {
+            EvalValue::Tuple(elems.iter().map(default_value_for_type).collect())
+        }
+        TypeKind::Named { name, .. } => {
+            if matches!(name.as_str(), "Array" | "Vec" | "Seq") {
+                EvalValue::Array(Vec::new())
+            } else {
+                EvalValue::Int(0)
+            }
+        }
+        TypeKind::Fn { .. } => EvalValue::Unit,
+    }
+}
+
 fn eval_block(
     block: &Block,
     env: &mut BTreeMap<String, EvalValue>,
-    fns: &BTreeMap<String, FnDecl>,
+    ctx: &mut EvalCtx<'_>,
     fuel: &mut usize,
 ) -> Result<EvalValue, EvalErr> {
     for stmt in &block.stmts {
@@ -661,7 +869,7 @@ fn eval_block(
                 if grade.is_erased() || ty.as_ref().is_some_and(|t| t.is_view()) {
                     continue;
                 }
-                let v = eval_expr(value, env, fns, fuel)?;
+                let v = eval_expr(value, env, ctx, fuel)?;
                 env.insert(name.clone(), v);
             }
             Stmt::LetTuple {
@@ -674,7 +882,7 @@ fn eval_block(
                 if grade.is_erased() || ty.as_ref().is_some_and(|t| t.is_view()) {
                     continue;
                 }
-                let v = eval_expr(value, env, fns, fuel)?;
+                let v = eval_expr(value, env, ctx, fuel)?;
                 let EvalValue::Tuple(elems) = v else {
                     return Err(eval_err(format!(
                         "tuple destructuring expected Tuple, got {v}"
@@ -694,7 +902,7 @@ fn eval_block(
                 }
             }
             Stmt::Assign { name, value, .. } => {
-                let v = eval_expr(value, env, fns, fuel)?;
+                let v = eval_expr(value, env, ctx, fuel)?;
                 env.insert(name.clone(), v);
             }
             Stmt::IndexAssign {
@@ -703,7 +911,7 @@ fn eval_block(
                 value,
                 ..
             } => {
-                let idx = match eval_expr(index, env, fns, fuel)? {
+                let idx = match eval_expr(index, env, ctx, fuel)? {
                     EvalValue::Int(n) if n >= 0 => n as usize,
                     other => {
                         return Err(eval_err(format!(
@@ -711,7 +919,7 @@ fn eval_block(
                         )));
                     }
                 };
-                let val = eval_expr(value, env, fns, fuel)?;
+                let val = eval_expr(value, env, ctx, fuel)?;
                 let slot_ref = env.get_mut(target).ok_or_else(|| {
                     eval_err(format!("unbound variable `{target}` in index assignment"))
                 })?;
@@ -733,7 +941,7 @@ fn eval_block(
                 }
             }
             Stmt::Return { value, .. } => {
-                return Err(EvalErr::Return(eval_expr(value, env, fns, fuel)?));
+                return Err(EvalErr::Return(eval_expr(value, env, ctx, fuel)?));
             }
             Stmt::For {
                 var,
@@ -743,7 +951,7 @@ fn eval_block(
                 body,
                 ..
             } => {
-                let s = match eval_expr(start, env, fns, fuel)? {
+                let s = match eval_expr(start, env, ctx, fuel)? {
                     EvalValue::Int(n) => n,
                     other => {
                         return Err(eval_err(format!(
@@ -751,7 +959,7 @@ fn eval_block(
                         )));
                     }
                 };
-                let e = match eval_expr(end, env, fns, fuel)? {
+                let e = match eval_expr(end, env, ctx, fuel)? {
                     EvalValue::Int(n) => n,
                     other => {
                         return Err(eval_err(format!(
@@ -763,7 +971,7 @@ fn eval_block(
                 let mut cur = s;
                 while if *inclusive { cur <= e } else { cur < e } {
                     env.insert(var.clone(), EvalValue::Int(cur));
-                    eval_block(body, env, fns, fuel)?;
+                    eval_block(body, env, ctx, fuel)?;
                     cur = cur
                         .checked_add(1)
                         .ok_or_else(|| eval_err("integer overflow in `for` loop"))?;
@@ -778,7 +986,7 @@ fn eval_block(
                 }
             }
             Stmt::While { cond, body, .. } => {
-                while match eval_expr(cond, env, fns, fuel)? {
+                while match eval_expr(cond, env, ctx, fuel)? {
                     EvalValue::Bool(b) => b,
                     other => {
                         return Err(eval_err(format!(
@@ -786,7 +994,7 @@ fn eval_block(
                         )));
                     }
                 } {
-                    eval_block(body, env, fns, fuel)?;
+                    eval_block(body, env, ctx, fuel)?;
                 }
             }
             Stmt::If {
@@ -795,7 +1003,7 @@ fn eval_block(
                 else_block,
                 ..
             } => {
-                let b = match eval_expr(cond, env, fns, fuel)? {
+                let b = match eval_expr(cond, env, ctx, fuel)? {
                     EvalValue::Bool(b) => b,
                     other => {
                         return Err(eval_err(format!(
@@ -804,24 +1012,36 @@ fn eval_block(
                     }
                 };
                 if b {
-                    eval_block(then_block, env, fns, fuel)?;
+                    eval_block(then_block, env, ctx, fuel)?;
                 } else if let Some(eb) = else_block {
-                    eval_block(eb, env, fns, fuel)?;
+                    eval_block(eb, env, ctx, fuel)?;
                 }
             }
-            Stmt::Defer { body, .. } => {
-                eval_block(body, env, fns, fuel)?;
-            }
+            Stmt::Defer { cleanup, body, .. } => match eval_block(body, env, ctx, fuel) {
+                Ok(_) => {
+                    // Normal scope completion: abort-only `defer` cleanup MUST NOT run!
+                }
+                Err(EvalErr::Return(v)) => {
+                    // Normal return: abort-only `defer` cleanup MUST NOT run!
+                    return Err(EvalErr::Return(v));
+                }
+                Err(EvalErr::Abort(ab)) => {
+                    // Abnormal abortive exit: run `cleanup` ONCE (LIFO across nested defers) and propagate!
+                    let _ = eval_expr(cleanup, env, ctx, fuel)?;
+                    return Err(EvalErr::Abort(ab));
+                }
+                Err(EvalErr::Error(msg)) => return Err(EvalErr::Error(msg)),
+            },
             Stmt::Loop { .. } => {
                 return Err(eval_err("cannot pure-eval unbounded `loop`"));
             }
             Stmt::Expr { expr, .. } => {
-                let _ = eval_expr(expr, env, fns, fuel)?;
+                let _ = eval_expr(expr, env, ctx, fuel)?;
             }
         }
     }
     if let Some(tail) = &block.tail_expr {
-        eval_expr(tail, env, fns, fuel)
+        eval_expr(tail, env, ctx, fuel)
     } else {
         Ok(EvalValue::Unit)
     }
@@ -830,7 +1050,7 @@ fn eval_block(
 fn eval_expr(
     expr: &Expr,
     env: &mut BTreeMap<String, EvalValue>,
-    fns: &BTreeMap<String, FnDecl>,
+    ctx: &mut EvalCtx<'_>,
     fuel: &mut usize,
 ) -> Result<EvalValue, EvalErr> {
     if *fuel == 0 {
@@ -863,7 +1083,7 @@ fn eval_expr(
                 Err(eval_err(format!("unbound variable `{name}` during pure eval")))
             }
         }
-        Expr::Unary { op, operand, .. } => match (op, eval_expr(operand, env, fns, fuel)?) {
+        Expr::Unary { op, operand, .. } => match (op, eval_expr(operand, env, ctx, fuel)?) {
             (UnOp::Not, EvalValue::Bool(b)) => Ok(EvalValue::Bool(!b)),
             (UnOp::Neg, EvalValue::Int(n)) => n
                 .checked_neg()
@@ -874,7 +1094,7 @@ fn eval_expr(
         },
         Expr::Binary { op, lhs, rhs, .. } => {
             if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
-                let l = match eval_expr(lhs, env, fns, fuel)? {
+                let l = match eval_expr(lhs, env, ctx, fuel)? {
                     EvalValue::Bool(b) => b,
                     other => {
                         return Err(eval_err(format!("invalid binary `{op}` lhs `{other}`")));
@@ -885,7 +1105,7 @@ fn eval_expr(
                         if !l {
                             Ok(EvalValue::Bool(false))
                         } else {
-                            match eval_expr(rhs, env, fns, fuel)? {
+                            match eval_expr(rhs, env, ctx, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
                                 other => Err(eval_err(format!("invalid binary `&&` rhs `{other}`"))),
                             }
@@ -895,7 +1115,7 @@ fn eval_expr(
                         if l {
                             Ok(EvalValue::Bool(true))
                         } else {
-                            match eval_expr(rhs, env, fns, fuel)? {
+                            match eval_expr(rhs, env, ctx, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
                                 other => Err(eval_err(format!("invalid binary `||` rhs `{other}`"))),
                             }
@@ -905,7 +1125,7 @@ fn eval_expr(
                         if !l {
                             Ok(EvalValue::Bool(true))
                         } else {
-                            match eval_expr(rhs, env, fns, fuel)? {
+                            match eval_expr(rhs, env, ctx, fuel)? {
                                 EvalValue::Bool(r) => Ok(EvalValue::Bool(r)),
                                 other => Err(eval_err(format!("invalid binary `=>` rhs `{other}`"))),
                             }
@@ -914,8 +1134,8 @@ fn eval_expr(
                     _ => unreachable!(),
                 };
             }
-            let l = eval_expr(lhs, env, fns, fuel)?;
-            let r = eval_expr(rhs, env, fns, fuel)?;
+            let l = eval_expr(lhs, env, ctx, fuel)?;
+            let r = eval_expr(rhs, env, ctx, fuel)?;
             match (op, l, r) {
                 (BinOp::Add, EvalValue::Int(a), EvalValue::Int(b)) => a
                     .checked_add(b)
@@ -989,25 +1209,25 @@ fn eval_expr(
         }
         Expr::Call { callee, args, .. } => {
             if callee == "sqrt_f64" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Float(x) => Ok(EvalValue::Float(x.sqrt())),
                     other => Err(eval_err(format!("sqrt_f64 expected Float, got {other}"))),
                 };
             }
             if callee == "abs_f64" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Float(x) => Ok(EvalValue::Float(x.abs())),
                     other => Err(eval_err(format!("abs_f64 expected Float, got {other}"))),
                 };
             }
             if callee == "int_to_float" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Int(n) => Ok(EvalValue::Float(n as f64)),
                     other => Err(eval_err(format!("int_to_float expected Int, got {other}"))),
                 };
             }
             if callee == "float_to_int" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Float(x) => Ok(EvalValue::Int(x as i128)),
                     other => Err(eval_err(format!(
                         "float_to_int expected Float, got {other}"
@@ -1015,7 +1235,7 @@ fn eval_expr(
                 };
             }
             if callee == "print_float" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Float(x) => {
                         println!("{x}");
                         Ok(EvalValue::Unit)
@@ -1024,7 +1244,7 @@ fn eval_expr(
                 };
             }
             if callee == "Array::fill" && args.len() == 2 {
-                let len = match eval_expr(&args[0], env, fns, fuel)? {
+                let len = match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Int(n) if (0..=100_000).contains(&n) => n as usize,
                     other => {
                         return Err(eval_err(format!(
@@ -1032,17 +1252,17 @@ fn eval_expr(
                         )));
                     }
                 };
-                let init = eval_expr(&args[1], env, fns, fuel)?;
+                let init = eval_expr(&args[1], env, ctx, fuel)?;
                 return Ok(EvalValue::Array(vec![init; len]));
             }
             if callee == "Array::clone" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Array(elems) => Ok(EvalValue::Array(elems)),
                     other => Err(eval_err(format!("Array::clone expected Array, got {other}"))),
                 };
             }
             if callee == "carry_split" && args.len() == 2 {
-                let x = match eval_expr(&args[0], env, fns, fuel)? {
+                let x = match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Int(n) if n >= 0 => n,
                     other => {
                         return Err(eval_err(format!(
@@ -1050,7 +1270,7 @@ fn eval_expr(
                         )));
                     }
                 };
-                let width = match eval_expr(&args[1], env, fns, fuel)? {
+                let width = match eval_expr(&args[1], env, ctx, fuel)? {
                     EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
                     other => {
                         return Err(eval_err(format!(
@@ -1065,7 +1285,7 @@ fn eval_expr(
                 ]));
             }
             if callee == "carry_split_signed" && args.len() == 2 {
-                let x = match eval_expr(&args[0], env, fns, fuel)? {
+                let x = match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Int(n) => n,
                     other => {
                         return Err(eval_err(format!(
@@ -1073,7 +1293,7 @@ fn eval_expr(
                         )));
                     }
                 };
-                let width = match eval_expr(&args[1], env, fns, fuel)? {
+                let width = match eval_expr(&args[1], env, ctx, fuel)? {
                     EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
                     other => {
                         return Err(eval_err(format!(
@@ -1097,10 +1317,10 @@ fn eval_expr(
                 ]));
             }
             if callee == "declassify_ct" && args.len() == 1 {
-                return eval_expr(&args[0], env, fns, fuel);
+                return eval_expr(&args[0], env, ctx, fuel);
             }
             if callee == "print_str" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Str(s) => {
                         println!("{s}");
                         Ok(EvalValue::Unit)
@@ -1109,7 +1329,7 @@ fn eval_expr(
                 };
             }
             if callee == "print_int" && args.len() == 1 {
-                return match eval_expr(&args[0], env, fns, fuel)? {
+                return match eval_expr(&args[0], env, ctx, fuel)? {
                     EvalValue::Int(n) => {
                         println!("{n}");
                         Ok(EvalValue::Unit)
@@ -1117,7 +1337,7 @@ fn eval_expr(
                     other => Err(eval_err(format!("print_int expected Int, got {other}"))),
                 };
             }
-            if let Some(target_fn) = fns.get(callee) {
+            if let Some(target_fn) = ctx.fns.get(callee) {
                 if target_fn.params.len() != args.len() {
                     return Err(eval_err(format!(
                         "function `{callee}` expected {} arg(s), got {}",
@@ -1126,19 +1346,81 @@ fn eval_expr(
                     )));
                 }
                 let mut call_env = BTreeMap::new();
+                let mut callee_caps = BTreeMap::new();
                 for (param, arg_expr) in target_fn.params.iter().zip(args.iter()) {
-                    let val = eval_expr(arg_expr, env, fns, fuel)?;
-                    call_env.insert(param.name.clone(), val);
+                    if param.ty.cap_effect_name().is_some() {
+                        if let Expr::Var(vname, _) = arg_expr
+                            && let Some(&hid) = ctx.cap_bindings.get(vname)
+                        {
+                            callee_caps.insert(param.name.clone(), hid);
+                        }
+                        call_env.insert(param.name.clone(), EvalValue::Unit);
+                    } else {
+                        let val = eval_expr(arg_expr, env, ctx, fuel)?;
+                        call_env.insert(param.name.clone(), val);
+                    }
                 }
-                return match eval_block(&target_fn.body, &mut call_env, fns, fuel) {
+                let saved_caps = std::mem::replace(&mut ctx.cap_bindings, callee_caps);
+                let res = eval_block(&target_fn.body, &mut call_env, ctx, fuel);
+                ctx.cap_bindings = saved_caps;
+                return match res {
                     Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+                    Err(EvalErr::Abort(ab)) => Err(EvalErr::Abort(ab)),
                     Err(EvalErr::Error(msg)) => Err(EvalErr::Error(msg)),
                 };
+            }
+            if let Some(ef) = ctx.extern_fns.get(callee).cloned() {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for (param, arg_expr) in ef.params.iter().zip(args.iter()) {
+                    if param.ty.cap_effect_name().is_some() {
+                        eval_args.push(EvalValue::Unit);
+                    } else {
+                        eval_args.push(eval_expr(arg_expr, env, ctx, fuel)?);
+                    }
+                }
+                ctx.extern_log.push(ef.name.clone());
+                let val = match &ef.ret_ty.kind {
+                    TypeKind::Unit | TypeKind::View | TypeKind::Cap(_) => EvalValue::Unit,
+                    TypeKind::Bool => {
+                        let b = ctx
+                            .extern_bool_overrides
+                            .get(&ef.name)
+                            .copied()
+                            .unwrap_or_else(|| extern_fn_default_bool(&ef.name));
+                        EvalValue::Bool(b)
+                    }
+                    TypeKind::Int
+                    | TypeKind::Nat
+                    | TypeKind::U8
+                    | TypeKind::U32
+                    | TypeKind::U64
+                    | TypeKind::I64
+                    | TypeKind::Usize => eval_args
+                        .iter()
+                        .find_map(|v| match v {
+                            EvalValue::Int(n) => Some(EvalValue::Int(*n)),
+                            _ => None,
+                        })
+                        .unwrap_or(EvalValue::Int(0)),
+                    TypeKind::Named { name, .. }
+                        if !matches!(name.as_str(), "Array" | "Vec" | "Seq") =>
+                    {
+                        eval_args
+                            .iter()
+                            .find_map(|v| match v {
+                                EvalValue::Int(n) => Some(EvalValue::Int(*n)),
+                                _ => None,
+                            })
+                            .unwrap_or(EvalValue::Int(0))
+                    }
+                    _ => default_value_for_type(&ef.ret_ty),
+                };
+                return Ok(val);
             }
             if let Some((enum_name, variant)) = callee.rsplit_once("::") {
                 let mut fields = Vec::with_capacity(args.len());
                 for a in args {
-                    fields.push(eval_expr(a, env, fns, fuel)?);
+                    fields.push(eval_expr(a, env, ctx, fuel)?);
                 }
                 return Ok(EvalValue::Enum {
                     enum_name: enum_name.to_string(),
@@ -1156,10 +1438,10 @@ fn eval_expr(
             args,
             ..
         } => {
-            let recv = eval_expr(receiver, env, fns, fuel)?;
+            let recv = eval_expr(receiver, env, ctx, fuel)?;
             match (recv, method.as_str()) {
                 (EvalValue::Array(mut elems), "set_inplace") if args.len() == 2 => {
-                    let idx = match eval_expr(&args[0], env, fns, fuel)? {
+                    let idx = match eval_expr(&args[0], env, ctx, fuel)? {
                         EvalValue::Int(n) if n >= 0 => n as usize,
                         other => {
                             return Err(eval_err(format!(
@@ -1167,7 +1449,7 @@ fn eval_expr(
                             )));
                         }
                     };
-                    let val = eval_expr(&args[1], env, fns, fuel)?;
+                    let val = eval_expr(&args[1], env, ctx, fuel)?;
                     let len = elems.len();
                     let slot = elems.get_mut(idx).ok_or_else(|| {
                         eval_err(format!("set_inplace index {idx} out of bounds (len {len})"))
@@ -1177,7 +1459,7 @@ fn eval_expr(
                 }
                 (EvalValue::Array(elems), "borrow") => Ok(EvalValue::Array(elems)),
                 (EvalValue::Array(elems), "get") if args.len() == 1 => {
-                    let idx = match eval_expr(&args[0], env, fns, fuel)? {
+                    let idx = match eval_expr(&args[0], env, ctx, fuel)? {
                         EvalValue::Int(n) if n >= 0 => n as usize,
                         other => return Err(eval_err(format!("get expected index, got {other}"))),
                     };
@@ -1195,8 +1477,8 @@ fn eval_expr(
             }
         }
         Expr::Index { base, index, .. } => {
-            let b = eval_expr(base, env, fns, fuel)?;
-            let idx = match eval_expr(index, env, fns, fuel)? {
+            let b = eval_expr(base, env, ctx, fuel)?;
+            let idx = match eval_expr(index, env, ctx, fuel)? {
                 EvalValue::Int(n) if n >= 0 => n as usize,
                 other => {
                     return Err(eval_err(format!(
@@ -1214,21 +1496,21 @@ fn eval_expr(
         Expr::Tuple(elems, _) => {
             let mut vals = Vec::with_capacity(elems.len());
             for e in elems {
-                vals.push(eval_expr(e, env, fns, fuel)?);
+                vals.push(eval_expr(e, env, ctx, fuel)?);
             }
             Ok(EvalValue::Tuple(vals))
         }
         Expr::ArrayLit(elems, _) => {
             let mut vals = Vec::with_capacity(elems.len());
             for e in elems {
-                vals.push(eval_expr(e, env, fns, fuel)?);
+                vals.push(eval_expr(e, env, ctx, fuel)?);
             }
             Ok(EvalValue::Array(vals))
         }
         Expr::StructLit { name, fields, .. } => {
             let mut map = BTreeMap::new();
             for (k, vexpr) in fields {
-                let v = eval_expr(vexpr, env, fns, fuel)?;
+                let v = eval_expr(vexpr, env, ctx, fuel)?;
                 map.insert(k.clone(), v);
             }
             Ok(EvalValue::Struct {
@@ -1239,7 +1521,7 @@ fn eval_expr(
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            let scrut_val = eval_expr(scrutinee, env, fns, fuel)?;
+            let scrut_val = eval_expr(scrutinee, env, ctx, fuel)?;
             for arm in arms {
                 let mut bindings = Vec::new();
                 if match_pattern(&arm.pattern, &scrut_val, &mut bindings) {
@@ -1249,7 +1531,7 @@ fn eval_expr(
                         saved.push((k, prev));
                     }
                     let guard_ok = if let Some(guard) = &arm.guard {
-                        match eval_expr(guard, env, fns, fuel) {
+                        match eval_expr(guard, env, ctx, fuel) {
                             Ok(EvalValue::Bool(b)) => b,
                             Ok(other) => {
                                 restore_env(env, saved);
@@ -1266,7 +1548,7 @@ fn eval_expr(
                         true
                     };
                     if guard_ok {
-                        let res = eval_expr(&arm.body, env, fns, fuel);
+                        let res = eval_expr(&arm.body, env, ctx, fuel);
                         restore_env(env, saved);
                         return res;
                     }
@@ -1278,7 +1560,7 @@ fn eval_expr(
             )))
         }
         Expr::Field { base, field, .. } => {
-            let b = eval_expr(base, env, fns, fuel)?;
+            let b = eval_expr(base, env, ctx, fuel)?;
             match b {
                 EvalValue::Tuple(elems) => {
                     let idx: usize = field
@@ -1299,7 +1581,7 @@ fn eval_expr(
         }
         Expr::Region { name, body, .. } => {
             let prev = env.insert(name.clone(), EvalValue::Unit);
-            let res = eval_block(body, env, fns, fuel);
+            let res = eval_block(body, env, ctx, fuel);
             match prev {
                 Some(old) => {
                     env.insert(name.clone(), old);
@@ -1310,7 +1592,124 @@ fn eval_expr(
             }
             res
         }
-        Expr::Block(body) => eval_block(body, env, fns, fuel),
+        Expr::Provide {
+            cap_name,
+            effect_name,
+            body,
+            ..
+        } => {
+            let cfl = ctx.effect_cfl(effect_name);
+            let hid = ctx.handlers.len();
+            ctx.handlers.push(EvalHandlerState {
+                effect: effect_name.clone(),
+                cfl,
+                resumes: 0,
+                fair_turn: 0,
+                aborts: 0,
+            });
+            let prev_cap = ctx.cap_bindings.insert(cap_name.clone(), hid);
+            let prev_env = env.insert(cap_name.clone(), EvalValue::Unit);
+            let res = eval_block(body, env, ctx, fuel);
+            match prev_cap {
+                Some(old) => {
+                    ctx.cap_bindings.insert(cap_name.clone(), old);
+                }
+                None => {
+                    ctx.cap_bindings.remove(cap_name);
+                }
+            }
+            match prev_env {
+                Some(old) => {
+                    env.insert(cap_name.clone(), old);
+                }
+                None => {
+                    env.remove(cap_name);
+                }
+            }
+            match res {
+                Ok(v) => Ok(v),
+                Err(EvalErr::Abort(ab)) if ab.effect == *effect_name => {
+                    if body.tail_expr.is_none() {
+                        Ok(EvalValue::Unit)
+                    } else {
+                        Ok(EvalValue::Int(ab.code))
+                    }
+                }
+                Err(other) => Err(other),
+            }
+        }
+        Expr::Perform { cap, op, args, .. } => {
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for a in args {
+                arg_vals.push(eval_expr(a, env, ctx, fuel)?);
+            }
+            let &hid = ctx.cap_bindings.get(cap).ok_or_else(|| {
+                eval_err(format!("unbound capability `{cap}` in `perform {cap}.{op}`"))
+            })?;
+            let (eff_name, cfl) = {
+                let h = &ctx.handlers[hid];
+                (h.effect.clone(), h.cfl)
+            };
+            if cfl == ControlFlowLinearity::AbortiveOneShot {
+                ctx.handlers[hid].aborts += 1;
+                let code = arg_vals
+                    .iter()
+                    .find_map(|v| match v {
+                        EvalValue::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                return Err(EvalErr::Abort(EvalAbort {
+                    effect: eff_name,
+                    op: op.clone(),
+                    code,
+                }));
+            }
+            ctx.handlers[hid].resumes += 1;
+            ctx.handlers[hid].fair_turn ^= 1;
+            let resumes = ctx.handlers[hid].resumes;
+            let fair_turn = ctx.handlers[hid].fair_turn;
+            if let Some(op_decl) = ctx
+                .effects
+                .get(&eff_name)
+                .and_then(|e| e.ops.iter().find(|o| o.name == *op))
+                .cloned()
+            {
+                let out = match &op_decl.ret_ty.kind {
+                    TypeKind::Unit | TypeKind::View | TypeKind::Cap(_) => EvalValue::Unit,
+                    TypeKind::Bool => EvalValue::Bool(fair_turn != 0),
+                    TypeKind::Int
+                    | TypeKind::Nat
+                    | TypeKind::U8
+                    | TypeKind::U32
+                    | TypeKind::U64
+                    | TypeKind::I64
+                    | TypeKind::Usize => {
+                        if let Some(EvalValue::Int(a0)) = arg_vals.first() {
+                            EvalValue::Int(a0.wrapping_add(fair_turn))
+                        } else {
+                            EvalValue::Int(resumes)
+                        }
+                    }
+                    TypeKind::Float => EvalValue::Float(resumes as f64),
+                    _ => default_value_for_type(&op_decl.ret_ty),
+                };
+                Ok(out)
+            } else if arg_vals.is_empty() {
+                if op == "flip" {
+                    Ok(EvalValue::Bool(fair_turn != 0))
+                } else if op == "yield" {
+                    Ok(EvalValue::Unit)
+                } else {
+                    Ok(EvalValue::Int(resumes))
+                }
+            } else if let Some(EvalValue::Int(a0)) = arg_vals.first() {
+                Ok(EvalValue::Int(a0.wrapping_add(fair_turn)))
+            } else {
+                Ok(EvalValue::Unit)
+            }
+        }
+        Expr::Block(body) => eval_block(body, env, ctx, fuel),
         other => Err(eval_err(format!(
             "pure evaluator does not execute `{other}`"
         ))),

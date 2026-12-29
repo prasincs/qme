@@ -1,0 +1,9 @@
+// expect-error: E-SMT-BoundsViolation
+// M4 Wave 2 Soundness Fix (Roast #2 Section 3):
+// Indexing a statically sized array `Array<Int, 4>` at out-of-bounds index `4`
+// MUST be statically rejected by `qme-smt` with `E-SMT-BoundsViolation`.
+
+fn bad_oob_index() -> Int {
+  let buf: unique Array<Int, 4> = Array::fill(4, 0);
+  return buf[4];
+}

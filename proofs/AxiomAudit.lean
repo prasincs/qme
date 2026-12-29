@@ -82,3 +82,19 @@ verifies every theorem depends strictly on a subset of `{propext, Quot.sound, Cl
 #print axioms SemanticZoom.QttSplitting.qtt_no_grade_zero_use
 #print axioms SemanticZoom.QttSplitting.qtt_no_linear_drop
 #print axioms SemanticZoom.QttSplitting.qtt_no_linear_duplication
+
+-- M4 Wave 2 Track C: Explicit `tail_eq` & Genuinely Distinct 4-Layer Refinement (`L0..L3`)
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_tail_eq
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_send_preserves_tail_eq
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_recv_preserves_tail_eq
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_close_tx_preserves_tail_eq
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_close_rx_preserves_tail_eq
+#print axioms SemanticZoom.FairLiveness.refines_L0_L1
+#print axioms SemanticZoom.FairLiveness.refines_L0_L1_live_lift
+#print axioms SemanticZoom.FairLiveness.refines_L1_L2
+#print axioms SemanticZoom.FairLiveness.refines_L2_L3
+#print axioms SemanticZoom.FairLiveness.modal_l2_abort_discharges_all_once
+#print axioms SemanticZoom.FairLiveness.glueL0ToL1_collapses_unique_layout
+#print axioms SemanticZoom.FairLiveness.glueL2ToL3_collapses_internal_yield
+#print axioms SemanticZoom.FairLiveness.certified_edge_valid
+#print axioms SemanticZoom.FairLiveness.channel_four_layer_wet_refinement

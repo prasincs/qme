@@ -199,6 +199,7 @@ struct FnZoomMeta {
     bindings: BTreeMap<String, Binding>,
     deferred_bindings: BTreeSet<String>,
     provided_effects: BTreeSet<String>,
+    performed_effects: BTreeSet<String>,
     outer_effects: BTreeSet<String>,
 }
 
@@ -274,6 +275,7 @@ struct Checker {
     verified_chains: Vec<VerifiedZoomChain>,
     debug_zooms: Vec<InferredDebugZoom>,
     region_freeze_stack: Vec<Vec<String>>,
+    abort_provide_stack: Vec<(String, BTreeSet<String>)>,
     smt_discharged: usize,
 }
 
@@ -624,22 +626,17 @@ impl Checker {
         );
 
         // Enforce tail-expression return type compatibility when the function body yields a tail expression
-        if func.body.tail_expr.is_some()
+        if let Some(ref tail) = func.body.tail_expr
             && let Some(actual_ty) = &block_res.ty
-            && !self.types_compatible(&func.ret_ty, actual_ty)
         {
-            self.emit(
-                "E-Type-Mismatch",
-                format!(
-                    "function `{}` expects return type `{}`, found `{}`",
-                    func.name,
-                    format_type_expr(&func.ret_ty),
-                    format_type_expr(actual_ty)
-                ),
-                func.body
-                    .tail_expr
-                    .as_ref()
-                    .map_or(func.span, |e| e.span()),
+            self.check_expr_satisfies_type(
+                &func.ret_ty,
+                tail,
+                actual_ty,
+                &env,
+                &smt_facts,
+                tail.span(),
+                &format!("return value of function `{}`", func.name),
             );
         }
 
@@ -756,19 +753,20 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref())
-                        && !self.types_compatible(ann, actual)
-                    {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "let binding `{name}` annotated as `{}`, but initializer has type `{}`",
-                                format_type_expr(ann),
-                                format_type_expr(actual)
-                            ),
-                            *span,
-                        );
-                    }
+                    let type_ok =
+                        if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref()) {
+                            self.check_expr_satisfies_type(
+                                ann,
+                                value,
+                                actual,
+                                env,
+                                smt_facts,
+                                *span,
+                                &format!("let binding `{name}`"),
+                            )
+                        } else {
+                            true
+                        };
                     // If no explicit type annotation was given, inherit mode/locality from value;
                     // otherwise enforce region locality so a `local` value cannot be laundered as `global`.
                     let mut eff_mode = if ty.is_none() && *mode == Mode::global_shared() {
@@ -808,16 +806,18 @@ impl Checker {
                         smt_facts.float_vars.insert(name.clone());
                     } else {
                         smt_facts.float_vars.remove(name);
-                        if let Some(ref rt) = resolved_ty {
-                            record_type_smt_facts(name, rt, smt_facts);
-                        }
-                        if name != "_"
-                            && let Some(lin) = lower_linear_expr(value)
-                            && !smt_facts.mentions_float(&lin)
-                        {
-                            // Even for `let mut`, record initial value until mutated or loop-widened.
-                            let _ = mutable;
-                            smt_facts.var_init.insert(name.clone(), lin);
+                        if type_ok {
+                            if let Some(ref rt) = resolved_ty {
+                                record_type_smt_facts(name, rt, smt_facts);
+                            }
+                            if name != "_"
+                                && let Some(lin) = lower_linear_expr(value)
+                                && !smt_facts.mentions_float(&lin)
+                            {
+                                // Even for `let mut`, record initial value until mutated or loop-widened.
+                                let _ = mutable;
+                                smt_facts.var_init.insert(name.clone(), lin);
+                            }
                         }
                     }
 
@@ -878,17 +878,15 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref())
-                        && !self.types_compatible(ann, actual)
-                    {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "tuple destructuring annotated as `{}`, but initializer has type `{}`",
-                                format_type_expr(ann),
-                                format_type_expr(actual)
-                            ),
+                    if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref()) {
+                        self.check_expr_satisfies_type(
+                            ann,
+                            value,
+                            actual,
+                            env,
+                            smt_facts,
                             *span,
+                            "tuple destructuring binding",
                         );
                     }
                     let tuple_elem_tys: Vec<Option<TypeExpr>> =
@@ -986,22 +984,25 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    if let Some(expected_ty) = env.get(name).and_then(|b| b.ty.clone())
+                    let type_ok = if let Some(expected_ty) =
+                        env.get(name).and_then(|b| b.ty.clone())
                         && let Some(actual_ty) = &val_info.ty
-                        && !self.types_compatible(&expected_ty, actual_ty)
                     {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "cannot assign `{}` to `{name}` of type `{}`",
-                                format_type_expr(actual_ty),
-                                format_type_expr(&expected_ty)
-                            ),
+                        self.check_expr_satisfies_type(
+                            &expected_ty,
+                            value,
+                            actual_ty,
+                            env,
+                            smt_facts,
                             *span,
-                        );
-                    }
+                            &format!("assignment to `{name}`"),
+                        )
+                    } else {
+                        true
+                    };
                     smt_facts.invalidate_var(name);
-                    if !smt_facts.float_vars.contains(name)
+                    if type_ok
+                        && !smt_facts.float_vars.contains(name)
                         && let Some(lin) = lower_linear_expr(value)
                         && !lin.coeffs.contains_key(name)
                         && !smt_facts.mentions_float(&lin)
@@ -1019,10 +1020,8 @@ impl Checker {
                     value,
                     span,
                 } => {
-                    let target_elem_ty = env
-                        .get(target)
-                        .and_then(|b| b.ty.as_ref())
-                        .and_then(array_elem_type);
+                    let target_ty = env.get(target).and_then(|b| b.ty.clone());
+                    let target_elem_ty = target_ty.as_ref().and_then(array_elem_type);
                     if let Some(b) = env.get(target).cloned() {
                         if b.frozen_by_region > 0 {
                             self.emit(
@@ -1081,6 +1080,8 @@ impl Checker {
                             ),
                             index.span(),
                         );
+                    } else {
+                        self.check_array_bounds(target_ty.as_ref(), index, env, smt_facts, *span);
                     }
                     if idx_info.is_secret {
                         self.emit(
@@ -1109,16 +1110,15 @@ impl Checker {
                     }
                     if let (Some(elem_ty), Some(val_ty)) =
                         (target_elem_ty.as_ref(), val_info.ty.as_ref())
-                        && !self.types_compatible(elem_ty, val_ty)
                     {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "cannot assign `{}` into `{target}[...]` expecting element type `{}`",
-                                format_type_expr(val_ty),
-                                format_type_expr(elem_ty)
-                            ),
+                        self.check_expr_satisfies_type(
+                            elem_ty,
+                            value,
+                            val_ty,
+                            env,
+                            smt_facts,
                             *span,
+                            &format!("index assignment into `{target}[...]`"),
                         );
                     }
                     if let Some(b) = env.get_mut(target) {
@@ -1154,18 +1154,40 @@ impl Checker {
                     ) {
                         self.emit("E-Local-Escape", err.to_string(), *span);
                     }
-                    if let (Some(exp_ty), Some(act_ty)) = (expected_ret_ty, info.ty.as_ref())
-                        && !self.types_compatible(exp_ty, act_ty)
-                    {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "return inside `{context_name}` expects `{}`, found `{}`",
-                                format_type_expr(exp_ty),
-                                format_type_expr(act_ty)
-                            ),
+                    if let (Some(exp_ty), Some(act_ty)) = (expected_ret_ty, info.ty.as_ref()) {
+                        self.check_expr_satisfies_type(
+                            exp_ty,
+                            value,
+                            act_ty,
+                            env,
+                            smt_facts,
                             *span,
+                            &format!("return inside `{context_name}`"),
                         );
+                    }
+                    // Normal `return` skips abort-only `defer` cleanups (ADR-019): every live
+                    // `1`/`once`/`Rel` binding MUST already be consumed before returning!
+                    for b in env.values() {
+                        if b.grade.is_erased() || b.cap_effect.is_some() {
+                            continue;
+                        }
+                        let requires_use = b.mode.linearity == Linearity::Once
+                            || matches!(b.grade, Grade::One | Grade::Rel);
+                        if requires_use && b.runtime_uses == 0 {
+                            let defer_note = if b.has_lexical_defer {
+                                " (abort-only `defer` does not run on normal `return`)"
+                            } else {
+                                ""
+                            };
+                            self.emit(
+                                "E-QTT-LinearDrop",
+                                format!(
+                                    "early/normal `return` drops unconsumed linear/once binding `{}` (grade {}, mode {}){defer_note}",
+                                    b.name, b.grade, b.mode
+                                ),
+                                *span,
+                            );
+                        }
                     }
                     last_info = info;
                 }
@@ -1297,7 +1319,8 @@ impl Checker {
                     recorded_bindings.push((var.clone(), Grade::Omega, Mode::global_shared()));
 
                     let assigned_in_loop = collect_assigned_vars_block(body);
-                    let mut loop_smt = widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
+                    let (mut loop_smt, inductive_bounds) =
+                        widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
                     loop_smt.invalidate_var(var);
                     if let Some(s_lin) = lower_linear_expr(start) {
                         loop_smt
@@ -1328,6 +1351,7 @@ impl Checker {
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
+                    smt_facts.atoms.extend(inductive_bounds);
                     match prev {
                         Some(old) => {
                             env.insert(var.clone(), old);
@@ -1374,7 +1398,7 @@ impl Checker {
                         );
                     }
                     let assigned_in_loop = collect_assigned_vars_block(body);
-                    let mut loop_smt =
+                    let (mut loop_smt, inductive_bounds) =
                         widen_smt_for_loop(smt_facts, Some(cond), body, &assigned_in_loop);
                     extract_linear_conjuncts(cond, &mut loop_smt.atoms);
                     let _ = self.check_block(
@@ -1392,10 +1416,12 @@ impl Checker {
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
+                    smt_facts.atoms.extend(inductive_bounds);
                 }
                 Stmt::Loop { body, .. } => {
                     let assigned_in_loop = collect_assigned_vars_block(body);
-                    let mut loop_smt = widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
+                    let (mut loop_smt, inductive_bounds) =
+                        widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
                     let _ = self.check_block(
                         body,
                         env,
@@ -1411,6 +1437,7 @@ impl Checker {
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
+                    smt_facts.atoms.extend(inductive_bounds);
                 }
                 Stmt::If {
                     cond,
@@ -1454,7 +1481,7 @@ impl Checker {
                     let mut then_env = env.clone();
                     let mut then_smt = smt_facts.clone();
                     let float_vars_snap = then_smt.float_vars.clone();
-                    extract_linear_conjuncts(cond, &mut then_smt.atoms);
+                    extract_linear_conjuncts_with_env(cond, smt_facts, &mut then_smt.atoms);
                     then_smt.atoms.retain(|a| {
                         !a.lhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
                             && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
@@ -1475,11 +1502,11 @@ impl Checker {
                     if let Some(eb) = else_block {
                         let mut else_env = env.clone();
                         let mut else_smt = smt_facts.clone();
-                        if let Some(neg_atom) = negate_linear_atom(cond)
-                            && !else_smt.atom_mentions_float(&neg_atom)
-                        {
-                            else_smt.atoms.push(neg_atom);
-                        }
+                        extract_negated_linear_conjuncts(cond, smt_facts, &mut else_smt.atoms);
+                        else_smt.atoms.retain(|a| {
+                            !a.lhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
+                                && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
+                        });
                         let assigned_else = collect_assigned_vars_block(eb);
                         let _ = self.check_block(
                             eb,
@@ -1509,8 +1536,23 @@ impl Checker {
                             b.is_secret = b.is_secret || ts || es;
                         }
                     } else {
+                        let clamp_fact = extract_if_clamp_atom(cond, then_block);
                         for v in &assigned_then {
                             smt_facts.invalidate_var(v);
+                        }
+                        if let Some(atom) = clamp_fact
+                            && !smt_facts.atom_mentions_float(&atom)
+                        {
+                            smt_facts.atoms.push(atom);
+                        }
+                        if block_always_returns(then_block) {
+                            let mut neg_atoms = Vec::new();
+                            extract_negated_linear_conjuncts(cond, smt_facts, &mut neg_atoms);
+                            for atom in neg_atoms {
+                                if !smt_facts.atom_mentions_float(&atom) {
+                                    smt_facts.atoms.push(atom);
+                                }
+                            }
                         }
                         for (k, b) in env.iter_mut() {
                             if let Some(tb) = then_env.get(k) {
@@ -1752,6 +1794,7 @@ impl Checker {
                                 && is_int_family(lt)
                                 && is_int_family(rt)
                                 && !self.types_compatible(lt, rt)
+                                && !self.types_compatible(rt, lt)
                             {
                                 self.emit(
                                     "E-Type-Mismatch",
@@ -1763,7 +1806,44 @@ impl Checker {
                                     *span,
                                 );
                             }
-                            Some(merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref()))
+                            let mut int_ty = if matches!(op, BinOp::Add | BinOp::Mul)
+                                && l.ty
+                                    .as_ref()
+                                    .is_some_and(|t| matches!(unwrap_refined(t).kind, TypeKind::Nat))
+                                && r.ty
+                                    .as_ref()
+                                    .is_some_and(|t| matches!(unwrap_refined(t).kind, TypeKind::Nat))
+                            {
+                                TypeExpr::nat()
+                            } else {
+                                merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref())
+                            };
+                            let result_is_unsigned_fixed = matches!(
+                                int_ty.kind,
+                                TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize
+                            );
+                            let operands_may_be_signed = matches!(op, BinOp::Sub)
+                                || l.ty.as_ref().is_some_and(|t| {
+                                    matches!(unwrap_refined(t).kind, TypeKind::Int | TypeKind::I64)
+                                })
+                                || r.ty.as_ref().is_some_and(|t| {
+                                    matches!(unwrap_refined(t).kind, TypeKind::Int | TypeKind::I64)
+                                });
+                            if result_is_unsigned_fixed
+                                && operands_may_be_signed
+                                && let Err(reason) = self.prove_expr_non_negative(expr, env, smt_facts)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "unsigned `{}` operation `{expr}` may underflow (`< 0`: {reason})",
+                                        format_type_expr(&int_ty)
+                                    ),
+                                    *span,
+                                );
+                                int_ty = TypeExpr::int();
+                            }
+                            Some(int_ty)
                         }
                     }
                     BinOp::Rem
@@ -1852,6 +1932,7 @@ impl Checker {
                     BinOp::Eq | BinOp::Ne => {
                         if let (Some(lt), Some(rt)) = (l.ty.as_ref(), r.ty.as_ref())
                             && !self.types_compatible(lt, rt)
+                            && !self.types_compatible(rt, lt)
                         {
                             self.emit(
                                 "E-Type-Mismatch",
@@ -1919,6 +2000,21 @@ impl Checker {
                         if let Some(ref ty) = info.ty {
                             if is_float_ty(ty) {
                                 Some(TypeExpr::float())
+                            } else if matches!(
+                                unwrap_refined(ty).kind,
+                                TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize
+                            ) {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "unary `-` cannot be applied to unsigned type `{}`",
+                                        format_type_expr(ty)
+                                    ),
+                                    *span,
+                                );
+                                Some(TypeExpr::int())
+                            } else if matches!(unwrap_refined(ty).kind, TypeKind::Nat) {
+                                Some(TypeExpr::int())
                             } else if is_int_family(ty) {
                                 Some(merge_int_result_ty(Some(ty), None))
                             } else {
@@ -1988,7 +2084,16 @@ impl Checker {
                 }
 
                 // Resolve callee & check arity + argument types
-                let (ret_ty, ret_mode) = self.resolve_call(callee, args, &arg_infos, env, ctx_universe, *span);
+                let (ret_ty, ret_mode) = self.resolve_call(
+                    callee,
+                    args,
+                    &arg_infos,
+                    env,
+                    ctx_universe,
+                    fn_meta,
+                    smt_facts,
+                    *span,
+                );
 
                 // `declassify_ct(expr)` is the ONLY way to clear `is_secret` back to public (`false`).
                 let is_secret = if callee == "declassify_ct" {
@@ -2143,7 +2248,7 @@ impl Checker {
 
                 let recv_elem_ty = recv_info.ty.as_ref().and_then(array_elem_type);
                 let out_ty = match method.as_str() {
-                    "len" => Some(TypeExpr::int()),
+                    "len" => Some(TypeExpr::nat()),
                     "get" => {
                         if let Some(idx_ty) = arg_infos.first().and_then(|a| a.ty.as_ref())
                             && !is_int_family(idx_ty)
@@ -2154,6 +2259,16 @@ impl Checker {
                                     "`.get(...)` index must be `Int`/`Nat`, found `{}`",
                                     format_type_expr(idx_ty)
                                 ),
+                                *span,
+                            );
+                        } else if ctx_universe == Universe::Exec
+                            && let Some(idx_expr) = args.first()
+                        {
+                            self.check_array_bounds(
+                                recv_info.ty.as_ref(),
+                                idx_expr,
+                                env,
+                                smt_facts,
                                 *span,
                             );
                         }
@@ -2171,20 +2286,30 @@ impl Checker {
                                 ),
                                 *span,
                             );
+                        } else if ctx_universe == Universe::Exec
+                            && let Some(idx_expr) = args.first()
+                        {
+                            self.check_array_bounds(
+                                recv_info.ty.as_ref(),
+                                idx_expr,
+                                env,
+                                smt_facts,
+                                *span,
+                            );
                         }
-                        if let (Some(elem_ty), Some(val_ty)) = (
+                        if let (Some(elem_ty), Some(val_ty), Some(val_expr)) = (
                             recv_elem_ty.as_ref(),
                             arg_infos.get(1).and_then(|a| a.ty.as_ref()),
-                        ) && !self.types_compatible(elem_ty, val_ty)
-                        {
-                            self.emit(
-                                "E-Type-Mismatch",
-                                format!(
-                                    "`.set_inplace(...)` expects element type `{}`, found `{}`",
-                                    format_type_expr(elem_ty),
-                                    format_type_expr(val_ty)
-                                ),
+                            args.get(1),
+                        ) {
+                            self.check_expr_satisfies_type(
+                                elem_ty,
+                                val_expr,
+                                val_ty,
+                                env,
+                                smt_facts,
                                 *span,
+                                "`.set_inplace(...)` value",
                             );
                         }
                         recv_info.ty.clone()
@@ -2331,6 +2456,8 @@ impl Checker {
                             ),
                             index.span(),
                         );
+                    } else {
+                        self.check_array_bounds(b_info.ty.as_ref(), index, env, smt_facts, *span);
                     }
                     if i_info.is_secret {
                         self.emit(
@@ -2443,15 +2570,19 @@ impl Checker {
                     if let Some(et) = info.ty {
                         if let Some(ref expected) = first_elem_ty {
                             if !self.types_compatible(expected, &et) {
-                                self.emit(
-                                    "E-Type-Mismatch",
-                                    format!(
-                                        "array literal element has type `{}`, expected `{}`",
-                                        format_type_expr(&et),
-                                        format_type_expr(expected)
-                                    ),
-                                    e.span(),
-                                );
+                                if self.types_compatible(&et, expected) {
+                                    first_elem_ty = Some(et);
+                                } else {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "array literal element has type `{}`, expected `{}`",
+                                            format_type_expr(&et),
+                                            format_type_expr(expected)
+                                        ),
+                                        e.span(),
+                                    );
+                                }
                             }
                         } else {
                             first_elem_ty = Some(et);
@@ -2459,7 +2590,10 @@ impl Checker {
                     }
                 }
                 ExprInfo {
-                    ty: Some(TypeExpr::array(first_elem_ty)),
+                    ty: Some(array_type_with_len(
+                        first_elem_ty,
+                        Some(Expr::Int(elems.len() as i128, *span)),
+                    )),
                     universe: joined_universe,
                     mode: Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality),
                     cap_effect: None,
@@ -2536,18 +2670,40 @@ impl Checker {
                     if let Some(ref decl) = struct_decl
                         && let Some(sf) = decl.fields.iter().find(|f| f.name == *fname)
                         && let Some(ref actual) = info.ty
-                        && !self.unify_type_params(&sf.ty, actual, &tp_set, &mut subst)
                     {
-                        let expected_shown = subst_type(&sf.ty, &subst);
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "field `{fname}` of struct `{name}` expects `{}`, found `{}`",
-                                format_type_expr(&expected_shown),
-                                format_type_expr(actual)
-                            ),
-                            fexpr.span(),
-                        );
+                        if tp_set.is_empty() {
+                            self.check_expr_satisfies_type(
+                                &sf.ty,
+                                fexpr,
+                                actual,
+                                env,
+                                smt_facts,
+                                fexpr.span(),
+                                &format!("field `{fname}` of struct `{name}`"),
+                            );
+                        } else if !self.unify_type_params(&sf.ty, actual, &tp_set, &mut subst) {
+                            let expected_shown = subst_type(&sf.ty, &subst);
+                            self.check_expr_satisfies_type(
+                                &expected_shown,
+                                fexpr,
+                                actual,
+                                env,
+                                smt_facts,
+                                fexpr.span(),
+                                &format!("field `{fname}` of struct `{name}`"),
+                            );
+                        } else if matches!(sf.ty.kind, TypeKind::Refined { .. }) {
+                            let expected_shown = subst_type(&sf.ty, &subst);
+                            self.check_refinement_predicate(
+                                &expected_shown,
+                                fexpr,
+                                actual,
+                                env,
+                                smt_facts,
+                                fexpr.span(),
+                                &format!("field `{fname}` of struct `{name}`"),
+                            );
+                        }
                     }
                     if info.mode.locality == Locality::Local {
                         joined_locality = Locality::Local;
@@ -2686,15 +2842,19 @@ impl Checker {
                     if let Some(bty) = body_info.ty {
                         if let Some(ref first_ty) = arm_ty {
                             if !self.types_compatible(first_ty, &bty) {
-                                self.emit(
-                                    "E-Type-Mismatch",
-                                    format!(
-                                        "`match` arm returns `{}`, incompatible with earlier arm type `{}`",
-                                        format_type_expr(&bty),
-                                        format_type_expr(first_ty)
-                                    ),
-                                    arm.body.span(),
-                                );
+                                if self.types_compatible(&bty, first_ty) {
+                                    arm_ty = Some(bty);
+                                } else {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "`match` arm returns `{}`, incompatible with earlier arm type `{}`",
+                                            format_type_expr(&bty),
+                                            format_type_expr(first_ty)
+                                        ),
+                                        arm.body.span(),
+                                    );
+                                }
                             }
                         } else {
                             arm_ty = Some(bty);
@@ -2818,6 +2978,14 @@ impl Checker {
                 fn_meta
                     .bindings
                     .insert(cap_name.clone(), cap_binding.clone());
+                let is_abortive_provide = self
+                    .effects
+                    .get(effect_name)
+                    .is_some_and(|l| l.cfl == ControlFlowLinearity::AbortiveOneShot);
+                if is_abortive_provide {
+                    self.abort_provide_stack
+                        .push((effect_name.clone(), BTreeSet::new()));
+                }
                 let prev = env.insert(cap_name.clone(), cap_binding);
                 let info = self.check_block(
                     body,
@@ -2837,6 +3005,29 @@ impl Checker {
                     }
                     None => {
                         env.remove(cap_name);
+                    }
+                }
+                if is_abortive_provide
+                    && let Some((_eff, abort_consumed)) = self.abort_provide_stack.pop()
+                {
+                    for b_name in abort_consumed {
+                        if let Some(b) = env.get_mut(&b_name) {
+                            let single_use = b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff);
+                            if single_use {
+                                if !b.is_consumed {
+                                    self.emit(
+                                        "E-CFL-Violation",
+                                        format!(
+                                            "linear/once binding `{b_name}` is consumed by `defer` when local `provide {effect_name}` catches an abort, but left unconsumed on normal exit (consuming `{b_name}` after `provide` would double-consume on abort)"
+                                        ),
+                                        *span,
+                                    );
+                                }
+                                b.is_consumed = true;
+                                b.runtime_uses += 1;
+                            }
+                        }
                     }
                 }
                 info
@@ -2870,6 +3061,7 @@ impl Checker {
                 let mut op_ret_ty: Option<TypeExpr> = None;
                 match eff_name {
                     Some(eff) => {
+                        fn_meta.performed_effects.insert(eff.clone());
                         if !allowed_effects.contains(&eff) {
                             self.emit(
                                 "E-Effect-Unhandled",
@@ -2894,19 +3086,21 @@ impl Checker {
                                     *span,
                                 );
                             } else {
-                                for (p, ai) in op_decl.params.iter().zip(arg_infos.iter()) {
-                                    if let Some(ref aty) = ai.ty
-                                        && !self.types_compatible(&p.ty, aty)
-                                    {
-                                        self.emit(
-                                            "E-Type-Mismatch",
-                                            format!(
-                                                "effect op `{eff}.{op}` parameter `{}` expects `{}`, found `{}`",
-                                                p.name,
-                                                format_type_expr(&p.ty),
-                                                format_type_expr(aty)
-                                            ),
+                                for ((p, arg_expr), ai) in op_decl
+                                    .params
+                                    .iter()
+                                    .zip(args.iter())
+                                    .zip(arg_infos.iter())
+                                {
+                                    if let Some(ref aty) = ai.ty {
+                                        self.check_expr_satisfies_type(
+                                            &p.ty,
+                                            arg_expr,
+                                            aty,
+                                            env,
+                                            smt_facts,
                                             *span,
+                                            &format!("effect op `{eff}.{op}` parameter `{}`", p.name),
                                         );
                                     }
                                 }
@@ -2926,6 +3120,20 @@ impl Checker {
                                             ),
                                             *span,
                                         );
+                                    }
+                                }
+                                // Record any currently-deferred linear/once bindings into the innermost
+                                // enclosing local `provide` frame handling this abortive effect.
+                                if let Some((_, frame)) = self
+                                    .abort_provide_stack
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|(e, _)| *e == eff)
+                                {
+                                    for b in env.values() {
+                                        if b.has_lexical_defer && !b.is_consumed {
+                                            frame.insert(b.name.clone());
+                                        }
                                     }
                                 }
                             }
@@ -3238,6 +3446,7 @@ impl Checker {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_call(
         &mut self,
         callee: &str,
@@ -3245,6 +3454,8 @@ impl Checker {
         arg_infos: &[ExprInfo],
         env: &BTreeMap<String, Binding>,
         ctx_universe: Universe,
+        fn_meta: &mut FnZoomMeta,
+        smt_facts: &SmtFactEnv,
         span: Span,
     ) -> (Option<TypeExpr>, Mode) {
         // 1. Built-in function table
@@ -3269,8 +3480,9 @@ impl Checker {
                     );
                 }
                 let elem_ty = arg_infos.get(1).and_then(|a| a.ty.clone());
+                let len_expr = args.first().cloned();
                 return (
-                    Some(TypeExpr::array(elem_ty)),
+                    Some(array_type_with_len(elem_ty, len_expr)),
                     Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
                 );
             }
@@ -3497,6 +3709,9 @@ impl Checker {
 
         // 2. Declared `fn`, `comptime fn`, or `extern fn`
         if let Some(sig) = self.fn_sigs.get(callee).cloned() {
+            for eff in &sig.effects {
+                fn_meta.performed_effects.insert(eff.clone());
+            }
             let tp_set: BTreeSet<String> = sig.type_params.iter().cloned().collect();
             let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
             if args.len() != sig.params.len() {
@@ -3513,26 +3728,41 @@ impl Checker {
                 for (i, (param_ty, arg_info)) in sig.params.iter().zip(arg_infos.iter()).enumerate()
                 {
                     if let Some(ref act_ty) = arg_info.ty {
-                        let ok = if tp_set.is_empty() {
-                            self.types_compatible(param_ty, act_ty)
-                        } else {
-                            self.unify_type_params(param_ty, act_ty, &tp_set, &mut subst)
-                        };
-                        if !ok {
+                        if tp_set.is_empty() {
+                            self.check_expr_satisfies_type(
+                                param_ty,
+                                &args[i],
+                                act_ty,
+                                env,
+                                smt_facts,
+                                args[i].span(),
+                                &format!("call to `{callee}` arg {}", i + 1),
+                            );
+                        } else if !self.unify_type_params(param_ty, act_ty, &tp_set, &mut subst) {
                             let expected_shown = if subst.is_empty() {
                                 param_ty.clone()
                             } else {
                                 subst_type(param_ty, &subst)
                             };
-                            self.emit(
-                                "E-Type-Mismatch",
-                                format!(
-                                    "call to `{callee}` arg {} expects `{}`, found `{}`",
-                                    i + 1,
-                                    format_type_expr(&expected_shown),
-                                    format_type_expr(act_ty)
-                                ),
+                            self.check_expr_satisfies_type(
+                                &expected_shown,
+                                &args[i],
+                                act_ty,
+                                env,
+                                smt_facts,
                                 args[i].span(),
+                                &format!("call to `{callee}` arg {}", i + 1),
+                            );
+                        } else if matches!(param_ty.kind, TypeKind::Refined { .. }) {
+                            let expected_shown = subst_type(param_ty, &subst);
+                            self.check_refinement_predicate(
+                                &expected_shown,
+                                &args[i],
+                                act_ty,
+                                env,
+                                smt_facts,
+                                args[i].span(),
+                                &format!("call to `{callee}` arg {}", i + 1),
                             );
                         }
                     }
@@ -3569,26 +3799,41 @@ impl Checker {
                         variant.fields.iter().zip(arg_infos.iter()).enumerate()
                     {
                         if let Some(ref act_ty) = arg_info.ty {
-                            let ok = if tp_set.is_empty() {
-                                self.types_compatible(fty, act_ty)
-                            } else {
-                                self.unify_type_params(fty, act_ty, &tp_set, &mut subst)
-                            };
-                            if !ok {
+                            if tp_set.is_empty() {
+                                self.check_expr_satisfies_type(
+                                    fty,
+                                    &args[i],
+                                    act_ty,
+                                    env,
+                                    smt_facts,
+                                    args[i].span(),
+                                    &format!("enum constructor `{callee}` field {}", i + 1),
+                                );
+                            } else if !self.unify_type_params(fty, act_ty, &tp_set, &mut subst) {
                                 let expected_shown = if subst.is_empty() {
                                     fty.clone()
                                 } else {
                                     subst_type(fty, &subst)
                                 };
-                                self.emit(
-                                    "E-Type-Mismatch",
-                                    format!(
-                                        "enum constructor `{callee}` field {} expects `{}`, found `{}`",
-                                        i + 1,
-                                        format_type_expr(&expected_shown),
-                                        format_type_expr(act_ty)
-                                    ),
+                                self.check_expr_satisfies_type(
+                                    &expected_shown,
+                                    &args[i],
+                                    act_ty,
+                                    env,
+                                    smt_facts,
                                     args[i].span(),
+                                    &format!("enum constructor `{callee}` field {}", i + 1),
+                                );
+                            } else if matches!(fty.kind, TypeKind::Refined { .. }) {
+                                let expected_shown = subst_type(fty, &subst);
+                                self.check_refinement_predicate(
+                                    &expected_shown,
+                                    &args[i],
+                                    act_ty,
+                                    env,
+                                    smt_facts,
+                                    args[i].span(),
+                                    &format!("enum constructor `{callee}` field {}", i + 1),
                                 );
                             }
                         }
@@ -3638,18 +3883,15 @@ impl Checker {
                             for (i, (pty, arg_info)) in
                                 params.iter().zip(arg_infos.iter()).enumerate()
                             {
-                                if let Some(ref act_ty) = arg_info.ty
-                                    && !self.types_compatible(pty, act_ty)
-                                {
-                                    self.emit(
-                                        "E-Type-Mismatch",
-                                        format!(
-                                            "closure `{callee}` arg {} expects `{}`, found `{}`",
-                                            i + 1,
-                                            format_type_expr(pty),
-                                            format_type_expr(act_ty)
-                                        ),
+                                if let Some(ref act_ty) = arg_info.ty {
+                                    self.check_expr_satisfies_type(
+                                        pty,
+                                        &args[i],
+                                        act_ty,
+                                        env,
+                                        smt_facts,
                                         args[i].span(),
+                                        &format!("closure `{callee}` arg {}", i + 1),
                                     );
                                 }
                             }
@@ -3796,7 +4038,7 @@ impl Checker {
             (TypeKind::String, TypeKind::String) => true,
             (TypeKind::View, TypeKind::View) => true,
             (
-                TypeKind::Int | TypeKind::Nat,
+                TypeKind::Int,
                 TypeKind::Int
                 | TypeKind::Nat
                 | TypeKind::U8
@@ -3805,15 +4047,15 @@ impl Checker {
                 | TypeKind::I64
                 | TypeKind::Usize,
             ) => true,
+            (TypeKind::I64, TypeKind::Int | TypeKind::Nat | TypeKind::I64) => true,
             (
-                TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::I64 | TypeKind::Usize,
-                TypeKind::Int | TypeKind::Nat,
+                TypeKind::Nat,
+                TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize,
             ) => true,
-            (TypeKind::U8, TypeKind::U8)
-            | (TypeKind::U32, TypeKind::U32)
-            | (TypeKind::U64, TypeKind::U64)
-            | (TypeKind::I64, TypeKind::I64)
-            | (TypeKind::Usize, TypeKind::Usize) => true,
+            (TypeKind::U8, TypeKind::U8 | TypeKind::Nat)
+            | (TypeKind::U32, TypeKind::U32 | TypeKind::Nat)
+            | (TypeKind::U64, TypeKind::U64 | TypeKind::Nat)
+            | (TypeKind::Usize, TypeKind::Usize | TypeKind::Nat) => true,
             (TypeKind::Cap(c1), TypeKind::Cap(c2)) => c1 == c2,
             (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => {
                 t1.len() == t2.len()
@@ -3826,20 +4068,31 @@ impl Checker {
                 TypeKind::Named {
                     name: n1,
                     type_args: a1,
-                    ..
+                    value_indices: v1,
                 },
                 TypeKind::Named {
                     name: n2,
                     type_args: a2,
-                    ..
+                    value_indices: v2,
                 },
             ) => {
                 if n1 != n2 {
                     return false;
                 }
                 if n1 == "Array" {
-                    if let (Some(e1), Some(e2)) = (a1.first(), a2.first()) {
-                        return self.types_compatible(e1, e2);
+                    if let (Some(e1), Some(e2)) = (a1.first(), a2.first())
+                        && !self.types_compatible(e1, e2)
+                    {
+                        return false;
+                    }
+                    if let (Some(len1), Some(len2)) = (v1.first(), v2.first())
+                        && let (Some(l1), Some(l2)) =
+                            (lower_linear_expr(len1), lower_linear_expr(len2))
+                        && l1.coeffs.is_empty()
+                        && l2.coeffs.is_empty()
+                        && l1.constant != l2.constant
+                    {
+                        return false;
                     }
                     return true;
                 }
@@ -4024,24 +4277,40 @@ impl Checker {
     }
 
     fn check_smt_assert(&mut self, expr: &Expr, smt_facts: &mut SmtFactEnv, span: Span) {
+        // Keep IEEE-754 Float formulas strictly outside exact integer LIA lowering (ADR-019),
+        // and fail closed with `E-SMT-Unproved` rather than silently accepting unverified asserts.
+        if expr_mentions_float(expr, smt_facts) {
+            self.emit(
+                "E-SMT-Unproved",
+                format!(
+                    "Tier-1 SMT (`oxiz`) cannot discharge `proof {{ assert {expr}; }}`: IEEE-754 `Float` formulas are outside exact integer LIA (ADR-019)"
+                ),
+                span,
+            );
+            return;
+        }
         let Some(goal_vcs) = lower_assert_vcs(expr) else {
-            // Non-linear, IEEE-754 Float, or uninterpreted formula — handled outside Tier-1 LIA (ADR-019).
+            self.emit(
+                "E-SMT-Unproved",
+                format!(
+                    "Tier-1 SMT (`oxiz`) could not prove `proof {{ assert {expr}; }}`: formula is outside the linear integer arithmetic (LIA) fragment"
+                ),
+                span,
+            );
             return;
         };
         if goal_vcs.is_empty() {
-            return;
-        }
-        // Keep IEEE-754 Float variables strictly out of exact integer LIA lowering (ADR-019).
-        let mentions_float_var = goal_vcs.iter().any(|(extra, goals)| {
-            extra.iter().any(|a| smt_facts.atom_mentions_float(a))
-                || goals.iter().any(|a| smt_facts.atom_mentions_float(a))
-        });
-        if mentions_float_var {
+            self.emit(
+                "E-SMT-Unproved",
+                format!(
+                    "Tier-1 SMT (`oxiz`) could not prove `proof {{ assert {expr}; }}`: no verifiable linear obligations produced"
+                ),
+                span,
+            );
             return;
         }
         let base_assumptions = smt_facts.build_assumptions();
         let solver = OxizSolver::new();
-        let mut all_verified = true;
 
         for (idx, (extra_assumptions, goals)) in goal_vcs.iter().enumerate() {
             let mut assumptions = base_assumptions.clone();
@@ -4073,15 +4342,535 @@ impl Checker {
                     );
                     return;
                 }
-                SmtVerdict::Unknown(_) => {
-                    all_verified = false;
+                SmtVerdict::Unknown(tel) => {
+                    let reason = tel.rejection_reason().unwrap_or("unknown");
+                    self.emit(
+                        "E-SMT-Unproved",
+                        format!(
+                            "Tier-1 SMT (`oxiz`) failed to verify `proof {{ assert {expr}; }}` (verdict Unknown: {reason})"
+                        ),
+                        span,
+                    );
+                    return;
                 }
             }
         }
 
-        if all_verified {
-            self.smt_discharged += 1;
-            extract_linear_conjuncts(expr, &mut smt_facts.atoms);
+        self.smt_discharged += 1;
+        extract_linear_conjuncts(expr, &mut smt_facts.atoms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_expr_satisfies_type(
+        &mut self,
+        expected: &TypeExpr,
+        expr: &Expr,
+        actual: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+        context: &str,
+    ) -> bool {
+        // Check tuple literals component-by-component so `(buf, next_head, len - 1)` verifies
+        // each element's `Nat` non-negativity and refinements individually.
+        if let (
+            TypeKind::Tuple(exp_elems),
+            Expr::Tuple(expr_elems, _),
+            TypeKind::Tuple(act_elems),
+        ) = (
+            &unwrap_refined(expected).kind,
+            expr,
+            &unwrap_refined(actual).kind,
+        ) && exp_elems.len() == expr_elems.len()
+            && exp_elems.len() == act_elems.len()
+        {
+            let mut all_ok = true;
+            for ((et, ee), at) in exp_elems
+                .iter()
+                .zip(expr_elems.iter())
+                .zip(act_elems.iter())
+            {
+                if !self.check_expr_satisfies_type(
+                    et,
+                    ee,
+                    at,
+                    env,
+                    smt_facts,
+                    ee.span(),
+                    context,
+                ) {
+                    all_ok = false;
+                }
+            }
+            if all_ok && matches!(expected.kind, TypeKind::Refined { .. }) {
+                return self.check_refinement_predicate(
+                    expected, expr, actual, env, smt_facts, span, context,
+                );
+            }
+            return all_ok;
+        }
+
+        let base_expected = unwrap_refined(expected);
+        let base_actual = unwrap_refined(actual);
+        let base_ok = if self.types_compatible(expected, actual) {
+            true
+        } else if matches!(
+            base_expected.kind,
+            TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize
+        ) && matches!(base_actual.kind, TypeKind::Int | TypeKind::I64)
+        {
+            match self.prove_expr_non_negative(expr, env, smt_facts) {
+                Ok(()) => true,
+                Err(reason) => {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "{context} expects `{}`, found signed `{}` expression `{expr}` whose non-negativity (`>= 0`) could not be proved ({reason})",
+                            format_type_expr(expected),
+                            format_type_expr(actual),
+                        ),
+                        span,
+                    );
+                    false
+                }
+            }
+        } else {
+            self.emit(
+                "E-Type-Mismatch",
+                format!(
+                    "{context} expects `{}`, found `{}`",
+                    format_type_expr(expected),
+                    format_type_expr(actual)
+                ),
+                span,
+            );
+            false
+        };
+
+        if !base_ok {
+            return false;
+        }
+
+        if matches!(expected.kind, TypeKind::Refined { .. }) {
+            return self.check_refinement_predicate(
+                expected, expr, actual, env, smt_facts, span, context,
+            );
+        }
+
+        true
+    }
+
+    fn prove_expr_non_negative(
+        &mut self,
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) -> Result<(), String> {
+        match expr {
+            Expr::Int(n, _) => {
+                if *n >= 0 {
+                    return Ok(());
+                }
+                return Err(format!("negative literal `{n}`"));
+            }
+            Expr::Var(name, _) => {
+                if let Some(b) = env.get(name)
+                    && let Some(ref ty) = b.ty
+                    && is_non_negative_int_ty(ty)
+                {
+                    return Ok(());
+                }
+            }
+            Expr::MethodCall { method, .. } if method == "len" => {
+                return Ok(());
+            }
+            Expr::Field { base, field, .. } => {
+                if let Expr::Var(bname, _) = base.as_ref()
+                    && let Some(b) = env.get(bname)
+                    && let Some(ref bty) = b.ty
+                    && let Some(fty) = self.lookup_field_type(bty, field)
+                    && is_non_negative_int_ty(&fty)
+                {
+                    return Ok(());
+                }
+            }
+            Expr::Block(block) => {
+                if block.stmts.is_empty()
+                    && let Some(ref tail) = block.tail_expr
+                {
+                    return self.prove_expr_non_negative(tail, env, smt_facts);
+                }
+            }
+            Expr::Match { arms, .. } if !arms.is_empty() => {
+                for arm in arms {
+                    let mut shadowed = BTreeSet::new();
+                    collect_pattern_bound_vars(&arm.pattern, &mut shadowed);
+                    let mut arm_env = env.clone();
+                    let mut arm_smt = smt_facts.clone();
+                    for v in &shadowed {
+                        arm_env.remove(v);
+                        arm_smt.nat_vars.remove(v);
+                        arm_smt.float_vars.remove(v);
+                        arm_smt.invalidate_var(v);
+                    }
+                    self.prove_expr_non_negative(&arm.body, &arm_env, &arm_smt)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // First try Tier-1 `qme-smt` (`oxiz` + proof kernel) on linear expressions.
+        if let Some(lin) = lower_linear_expr(expr)
+            && !smt_facts.mentions_float(&lin)
+        {
+            let vc = RefinementVc::new(
+                "nat_nonneg",
+                smt_facts.build_assumptions(),
+                vec![ArithAtom::ge(lin, LinearExpr::constant(0))],
+            );
+            return match OxizSolver::new().solve_vc(&vc) {
+                SmtVerdict::Verified(_cert) => {
+                    self.smt_discharged += 1;
+                    Ok(())
+                }
+                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
+                SmtVerdict::Unknown(tel) => Err(format!(
+                    "SMT Unknown: {}",
+                    tel.rejection_reason().unwrap_or("unknown")
+                )),
+            };
+        }
+
+        // Sound structural closure for non-linear integer expressions.
+        if let Expr::Binary { op, lhs, rhs, .. } = expr {
+            match op {
+                BinOp::Add | BinOp::Mul => {
+                    if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+                        && self.prove_expr_non_negative(rhs, env, smt_facts).is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                BinOp::Div => {
+                    if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+                        && self.prove_expr_positive(rhs, env, smt_facts).is_ok()
+                    {
+                        return Ok(());
+                    }
+                }
+                BinOp::Rem => {
+                    if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+                        && self.is_valid_nonneg_modulus(rhs, env, smt_facts)
+                    {
+                        return Ok(());
+                    }
+                }
+                BinOp::Shr | BinOp::BitAnd | BinOp::BitOr
+                    if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+                        && self.prove_expr_non_negative(rhs, env, smt_facts).is_ok() =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        Err("expression is not provably non-negative (`>= 0`)".to_string())
+    }
+
+    fn prove_expr_positive(
+        &mut self,
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) -> Result<(), String> {
+        if let Expr::Int(n, _) = expr {
+            return if *n > 0 {
+                Ok(())
+            } else {
+                Err(format!("literal `{n}` is not positive (`> 0`)"))
+            };
+        }
+        if let Some(lin) = lower_linear_expr(expr)
+            && !smt_facts.mentions_float(&lin)
+        {
+            let vc = RefinementVc::new(
+                "int_positive",
+                smt_facts.build_assumptions(),
+                vec![ArithAtom::gt(lin, LinearExpr::constant(0))],
+            );
+            return match OxizSolver::new().solve_vc(&vc) {
+                SmtVerdict::Verified(_cert) => Ok(()),
+                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
+                SmtVerdict::Unknown(tel) => Err(format!(
+                    "SMT Unknown: {}",
+                    tel.rejection_reason().unwrap_or("unknown")
+                )),
+            };
+        }
+        let _ = env;
+        Err("expression is not provably positive (`> 0`)".to_string())
+    }
+
+    fn is_valid_nonneg_modulus(
+        &mut self,
+        rhs: &Expr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) -> bool {
+        // Soundness: `0 <= x % m < m` requires `m > 0` to be statically proven (rejects `% 0` ex falso!).
+        self.prove_expr_positive(rhs, env, smt_facts).is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_refinement_predicate(
+        &mut self,
+        expected: &TypeExpr,
+        expr: &Expr,
+        actual: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+        context: &str,
+    ) -> bool {
+        let mut cur = expected;
+        let mut all_ok = true;
+        let solver = OxizSolver::new();
+
+        while let TypeKind::Refined { var, base, pred } = &cur.kind {
+            if is_float_ty(base) || expr_mentions_float(pred, smt_facts) {
+                self.emit(
+                    "E-SMT-RefinementFailed",
+                    format!(
+                        "cannot verify refinement `{{ {var}: {} | {pred} }}` in {context}: IEEE-754 `Float` predicates are outside exact integer Tier-1 LIA (ADR-019)",
+                        format_type_expr(base),
+                    ),
+                    span,
+                );
+                all_ok = false;
+                cur = base;
+                continue;
+            }
+
+            let fresh_sym = format!("__qme_ref_{var}");
+            let mut assumptions = smt_facts.build_assumptions();
+
+            if is_non_negative_int_ty(base) || is_non_negative_int_ty(actual) {
+                assumptions.push(ArithAtom::ge(
+                    LinearExpr::var(&fresh_sym),
+                    LinearExpr::constant(0),
+                ));
+            }
+
+            // Propagate any refinement predicates already known on `actual`.
+            let mut act_cur = actual;
+            while let TypeKind::Refined {
+                var: av,
+                base: ab,
+                pred: ap,
+            } = &act_cur.kind
+            {
+                if !is_float_ty(ab) {
+                    let renamed = subst_expr_var(ap, av, &fresh_sym);
+                    extract_linear_conjuncts(&renamed, &mut assumptions);
+                }
+                act_cur = ab;
+            }
+
+            // Bind `fresh_sym` to `expr`'s arithmetic semantics.
+            if let Some(lin) = lower_linear_expr(expr)
+                && !smt_facts.mentions_float(&lin)
+            {
+                assumptions.push(ArithAtom::eq(LinearExpr::var(&fresh_sym), lin));
+            } else if let Expr::Binary {
+                op: BinOp::Rem,
+                lhs,
+                rhs,
+                ..
+            } = expr
+                && let Some(rhs_lin) = lower_linear_expr(rhs)
+                && !smt_facts.mentions_float(&rhs_lin)
+                && self.is_valid_nonneg_modulus(rhs, env, smt_facts)
+            {
+                if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok() {
+                    assumptions.push(ArithAtom::ge(
+                        LinearExpr::var(&fresh_sym),
+                        LinearExpr::constant(0),
+                    ));
+                }
+                assumptions.push(ArithAtom::lt(LinearExpr::var(&fresh_sym), rhs_lin));
+            } else if let Expr::Binary {
+                op: BinOp::Div,
+                lhs,
+                rhs,
+                ..
+            } = expr
+                && let Some(lhs_lin) = lower_linear_expr(lhs)
+                && !smt_facts.mentions_float(&lhs_lin)
+                && let Expr::Int(c, _) = rhs.as_ref()
+                && *c > 0
+                && self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+                && let Ok(scaled_lo) = LinearExpr::var(&fresh_sym).checked_scale(*c)
+                && let Ok(q_plus_1) =
+                    LinearExpr::var(&fresh_sym).checked_add(&LinearExpr::constant(1))
+                && let Ok(scaled_hi) = q_plus_1.checked_scale(*c)
+            {
+                assumptions.push(ArithAtom::ge(
+                    LinearExpr::var(&fresh_sym),
+                    LinearExpr::constant(0),
+                ));
+                assumptions.push(ArithAtom::le(scaled_lo, lhs_lin.clone()));
+                assumptions.push(ArithAtom::lt(lhs_lin, scaled_hi));
+            }
+
+            let subst_pred = subst_expr_var(pred, var, &fresh_sym);
+            let Some(goal_vcs) = lower_assert_vcs(&subst_pred) else {
+                self.emit(
+                    "E-SMT-RefinementFailed",
+                    format!(
+                        "cannot verify refinement `{{ {var}: {} | {pred} }}` in {context}: predicate is outside Tier-1 LIA fragment",
+                        format_type_expr(base),
+                    ),
+                    span,
+                );
+                all_ok = false;
+                cur = base;
+                continue;
+            };
+
+            let mut layer_ok = true;
+            for (idx, (extra, goals)) in goal_vcs.iter().enumerate() {
+                let mut vc_assumptions = assumptions.clone();
+                vc_assumptions.extend(extra.iter().cloned());
+                let vc = RefinementVc::new(
+                    format!("refinement_{}_{}_{}", span.line, span.col, idx),
+                    vc_assumptions,
+                    goals.clone(),
+                );
+                match solver.solve_vc(&vc) {
+                    SmtVerdict::Verified(_cert) => {}
+                    SmtVerdict::Sat(model) => {
+                        self.emit(
+                            "E-SMT-RefinementFailed",
+                            format!(
+                                "refinement `{{ {var}: {} | {pred} }}` violated by `{expr}` in {context} (counterexample {{{model}}})",
+                                format_type_expr(base),
+                            ),
+                            span,
+                        );
+                        layer_ok = false;
+                        break;
+                    }
+                    SmtVerdict::Counterexample(msg) => {
+                        self.emit(
+                            "E-SMT-RefinementFailed",
+                            format!(
+                                "refinement `{{ {var}: {} | {pred} }}` violated by `{expr}` in {context} (counterexample {msg})",
+                                format_type_expr(base),
+                            ),
+                            span,
+                        );
+                        layer_ok = false;
+                        break;
+                    }
+                    SmtVerdict::Unknown(tel) => {
+                        let reason = tel.rejection_reason().unwrap_or("unknown");
+                        self.emit(
+                            "E-SMT-RefinementFailed",
+                            format!(
+                                "refinement `{{ {var}: {} | {pred} }}` unproved for `{expr}` in {context} (SMT Unknown: {reason})",
+                                format_type_expr(base),
+                            ),
+                            span,
+                        );
+                        layer_ok = false;
+                        break;
+                    }
+                }
+            }
+            if layer_ok {
+                self.smt_discharged += 1;
+            } else {
+                all_ok = false;
+            }
+            cur = base;
+        }
+
+        all_ok
+    }
+
+    fn check_array_bounds(
+        &mut self,
+        base_ty: Option<&TypeExpr>,
+        index: &Expr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+    ) {
+        let Some(idx_lin) = lower_linear_expr(index) else {
+            return;
+        };
+        if smt_facts.mentions_float(&idx_lin) {
+            return;
+        }
+        let assumptions = smt_facts.build_assumptions();
+        let solver = OxizSolver::new();
+
+        // 1. ALWAYS reject provably negative indices (`assumptions => idx < 0`).
+        let vc_provably_neg = RefinementVc::new(
+            format!("bounds_neg_{}_{}", span.line, span.col),
+            assumptions.clone(),
+            vec![ArithAtom::lt(idx_lin.clone(), LinearExpr::constant(0))],
+        );
+        if matches!(solver.solve_vc(&vc_provably_neg), SmtVerdict::Verified(_)) {
+            self.emit(
+                "E-SMT-BoundsViolation",
+                format!("array index `{index}` is provably negative (`< 0`)"),
+                span,
+            );
+            return;
+        }
+
+        // 2. If the array has a known length `N` (constant, literal, or symbolic bound in scope),
+        //    reject any provably out-of-bounds index (`assumptions => idx >= N`).
+        let len_expr_opt = base_ty.and_then(array_len_expr);
+        let len_lin_opt = len_expr_opt
+            .and_then(lower_linear_expr)
+            .filter(|l| !smt_facts.mentions_float(l));
+
+        if let (Some(len_expr), Some(len_lin)) = (len_expr_opt, len_lin_opt)
+            && (len_lin.coeffs.is_empty() || len_lin.coeffs.keys().all(|v| env.contains_key(v)))
+        {
+            let vc_provably_oob = RefinementVc::new(
+                format!("bounds_oob_{}_{}", span.line, span.col),
+                assumptions.clone(),
+                vec![ArithAtom::ge(idx_lin.clone(), len_lin.clone())],
+            );
+            if matches!(solver.solve_vc(&vc_provably_oob), SmtVerdict::Verified(_)) {
+                self.emit(
+                    "E-SMT-BoundsViolation",
+                    format!(
+                        "array index `{index}` is provably out of bounds for array of length `{len_expr}` (`{index} >= {len_expr}`)"
+                    ),
+                    span,
+                );
+                return;
+            }
+            // Count verified in-bounds proofs when `0 <= idx && idx < N` is provable by `qme-smt`.
+            let vc_safe = RefinementVc::new(
+                format!("bounds_safe_{}_{}", span.line, span.col),
+                assumptions,
+                vec![
+                    ArithAtom::ge(idx_lin.clone(), LinearExpr::constant(0)),
+                    ArithAtom::lt(idx_lin, len_lin),
+                ],
+            );
+            if matches!(solver.solve_vc(&vc_safe), SmtVerdict::Verified(_)) {
+                self.smt_discharged += 1;
+            }
         }
     }
 
@@ -4523,9 +5312,21 @@ impl Checker {
         for e in &zoom.effect_rules {
             let outer_context_cannot_intercept = if !e.retained_in_high {
                 if let Some(ref fn_meta) = fn_meta_opt {
+                    let uses_effect = fn_meta.provided_effects.contains(&e.effect)
+                        || fn_meta.performed_effects.contains(&e.effect);
+                    if !uses_effect {
+                        self.emit(
+                            "E-Zoom-UnusedEffect",
+                            format!(
+                                "zoom `{}` cannot collapse effect `{}` via `context_local`: source layer `{}` neither provides nor performs `{}`",
+                                zoom.name, e.effect, zoom.source_layer, e.effect
+                            ),
+                            e.span,
+                        );
+                    }
                     let locally_contained = fn_meta.provided_effects.contains(&e.effect)
-                        || !fn_meta.outer_effects.contains(&e.effect);
-                    e.outer_context_cannot_intercept && locally_contained
+                        && !fn_meta.outer_effects.contains(&e.effect);
+                    e.outer_context_cannot_intercept && uses_effect && locally_contained
                 } else {
                     e.outer_context_cannot_intercept
                 }
@@ -4755,6 +5556,119 @@ fn format_type_expr(ty: &TypeExpr) -> String {
     }
 }
 
+fn is_non_negative_int_ty(ty: &TypeExpr) -> bool {
+    matches!(
+        unwrap_refined(ty).kind,
+        TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize
+    )
+}
+
+fn array_len_expr(ty: &TypeExpr) -> Option<&Expr> {
+    match &unwrap_refined(ty).kind {
+        TypeKind::Named {
+            name,
+            value_indices,
+            ..
+        } if matches!(name.as_str(), "Array" | "Vec" | "Seq") => value_indices.first(),
+        _ => None,
+    }
+}
+
+fn array_type_with_len(elem: Option<TypeExpr>, len: Option<Expr>) -> TypeExpr {
+    TypeExpr {
+        grade: Grade::Omega,
+        mode: Mode::global_shared(),
+        is_secret: false,
+        kind: TypeKind::Named {
+            name: "Array".to_string(),
+            type_args: elem.into_iter().collect(),
+            value_indices: len.into_iter().collect(),
+        },
+    }
+}
+
+fn subst_expr_var(expr: &Expr, from: &str, to: &str) -> Expr {
+    if from == to {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Var(name, span) if name == from => Expr::Var(to.to_string(), *span),
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr_var(lhs, from, to)),
+            rhs: Box::new(subst_expr_var(rhs, from, to)),
+            span: *span,
+        },
+        Expr::Unary { op, operand, span } => Expr::Unary {
+            op: *op,
+            operand: Box::new(subst_expr_var(operand, from, to)),
+            span: *span,
+        },
+        Expr::Call { callee, args, span } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| subst_expr_var(a, from, to)).collect(),
+            span: *span,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => Expr::MethodCall {
+            receiver: Box::new(subst_expr_var(receiver, from, to)),
+            method: method.clone(),
+            args: args.iter().map(|a| subst_expr_var(a, from, to)).collect(),
+            span: *span,
+        },
+        Expr::Field { base, field, span } => Expr::Field {
+            base: Box::new(subst_expr_var(base, from, to)),
+            field: field.clone(),
+            span: *span,
+        },
+        Expr::Index { base, index, span } => Expr::Index {
+            base: Box::new(subst_expr_var(base, from, to)),
+            index: Box::new(subst_expr_var(index, from, to)),
+            span: *span,
+        },
+        Expr::Forall {
+            var,
+            ty,
+            body,
+            span,
+        } if var != from => Expr::Forall {
+            var: var.clone(),
+            ty: ty.clone(),
+            body: Box::new(subst_expr_var(body, from, to)),
+            span: *span,
+        },
+        _ => expr.clone(),
+    }
+}
+
+fn expr_mentions_float(expr: &Expr, smt_facts: &SmtFactEnv) -> bool {
+    match expr {
+        Expr::Float(_, _) => true,
+        Expr::Var(name, _) => smt_facts.float_vars.contains(name),
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            expr_mentions_float(lhs, smt_facts) || expr_mentions_float(rhs, smt_facts)
+        }
+        Expr::Unary { operand, .. } => expr_mentions_float(operand, smt_facts),
+        Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
+            args.iter().any(|a| expr_mentions_float(a, smt_facts))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_mentions_float(receiver, smt_facts)
+                || args.iter().any(|a| expr_mentions_float(a, smt_facts))
+        }
+        Expr::Field { base, .. } => expr_mentions_float(base, smt_facts),
+        Expr::Index { base, index, .. } => {
+            expr_mentions_float(base, smt_facts) || expr_mentions_float(index, smt_facts)
+        }
+        Expr::Forall { body, .. } => expr_mentions_float(body, smt_facts),
+        _ => false,
+    }
+}
+
 fn record_type_smt_facts(name: &str, ty: &TypeExpr, facts: &mut SmtFactEnv) {
     if name == "_" {
         return;
@@ -4771,8 +5685,9 @@ fn record_type_smt_facts(name: &str, ty: &TypeExpr, facts: &mut SmtFactEnv) {
                 break;
             }
             TypeKind::Refined { var, base, pred } => {
-                if var == name && !is_float_ty(base) {
-                    extract_linear_conjuncts(pred, &mut facts.atoms);
+                if !is_float_ty(base) {
+                    let renamed = subst_expr_var(pred, var, name);
+                    extract_linear_conjuncts(&renamed, &mut facts.atoms);
                 }
                 cur = base;
             }
@@ -4941,23 +5856,103 @@ fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
     out
 }
 
+fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
+            collect_assigned_vars_block_inner(b, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_assigned_vars_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(ref g) = arm.guard {
+                    collect_assigned_vars_expr(g, out);
+                }
+                collect_assigned_vars_expr(&arm.body, out);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            collect_assigned_vars_expr(lhs, out);
+            collect_assigned_vars_expr(rhs, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. } => {
+            collect_assigned_vars_expr(operand, out);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_assigned_vars_expr(base, out);
+            collect_assigned_vars_expr(index, out);
+        }
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_assigned_vars_expr(receiver, out);
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_assigned_vars_expr(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Assign { name, .. } => {
+            Stmt::Assign { name, value, .. } => {
                 out.insert(name.clone());
+                collect_assigned_vars_expr(value, out);
             }
-            Stmt::Defer { body, .. }
-            | Stmt::For { body, .. }
-            | Stmt::While { body, .. }
-            | Stmt::Loop { body, .. } => {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Return { value, .. } => {
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_assigned_vars_expr(index, out);
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Expr { expr, .. } => {
+                collect_assigned_vars_expr(expr, out);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_assigned_vars_expr(cleanup, out);
+                collect_assigned_vars_block_inner(body, out);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_assigned_vars_expr(start, out);
+                collect_assigned_vars_expr(end, out);
+                collect_assigned_vars_block_inner(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_assigned_vars_expr(cond, out);
+                collect_assigned_vars_block_inner(body, out);
+            }
+            Stmt::Loop { body, .. } => {
                 collect_assigned_vars_block_inner(body, out);
             }
             Stmt::If {
+                cond,
                 then_block,
                 else_block,
                 ..
             } => {
+                collect_assigned_vars_expr(cond, out);
                 collect_assigned_vars_block_inner(then_block, out);
                 if let Some(eb) = else_block {
                     collect_assigned_vars_block_inner(eb, out);
@@ -4966,40 +5961,172 @@ fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) 
             _ => {}
         }
     }
+    if let Some(ref tail) = block.tail_expr {
+        collect_assigned_vars_expr(tail, out);
+    }
+}
+
+type VarAssignList<'a> = Vec<(&'a Expr, BTreeMap<String, &'a Expr>)>;
+
+fn collect_var_assigns_in_expr<'a>(
+    expr: &'a Expr,
+    var: &str,
+    assigned: &BTreeSet<String>,
+    let_defs: &BTreeMap<String, &'a Expr>,
+    assigns: &mut VarAssignList<'a>,
+) {
+    match expr {
+        Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
+            let mut sub_defs = let_defs.clone();
+            collect_var_assigns_in_block(b, var, assigned, &mut sub_defs, assigns);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_var_assigns_in_expr(scrutinee, var, assigned, let_defs, assigns);
+            for arm in arms {
+                let mut sub_defs = let_defs.clone();
+                let mut bound = BTreeSet::new();
+                collect_pattern_bound_vars(&arm.pattern, &mut bound);
+                for b in &bound {
+                    sub_defs.remove(b);
+                }
+                if let Some(ref g) = arm.guard {
+                    collect_var_assigns_in_expr(g, var, assigned, &sub_defs, assigns);
+                }
+                collect_var_assigns_in_expr(&arm.body, var, assigned, &sub_defs, assigns);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            collect_var_assigns_in_expr(lhs, var, assigned, let_defs, assigns);
+            collect_var_assigns_in_expr(rhs, var, assigned, let_defs, assigns);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. } => {
+            collect_var_assigns_in_expr(operand, var, assigned, let_defs, assigns);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_var_assigns_in_expr(base, var, assigned, let_defs, assigns);
+            collect_var_assigns_in_expr(index, var, assigned, let_defs, assigns);
+        }
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_var_assigns_in_expr(a, var, assigned, let_defs, assigns);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_var_assigns_in_expr(receiver, var, assigned, let_defs, assigns);
+            for a in args {
+                collect_var_assigns_in_expr(a, var, assigned, let_defs, assigns);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_var_assigns_in_expr(v, var, assigned, let_defs, assigns);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_var_assigns_in_block<'a>(
     block: &'a Block,
     var: &str,
+    assigned: &BTreeSet<String>,
     let_defs: &mut BTreeMap<String, &'a Expr>,
-    assigns: &mut Vec<&'a Expr>,
+    assigns: &mut VarAssignList<'a>,
 ) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { name, value, .. } => {
-                let_defs.insert(name.clone(), value);
+            Stmt::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+                if !*mutable && !assigned.contains(name) {
+                    let_defs.insert(name.clone(), value);
+                } else {
+                    let_defs.remove(name);
+                }
             }
-            Stmt::Assign { name, value, .. } if name == var => {
-                assigns.push(value);
+            Stmt::LetTuple {
+                bindings, value, ..
+            } => {
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+                for b in bindings {
+                    let_defs.remove(&b.name);
+                }
             }
-            Stmt::Defer { body, .. }
-            | Stmt::For { body, .. }
-            | Stmt::While { body, .. }
-            | Stmt::Loop { body, .. } => {
-                collect_var_assigns_in_block(body, var, let_defs, assigns);
+            Stmt::Assign { name, value, .. } => {
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+                if name == var {
+                    assigns.push((value, let_defs.clone()));
+                }
+                let_defs.remove(name);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_var_assigns_in_expr(index, var, assigned, let_defs, assigns);
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+            }
+            Stmt::Return { value, .. } => {
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+            }
+            Stmt::Expr { expr, .. } => {
+                collect_var_assigns_in_expr(expr, var, assigned, let_defs, assigns);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_var_assigns_in_expr(cleanup, var, assigned, let_defs, assigns);
+                let mut sub = let_defs.clone();
+                collect_var_assigns_in_block(body, var, assigned, &mut sub, assigns);
+            }
+            Stmt::For {
+                var: loop_v,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                collect_var_assigns_in_expr(start, var, assigned, let_defs, assigns);
+                collect_var_assigns_in_expr(end, var, assigned, let_defs, assigns);
+                let mut sub = let_defs.clone();
+                sub.remove(loop_v);
+                collect_var_assigns_in_block(body, var, assigned, &mut sub, assigns);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_var_assigns_in_expr(cond, var, assigned, let_defs, assigns);
+                let mut sub = let_defs.clone();
+                collect_var_assigns_in_block(body, var, assigned, &mut sub, assigns);
+            }
+            Stmt::Loop { body, .. } => {
+                let mut sub = let_defs.clone();
+                collect_var_assigns_in_block(body, var, assigned, &mut sub, assigns);
             }
             Stmt::If {
+                cond,
                 then_block,
                 else_block,
                 ..
             } => {
-                collect_var_assigns_in_block(then_block, var, let_defs, assigns);
+                collect_var_assigns_in_expr(cond, var, assigned, let_defs, assigns);
+                let mut then_defs = let_defs.clone();
+                collect_var_assigns_in_block(then_block, var, assigned, &mut then_defs, assigns);
                 if let Some(eb) = else_block {
-                    collect_var_assigns_in_block(eb, var, let_defs, assigns);
+                    let mut else_defs = let_defs.clone();
+                    collect_var_assigns_in_block(eb, var, assigned, &mut else_defs, assigns);
                 }
             }
             _ => {}
         }
+    }
+    if let Some(ref tail) = block.tail_expr {
+        collect_var_assigns_in_expr(tail, var, assigned, let_defs, assigns);
     }
 }
 
@@ -5063,50 +6190,264 @@ fn is_monotone_non_increasing(
     false
 }
 
-fn is_monotone_non_decreasing(var: &str, expr: &Expr, let_defs: &BTreeMap<String, &Expr>) -> bool {
+fn expr_is_pre_nonneg(expr: &Expr, pre: &SmtFactEnv, assigned: &BTreeSet<String>) -> bool {
+    let Some(lin) = lower_linear_expr(expr) else {
+        return false;
+    };
+    if pre.mentions_float(&lin) {
+        return false;
+    }
+    if !lin.coeffs.keys().all(|k| !assigned.contains(k)) {
+        return false;
+    }
+    if lin.coeffs.is_empty() {
+        return lin.constant >= 0;
+    }
+    let vc = RefinementVc::new(
+        "loop_delta_nonneg",
+        pre.build_assumptions(),
+        vec![ArithAtom::ge(lin, LinearExpr::constant(0))],
+    );
+    matches!(OxizSolver::new().solve_vc(&vc), SmtVerdict::Verified(_))
+}
+
+fn expr_nonneg_in_loop(
+    expr: &Expr,
+    pre: &SmtFactEnv,
+    let_defs: &BTreeMap<String, &Expr>,
+    assigned: &BTreeSet<String>,
+    nonneg_vars: &BTreeSet<String>,
+) -> bool {
+    match expr {
+        Expr::Int(n, _) => *n >= 0,
+        Expr::Var(name, _) => {
+            if let Some(def) = let_defs.get(name) {
+                return expr_nonneg_in_loop(def, pre, let_defs, assigned, nonneg_vars);
+            }
+            if nonneg_vars.contains(name) || pre.nat_vars.contains(name) {
+                return true;
+            }
+            expr_is_pre_nonneg(expr, pre, assigned)
+        }
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => {
+            expr_nonneg_in_loop(lhs, pre, let_defs, assigned, nonneg_vars)
+                && expr_nonneg_in_loop(rhs, pre, let_defs, assigned, nonneg_vars)
+        }
+        Expr::Binary {
+            op: BinOp::Rem | BinOp::Div,
+            lhs,
+            rhs,
+            ..
+        } => {
+            matches!(rhs.as_ref(), Expr::Int(c, _) if *c > 0)
+                && expr_nonneg_in_loop(lhs, pre, let_defs, assigned, nonneg_vars)
+        }
+        _ => expr_is_pre_nonneg(expr, pre, assigned),
+    }
+}
+
+fn is_monotone_non_decreasing(
+    var: &str,
+    expr: &Expr,
+    init_nonneg: bool,
+    pre: &SmtFactEnv,
+    let_defs: &BTreeMap<String, &Expr>,
+    assigned: &BTreeSet<String>,
+    nonneg_vars: &BTreeSet<String>,
+) -> bool {
     if let Expr::Var(alias, _) = expr
         && let Some(def) = let_defs.get(alias)
     {
-        return is_monotone_non_decreasing(var, def, let_defs);
+        return is_monotone_non_decreasing(
+            var,
+            def,
+            init_nonneg,
+            pre,
+            let_defs,
+            assigned,
+            nonneg_vars,
+        );
     }
     if let Some(lin) = lower_linear_expr(expr)
-        && lin.coeffs.len() == 1
-        && lin.coeffs.get(var) == Some(&1)
-        && lin.constant >= 0
+        && let Some(&coeff) = lin.coeffs.get(var)
     {
-        return true;
+        // `var + delta` where `delta` is loop-invariant (not shadowed in `let_defs`) and proven `>= 0` in `pre`
+        if coeff == 1 {
+            let mut delta = lin.clone();
+            delta.coeffs.remove(var);
+            if delta.coeffs.is_empty() {
+                return delta.constant >= 0;
+            }
+            let no_local_shadow = delta.coeffs.keys().all(|k| !let_defs.contains_key(k));
+            if no_local_shadow
+                && delta.coeffs.keys().all(|k| !assigned.contains(k))
+                && !pre.mentions_float(&delta)
+            {
+                let vc = RefinementVc::new(
+                    "loop_step_nonneg",
+                    pre.build_assumptions(),
+                    vec![ArithAtom::ge(delta, LinearExpr::constant(0))],
+                );
+                if matches!(OxizSolver::new().solve_vc(&vc), SmtVerdict::Verified(_)) {
+                    return true;
+                }
+            }
+        }
+        // `k * var + delta` with `k >= 1`, `init >= 0`, and `delta >= 0`
+        if coeff >= 1 && init_nonneg {
+            let mut delta = lin.clone();
+            delta.coeffs.remove(var);
+            if delta.coeffs.is_empty() && delta.constant >= 0 {
+                return true;
+            }
+        }
+    }
+    // Structural cases: `var + nonneg_expr`, `var * k + nonneg_expr`, etc.
+    if let Expr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    {
+        if is_monotone_non_decreasing(
+            var,
+            lhs,
+            init_nonneg,
+            pre,
+            let_defs,
+            assigned,
+            nonneg_vars,
+        ) && expr_nonneg_in_loop(rhs, pre, let_defs, assigned, nonneg_vars)
+        {
+            return true;
+        }
+        if is_monotone_non_decreasing(
+            var,
+            rhs,
+            init_nonneg,
+            pre,
+            let_defs,
+            assigned,
+            nonneg_vars,
+        ) && expr_nonneg_in_loop(lhs, pre, let_defs, assigned, nonneg_vars)
+        {
+            return true;
+        }
+    }
+    if init_nonneg
+        && let Expr::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } = expr
+    {
+        let left_is_var = matches!(lhs.as_ref(), Expr::Var(v, _) if v == var);
+        let right_is_var = matches!(rhs.as_ref(), Expr::Var(v, _) if v == var);
+        if (left_is_var && matches!(rhs.as_ref(), Expr::Int(k, _) if *k >= 1))
+            || (right_is_var && matches!(lhs.as_ref(), Expr::Int(k, _) if *k >= 1))
+        {
+            return true;
+        }
     }
     false
 }
 
 /// Widens pre-loop SMT facts safely for a loop body: drops exact equalities for loop-mutated
 /// variables while preserving sound inductive upper/lower bounds from monotone updates.
+/// Returns `(widened_body_env, inductive_bounds)` where `inductive_bounds` remain sound after loop exit.
 fn widen_smt_for_loop(
     pre: &SmtFactEnv,
     loop_cond: Option<&Expr>,
     body: &Block,
     assigned: &BTreeSet<String>,
-) -> SmtFactEnv {
+) -> (SmtFactEnv, Vec<ArithAtom>) {
     let mut widened = pre.clone();
     let mut inductive_bounds = Vec::new();
+    let mut nonneg_vars: BTreeSet<String> = pre.nat_vars.clone();
 
+    // Pass 1: identify loop-assigned variables that inductively preserve `>= 0` (e.g. `v = v / 2` from `v >= 0`).
+    for v in assigned {
+        if let Some(init_expr) = pre.var_init.get(v) {
+            let init_is_invariant = init_expr.coeffs.keys().all(|k| !assigned.contains(k));
+            let init_nonneg = init_is_invariant
+                && !pre.mentions_float(init_expr)
+                && matches!(
+                    OxizSolver::new().solve_vc(&RefinementVc::new(
+                        "loop_init_nonneg",
+                        pre.build_assumptions(),
+                        vec![ArithAtom::ge(init_expr.clone(), LinearExpr::constant(0))],
+                    )),
+                    SmtVerdict::Verified(_)
+                );
+            if init_nonneg {
+                let mut let_defs = BTreeMap::new();
+                let mut assigns = Vec::new();
+                collect_var_assigns_in_block(body, v, assigned, &mut let_defs, &mut assigns);
+                let preserves_nonneg = !assigns.is_empty()
+                    && assigns.iter().all(|(rhs, _)| {
+                        matches!(
+                            rhs,
+                            Expr::Binary {
+                                op: BinOp::Div,
+                                lhs,
+                                rhs: div_rhs,
+                                ..
+                            } if matches!(lhs.as_ref(), Expr::Var(u, _) if u == v)
+                                && matches!(div_rhs.as_ref(), Expr::Int(c, _) if *c > 0)
+                        )
+                    });
+                if preserves_nonneg {
+                    nonneg_vars.insert(v.clone());
+                    inductive_bounds.push(ArithAtom::ge(
+                        LinearExpr::var(v),
+                        LinearExpr::constant(0),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Pass 2: monotone non-increasing / non-decreasing inductive bounds using point-in-time `let_defs`.
     for v in assigned {
         if let Some(init_expr) = pre.var_init.get(v) {
             let init_is_invariant = init_expr.coeffs.keys().all(|k| !assigned.contains(k));
             if init_is_invariant {
+                let init_nonneg = !pre.mentions_float(init_expr)
+                    && matches!(
+                        OxizSolver::new().solve_vc(&RefinementVc::new(
+                            "loop_init_nonneg2",
+                            pre.build_assumptions(),
+                            vec![ArithAtom::ge(init_expr.clone(), LinearExpr::constant(0))],
+                        )),
+                        SmtVerdict::Verified(_)
+                    );
                 let mut let_defs = BTreeMap::new();
                 let mut assigns = Vec::new();
-                collect_var_assigns_in_block(body, v, &mut let_defs, &mut assigns);
+                collect_var_assigns_in_block(body, v, assigned, &mut let_defs, &mut assigns);
                 if !assigns.is_empty() {
                     if assigns
                         .iter()
-                        .all(|rhs| is_monotone_non_increasing(v, rhs, &let_defs, loop_cond))
+                        .all(|(rhs, defs)| is_monotone_non_increasing(v, rhs, defs, loop_cond))
                     {
                         inductive_bounds.push(ArithAtom::le(LinearExpr::var(v), init_expr.clone()));
-                    } else if assigns
-                        .iter()
-                        .all(|rhs| is_monotone_non_decreasing(v, rhs, &let_defs))
-                    {
+                    } else if assigns.iter().all(|(rhs, defs)| {
+                        is_monotone_non_decreasing(
+                            v,
+                            rhs,
+                            init_nonneg,
+                            pre,
+                            defs,
+                            assigned,
+                            &nonneg_vars,
+                        )
+                    }) {
                         inductive_bounds.push(ArithAtom::ge(LinearExpr::var(v), init_expr.clone()));
                     }
                 }
@@ -5114,8 +6455,156 @@ fn widen_smt_for_loop(
         }
         widened.invalidate_var(v);
     }
-    widened.atoms.extend(inductive_bounds);
-    widened
+    widened.atoms.extend(inductive_bounds.iter().cloned());
+    (widened, inductive_bounds)
+}
+
+/// Strengthens a disequality `lhs != rhs` into `lhs > rhs` (if `smt_facts` proves `lhs >= rhs`)
+/// or `lhs < rhs` (if `smt_facts` proves `lhs <= rhs`), e.g. `n: Nat && n != 0 => n > 0`.
+fn strengthen_linear_diseq(
+    lhs: &Expr,
+    rhs: &Expr,
+    smt_facts: &SmtFactEnv,
+) -> Option<ArithAtom> {
+    let l = lower_linear_expr(lhs)?;
+    let r = lower_linear_expr(rhs)?;
+    if smt_facts.mentions_float(&l) || smt_facts.mentions_float(&r) {
+        return None;
+    }
+    let assumptions = smt_facts.build_assumptions();
+    let solver = OxizSolver::new();
+    let vc_ge = RefinementVc::new(
+        "diseq_ge",
+        assumptions.clone(),
+        vec![ArithAtom::ge(l.clone(), r.clone())],
+    );
+    if matches!(solver.solve_vc(&vc_ge), SmtVerdict::Verified(_)) {
+        return Some(ArithAtom::gt(l, r));
+    }
+    let vc_le = RefinementVc::new("diseq_le", assumptions, vec![ArithAtom::le(l.clone(), r.clone())]);
+    if matches!(solver.solve_vc(&vc_le), SmtVerdict::Verified(_)) {
+        return Some(ArithAtom::lt(l, r));
+    }
+    None
+}
+
+fn extract_linear_conjuncts_with_env(
+    expr: &Expr,
+    smt_facts: &SmtFactEnv,
+    out: &mut Vec<ArithAtom>,
+) {
+    match expr {
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => {
+            extract_linear_conjuncts_with_env(lhs, smt_facts, out);
+            extract_linear_conjuncts_with_env(rhs, smt_facts, out);
+        }
+        Expr::Binary {
+            op: BinOp::Ne,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(atom) = strengthen_linear_diseq(lhs, rhs, smt_facts) {
+                out.push(atom);
+            }
+        }
+        _ => {
+            if let Some(atom) = lower_arith_atom(expr) {
+                out.push(atom);
+            }
+        }
+    }
+}
+
+fn extract_negated_linear_conjuncts(
+    expr: &Expr,
+    smt_facts: &SmtFactEnv,
+    out: &mut Vec<ArithAtom>,
+) {
+    match expr {
+        // De Morgan: `!(A || B)` == `!A && !B`
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+            ..
+        } => {
+            extract_negated_linear_conjuncts(lhs, smt_facts, out);
+            extract_negated_linear_conjuncts(rhs, smt_facts, out);
+        }
+        // Negation of `lhs == rhs` is `lhs != rhs`; strengthen via known `>=`/`<=` facts (e.g. `n: Nat && !(n == 0) => n > 0`).
+        Expr::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(atom) = strengthen_linear_diseq(lhs, rhs, smt_facts) {
+                out.push(atom);
+            }
+        }
+        _ => {
+            if let Some(neg) = negate_linear_atom(expr) {
+                out.push(neg);
+            }
+        }
+    }
+}
+
+fn block_always_returns(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Return { .. } => true,
+        Stmt::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        } => block_always_returns(then_block) && block_always_returns(eb),
+        _ => false,
+    })
+}
+
+/// Detects sound single-statement clamp patterns:
+/// - `if rhs < var { var = rhs; }` or `if rhs <= var { var = rhs; }` => `var <= rhs`
+/// - `if var > rhs { var = rhs; }` or `if var >= rhs { var = rhs; }` => `var <= rhs`
+/// - `if var < rhs { var = rhs; }` or `if var <= rhs { var = rhs; }` => `var >= rhs`
+/// - `if rhs > var { var = rhs; }` or `if rhs >= var { var = rhs; }` => `var >= rhs`
+fn extract_if_clamp_atom(cond: &Expr, then_block: &Block) -> Option<ArithAtom> {
+    if then_block.tail_expr.is_some() || then_block.stmts.len() != 1 {
+        return None;
+    }
+    let Stmt::Assign { name, value, .. } = &then_block.stmts[0] else {
+        return None;
+    };
+    let val_lin = lower_linear_expr(value)?;
+    if val_lin.coeffs.contains_key(name) {
+        return None;
+    }
+    let Expr::Binary { op, lhs, rhs, .. } = cond else {
+        return None;
+    };
+    let l_lin = lower_linear_expr(lhs)?;
+    let r_lin = lower_linear_expr(rhs)?;
+    let var_lin = LinearExpr::var(name);
+    match op {
+        BinOp::Lt | BinOp::Le if l_lin == val_lin && r_lin == var_lin => {
+            Some(ArithAtom::le(var_lin, val_lin))
+        }
+        BinOp::Gt | BinOp::Ge if l_lin == var_lin && r_lin == val_lin => {
+            Some(ArithAtom::le(var_lin, val_lin))
+        }
+        BinOp::Lt | BinOp::Le if l_lin == var_lin && r_lin == val_lin => {
+            Some(ArithAtom::ge(var_lin, val_lin))
+        }
+        BinOp::Gt | BinOp::Ge if l_lin == val_lin && r_lin == var_lin => {
+            Some(ArithAtom::ge(var_lin, val_lin))
+        }
+        _ => None,
+    }
 }
 
 fn contains_string_literal(expr: &Expr) -> Option<Span> {

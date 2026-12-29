@@ -334,3 +334,24 @@ Status legend:
 - **Backtrack / Migration Path:**
   - All M4 Wave 1 additions (`wasm_bench.rs`, `SignatureInput`, `Float`/fixed-width types, `type_params`) are strictly additive and backwards-compatible with all 60 `.qme` examples and adversarial tests.
 
+---
+
+## ADR-024: Milestone M4 Wave 2 — Fail-Closed SMT/Nat Soundness, Abort-Only LIFO `defer` + Full `async_channel_l3.qme` Compilation, & 71 Audited Distinct Lean `L0..L3` Theorems
+- **Decision ID & Status:** `ADR-024` — **Accepted (M4 Wave 2 + Roast #3 Track A/C Fixes Complete; 9/9 Independent Verification PASS)**
+- **Context & Tradeoff:** Closed all Roast #2 soundness/compiler/Lean defects plus all Roast #3 Track A & Track C adversarial counterexamples while preserving `specs/SHA256SUMS` (`7/7 OK`) and `#![forbid(unsafe_code)]`:
+  1. **Fail-Closed SMT, `Nat`/Unsigned, Refinement, Bounds, & Linearity Hardening (`crates/qme-core/src/lang/checker.rs`, `examples/adversarial/29..32`, `tests/m4_soundness_smt.rs`):**
+     - Closed `Nat`/`Int` and `U8`/`U32`/`U64`/`Usize` subtraction/negation ex-falso holes (requiring `qme-smt` non-negativity proofs and rejecting unary `-` on unsigned types).
+     - Closed `% 0` modulo ex-falso (requiring `rhs > 0` proof), `match`-shadowing negative-to-`Nat` smuggling, `Provide`/`Region`/`Block` + shadowed-`let` loop-widening bugs, generic `StructLit`/`Enum` refinement bypasses, silent `Float` SMT skipping, constant `Array<T, N>` length mismatches, early-`return` linear leaks inside `defer`, and double-consume across local abortive `provide`.
+     - Made `qme-smt` strictly fail-closed (`E-SMT-Unproved` on `Unknown` / non-LIA asserts), added static `Expr::Index` bounds checking (`E-SMT-BoundsViolation`), and tightened `check_zoom` context-local exclusion (`E-Zoom-UnusedEffect`).
+  2. **Abort-Only LIFO `defer` & Compiled Effects (`crates/qme-core/src/codegen_rust.rs`, `eval.rs`, `tests/m4_compiled_effects.rs`):**
+     - Replaced unconditional normal-exit `defer` emission with an abort-only LIFO unwind stack (0 cleanups on normal completion, 1x exact LIFO cleanup on abort).
+     - Compiled the full, unmodified 736-line `examples/async_channel_l3.qme` (L0+L1+L2!) natively to `-O3` with `0 B` Grade-0 diff (`erased_obs=25`, identical SHA-256) and exact `eval.rs` parity, alongside `tx_retry_defer.qme`, `io_uring_dma_cancel.qme`, `mldsa_rej_sign.qme`, and `effect_handler_bench.qme` (`2.404 ns/resume`).
+  3. **Genuinely Distinct 4-Layer Lean 4 Proofs (`proofs/SemanticZoom/{ChannelL0L3,FairLiveness}.lean`, `proofs/AxiomAudit.lean`):**
+     - Added explicit mutable `tail : Nat` + `tail_eq` invariant to `RingL0`; replaced `refines_refl` shortcuts with 4 distinct state machines (`RingSchedL0`, `OwnedSeqL1`, `ModalFiberL2`, `SpecL3`), non-trivial gluing maps, proof-carrying `CertifiedZoomEdge` (zero unconstrained `Prop`s, separate `isPrivateProvide`/`outerCannotIntercept`), and `wet_ts_prefix_lift_live` routed through `ts_lifts_under_live`.
+     - Expanded `proofs/AxiomAudit.lean` from `57` to **`71` continuously audited theorems** (all within `{propext, Quot.sound, Classical.choice}`, Gate 2 PASS with `con-ron --compare` `35/35` frozen axioms + pinned `doppio verdict 0`).
+- **Assumptions / Backtrack Triggers:**
+  1. Roast #3 (`#70`) flagged that Wave 2's `Expr::Provide` still lacked user-defined `op` handler clauses (relying on default generated handlers) and that Gate 3 + dev-compile speed + `std.io`/`Bytes` remain unaddressed; Wave 3 immediately resolves all three.
+- **Backtrack / Migration Path:**
+  - Every Wave 2 soundness check (`E-SMT-Unproved`, `E-SMT-RefinementFailed`, `E-SMT-BoundsViolation`, `E-Zoom-UnusedEffect`) is strictly fail-closed and verified by `231/231` workspace tests and `65/65` `.qme` suite.
+
+

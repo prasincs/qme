@@ -1,0 +1,11 @@
+// expect-error: E-SMT-Unproved
+// M4 Wave 2 Soundness Fix (Roast #2 Section 3):
+// Tier-1 `qme-smt` (`oxiz` + proof kernel) MUST fail closed with `E-SMT-Unproved`
+// whenever a `proof { assert ...; }` formula cannot be lowered/verified (e.g. non-linear `x * y == 7`).
+
+fn bad_unproved_nonlinear(x: Int, y: Int) -> Int {
+  proof {
+    assert x * y == 7;
+  }
+  return x + y;
+}

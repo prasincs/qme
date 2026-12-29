@@ -1,0 +1,46 @@
+// Core-QME M4 Benchmark: Compiled One-Shot Lexical Algebraic Effect Handler
+// Demonstrates:
+// - Real `effect Yield : LinearOneShot { op step(acc: Int) -> Int }`
+// - Direct-style lexical `provide y : Cap<Yield> { ... perform y.step(...) ... }`
+// - Cross-function monomorphized capability passing (`fn yield_step_once(acc: Int, y: Cap<Yield>) -> Int ! Yield`)
+// - Non-periodic data-dependent mixing loop preventing LLVM O(1) closed-form folding across 10,000,000 resumes
+// - Grade-0 `obs { #probe(...); }` inside the hot effect loop (erased to `0 B` native `.text` overhead)
+
+effect Yield : LinearOneShot {
+  op step(acc: Int) -> Int
+}
+
+fn yield_step_once(acc: Int, y: Cap<Yield>) -> Int ! Yield {
+  return perform y.step(acc);
+}
+
+fn run_effect_bench(n: Int) -> Int {
+  let mut acc: Int = 1;
+  provide y : Cap<Yield> {
+    for i in 0..n {
+      let mixed: Int = ((acc * 3 + 1) ^ i) & 1073741823;
+      acc = perform y.step(mixed);
+      obs { #probe(i, acc); }
+    }
+  };
+  return acc;
+}
+
+fn run_effect_bench_passed(n: Int) -> Int {
+  let mut acc: Int = 1;
+  provide y : Cap<Yield> {
+    for i in 0..n {
+      let mixed: Int = ((acc * 3 + 1) ^ i) & 1073741823;
+      acc = yield_step_once(mixed, y);
+      obs { #probe(i, acc); }
+    }
+  };
+  return acc;
+}
+
+fn demo_effect_bench() -> (Int, Int) {
+  let direct: Int = run_effect_bench(1000);
+  let passed: Int = run_effect_bench_passed(1000);
+  obs { #probe(direct, passed); }
+  return (direct, passed);
+}

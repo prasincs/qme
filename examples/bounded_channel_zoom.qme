@@ -28,7 +28,12 @@ spec AsyncChannelL3 {
     ensures spec_l3.closed == true && spec_l3.buf == Seq::empty() && res == old(spec_l3.buf);
 }
 
-fn push_slot(buf: unique RingBuf, val: Int, cap: Nat) -> (unique RingBuf, Bool) {
+struct RingBuf {
+  head: Nat,
+  len: Nat,
+}
+
+fn push_slot(buf: unique RingBuf, val: Int, cap: { c: Nat | c > 0 }) -> (unique RingBuf, Bool) {
   let idx: { i: Nat | i < cap } = (buf.head + buf.len) % cap;
   let buf2: unique RingBuf = buf.write_inplace(idx, val);
   obs { #probe(idx, buf2); }

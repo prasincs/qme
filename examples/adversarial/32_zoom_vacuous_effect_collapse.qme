@@ -1,0 +1,21 @@
+// expect-error: E-Zoom-UnusedEffect
+// M4 Wave 2 Soundness Fix (Roast #2 Section 3):
+// A pure function that neither provides nor performs effect `Yield` MUST NOT
+// vacuously pass `collapse effect Yield via context_local;`.
+
+effect Yield : LinearOneShot { op yield() -> () }
+
+spec PureSpec {
+  op id(x: Int) -> Int
+    ensures res == x;
+}
+
+fn pure_id(x: Int) -> Int {
+  return x;
+}
+
+zoom VacuousCollapse : pure_id <=[LIVE] PureSpec {
+  invariant x == res;
+  witness w := x;
+  collapse effect Yield via context_local;
+}
