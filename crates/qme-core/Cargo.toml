@@ -1,0 +1,18 @@
+[package]
+name = "qme-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core-QME executable calculus invariants: QTT 5-point semiring, OxCaml 3-axis modes, Control-Flow Linearity, CBPV Fire Triangle, Grade-0 erasure, and Verified Semantic Zoom."
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+bolero = "0.13"
+curve25519-dalek = "4"
+num-bigint = "0.4"
+proptest = "1"
+

@@ -1,0 +1,18 @@
+[package]
+name = "qme-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Standalone Pure-Rust Three-Gate runner, governance validator, preflight checker, and runnable M0 demo for Core-QME."
+
+[dependencies]
+qme-core.workspace = true
+qme-hooks.workspace = true
+qme-salsa.workspace = true
+qme-smt.workspace = true
+qme-viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true

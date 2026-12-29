@@ -1,0 +1,94 @@
+// Core-QME Runnable Example: Executable Circular Ring Buffer (FIFO Wrap-Around)
+// Demonstrates:
+// - Dependent refinement indices `{ i: Nat | i < cap }` for wrap-around slot calculation
+// - Pure-functional linear-passing (`unique Array<Int, cap>`) updated in-place (Perceus reuse)
+// - Tuple field indexing `.0`, `.1`, `.2` across push/pop transitions
+// - Live evaluation pushing/popping across the wrap-around boundary (`cap = 4`)
+
+spec RingFifoSpec {
+  invariant len <= cap && head < cap;
+  op push_pop_order(cap: Nat) -> Int
+    ensures res == 10203040;
+}
+
+fn ring_push(
+  buf: unique Array<Int, cap>,
+  head: Nat,
+  len: Nat,
+  cap: Nat,
+  val: Int,
+) -> (unique Array<Int, cap>, Nat, Nat) {
+  let idx: { i: Nat | i < cap } = (head + len) % cap;
+  let next_buf: unique Array<Int, cap> = buf.set_inplace(idx, val);
+  obs { #probe(idx, head, len, val); }
+  return (next_buf, head, len + 1);
+}
+
+fn ring_pop(
+  buf: unique Array<Int, cap>,
+  head: Nat,
+  len: Nat,
+  cap: Nat,
+) -> (unique Array<Int, cap>, Nat, Nat, Int) {
+  let out: Int = region r {
+    let view: local Array<Int, cap> = buf.borrow(r);
+    view.get(head)
+  };
+  let next_head: { i: Nat | i < cap } = (head + 1) % cap;
+  obs { #probe(head, next_head, out); }
+  return (buf, next_head, len - 1, out);
+}
+
+// Live-evaluable harness: capacity 4, push 10, 20, 30 -> pop 10, 20 -> push 40, 50 (wraps!) -> pop 30, 40, 50.
+// Returns (10, 20, 30, 40, 50) encoded as (first_two_sum, wrapped_three_sum, final_len) == (30, 120, 0).
+fn demo_ring_fifo() -> (Int, Int, Int) {
+  let cap: Nat = 4;
+  let mut buf: unique Array<Int, 4> = Array::fill(4, 0);
+  let mut head: Nat = 0;
+  let mut len: Nat = 0;
+
+  let s1: (unique Array<Int, 4>, Nat, Nat) = ring_push(buf, head, len, cap, 10);
+  buf = s1.0; head = s1.1; len = s1.2;
+
+  let s2: (unique Array<Int, 4>, Nat, Nat) = ring_push(buf, head, len, cap, 20);
+  buf = s2.0; head = s2.1; len = s2.2;
+
+  let s3: (unique Array<Int, 4>, Nat, Nat) = ring_push(buf, head, len, cap, 30);
+  buf = s3.0; head = s3.1; len = s3.2;
+
+  let p1: (unique Array<Int, 4>, Nat, Nat, Int) = ring_pop(buf, head, len, cap);
+  buf = p1.0; head = p1.1; len = p1.2;
+  let v1: Int = p1.3;
+
+  let p2: (unique Array<Int, 4>, Nat, Nat, Int) = ring_pop(buf, head, len, cap);
+  buf = p2.0; head = p2.1; len = p2.2;
+  let v2: Int = p2.3;
+
+  // Wrap around index 3 -> 0 -> 1
+  let s4: (unique Array<Int, 4>, Nat, Nat) = ring_push(buf, head, len, cap, 40);
+  buf = s4.0; head = s4.1; len = s4.2;
+
+  let s5: (unique Array<Int, 4>, Nat, Nat) = ring_push(buf, head, len, cap, 50);
+  buf = s5.0; head = s5.1; len = s5.2;
+
+  let p3: (unique Array<Int, 4>, Nat, Nat, Int) = ring_pop(buf, head, len, cap);
+  buf = p3.0; head = p3.1; len = p3.2;
+  let v3: Int = p3.3;
+
+  let p4: (unique Array<Int, 4>, Nat, Nat, Int) = ring_pop(buf, head, len, cap);
+  buf = p4.0; head = p4.1; len = p4.2;
+  let v4: Int = p4.3;
+
+  let p5: (unique Array<Int, 4>, Nat, Nat, Int) = ring_pop(buf, head, len, cap);
+  buf = p5.0; head = p5.1; len = p5.2;
+  let v5: Int = p5.3;
+
+  return (v1 + v2, v3 + v4 + v5, len);
+}
+
+zoom RingEdge : ring_push <=[TS] RingFifoSpec {
+  sequential_bounded: true;
+  invariant len <= cap && head < cap;
+  witness fifo_seq := slice_ring(buf, head, len);
+  collapse mode buf: unique -> pure;
+}

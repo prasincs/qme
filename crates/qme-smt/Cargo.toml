@@ -1,0 +1,11 @@
+[package]
+name = "qme-smt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fail-closed Tier-1 SMT refinement proof-checker kernel for Core-QME (isolating untrusted solvers behind ProofCert)."
+
+[dependencies]
+serde.workspace = true
+sha2.workspace = true

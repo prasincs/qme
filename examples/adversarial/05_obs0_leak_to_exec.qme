@@ -1,0 +1,7 @@
+// expect-error: E-Obs0-Isolation
+// Grade-0 Isolation (`Exec <= Prop_0 < Obs_0`): `Obs_0` probe cannot flow into `Exec` control flow.
+
+fn bad_obs0_to_exec(x: Int) -> Int {
+  let leaked = #probe(x);
+  return leaked;
+}

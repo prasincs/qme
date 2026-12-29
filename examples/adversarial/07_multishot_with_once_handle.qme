@@ -1,0 +1,10 @@
+// expect-error: E-CFL-Violation
+// Control-Flow Linearity (`F°_eff`): `Multishot` op forbidden while `once` handle `tx` is live.
+
+effect Choice : Multishot { op flip() -> Bool }
+
+fn bad_multishot_once(tx: 1 once Sender, ch: Cap<Choice>) -> () ! Choice {
+  let b: Bool = perform ch.flip();
+  close_tx(tx);
+  return ();
+}

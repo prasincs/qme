@@ -1,0 +1,7 @@
+// expect-error: E-QTT-Linearity
+// Linear `once` LockGuard forgotten on exit — statically rejected!
+
+fn forgot_to_unlock(guard: 1 once unique LockGuard<Int>) -> Int {
+  let val: Int = guard.read();
+  return val;
+}

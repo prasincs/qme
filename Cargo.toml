@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/qme-core",
+    "crates/qme-salsa",
+    "crates/qme-smt",
+    "crates/qme-viz",
+    "crates/qme-harness",
+    "crates/qme-hooks",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.8"
+
+qme-core = { path = "crates/qme-core" }
+qme-hooks = { path = "crates/qme-hooks" }
+qme-salsa = { path = "crates/qme-salsa" }
+qme-smt = { path = "crates/qme-smt" }
+qme-viz = { path = "crates/qme-viz" }

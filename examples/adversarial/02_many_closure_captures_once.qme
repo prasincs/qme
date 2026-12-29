@@ -1,0 +1,7 @@
+// expect-error: E-Mode-Capture
+// Capturing a `once` handle or `unique` buffer inside a `many` closure is forbidden.
+
+fn bad_many_captures_once(tx: 1 once Sender) -> () {
+  let f = fn[many]() => close_tx(tx);
+  return ();
+}

@@ -1,0 +1,17 @@
+// expect-error: E-CFL-Violation
+// Gap 3: Per-binding `defer` enforcement — deferring `tx` does NOT cover unrelated `once` handle `rx`!
+
+effect Cancel : AbortiveOneShot { op abort() -> () }
+
+fn partial_defer_leak(
+  tx: 1 once Sender,
+  rx: 1 once Receiver,
+  c: Cap<Cancel>,
+) -> () ! Cancel {
+  defer tx => close_tx(tx) {
+    let _ = perform c.abort();
+    close_tx(tx);
+    close_rx(rx);
+    return ();
+  }
+}

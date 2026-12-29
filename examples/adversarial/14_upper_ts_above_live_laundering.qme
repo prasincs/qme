@@ -1,0 +1,18 @@
+// expect-error: E-Zoom-NoLaunder
+// Gap 5: An upper `TS` edge sitting ABOVE a `LIVE` edge can NEVER lift to `LIVE`.
+
+zoom E01 : L0 <=[LIVE] L1 {
+  invariant a == b;
+  witness w := a;
+}
+
+zoom E12 : L1 <=[TS] L2 {
+  sequential_bounded: true;
+  invariant b == c;
+  witness w := b;
+}
+
+zoom_chain UpperTsLaunder <=[LIVE] {
+  edges: [E01, E12];
+  allow_ts_lift: true;
+}

@@ -1,0 +1,34 @@
+# Status: FROZEN — Stage A (Human-Approved after /grill-me Audit & ADR-013 Hardening)
+# Authoritative machine-readable policy for Core-QME Gate 2 & qme-hooks (Interface Contract #1).
+# Locked by specs/SHA256SUMS. Do NOT modify without an approved /plan artifact.
+
+[lean]
+toolchain = "leanprover/lean4:v4.37.0"
+allowed_axioms = ["propext", "Quot.sound", "Classical.choice"]
+
+[doppio]
+commit = "519cff12133ef034313107a7b46c8822be52f905"
+binary_path_in_repo = "checker/bin/doppio"
+sha256 = "ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa"
+
+[hooks]
+frozen_paths = ["specs/", "benchmarks/frozen/"]
+protected_config_paths = [".agents/hooks.json", ".agents/mcp_config.json"]
+freeze_manifest = "specs/SHA256SUMS"
+max_stop_continuations = 3
+banned_lean_tokens = [
+  "sorry",
+  "sorryAx",
+  "Admitted",
+  "admit",
+  "assume",
+  "axiom ",
+  "native_decide",
+  "Lean.ofReduceBool",
+  "Lean.trustCompiler",
+  "@[implemented_by",
+  "@[extern",
+  "unsafe ",
+]
+banned_rust_tokens = ["unsafe "]
+rust_tcb_allowlist = ["crates/qme-core/src/runtime_tcb/"]

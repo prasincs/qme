@@ -1,0 +1,18 @@
+// expect-error: E-Zoom-NoLaunder
+// Divergence Laundering: a `TI` edge inside a zoom chain can NEVER lift to `LIVE`.
+
+zoom E01 : L0 <=[TI] L1 {
+  sequential_bounded: true;
+  invariant a == b;
+  witness w := a;
+}
+
+zoom E12 : L1 <=[LIVE] L2 {
+  invariant b == c;
+  witness w := b;
+}
+
+zoom_chain LaunderTI <=[LIVE] {
+  edges: [E01, E12];
+  allow_ts_lift: true;
+}

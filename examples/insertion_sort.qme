@@ -1,0 +1,73 @@
+// Core-QME Runnable Example: In-Place Insertion Sort (`unique` Perceus Reuse)
+// Demonstrates:
+// - Zero-copy in-place array sorting via `unique Array<Int, n>` + `.set_inplace`
+// - Outer bounded `for i in 1..n` (`TS` by construction) + inner descending `while` with `proof { decreases j; }`
+// - Short-circuiting guard `j > 0 && arr[j - 1] > key`
+// - Live evaluation sorting [42, 7, 19, 3, 25, 11] -> [3, 7, 11, 19, 25, 42]
+
+spec SortSpec {
+  predicate is_sorted(s: Seq<Int>, n: Nat) :=
+    forall i: Nat. (i + 1 < n) => (s[i] <= s[i + 1]);
+
+  op sort(a: Seq<Int>, n: Nat) -> Seq<Int>
+    ensures res.len() == n && is_sorted(res, n);
+}
+
+fn insertion_sort(arr: unique Array<Int, n>, n: Nat) -> unique Array<Int, n> {
+  let mut buf: unique Array<Int, n> = arr;
+
+  for i in 1..n {
+    let key: Int = region r {
+      let view: local Array<Int, n> = buf.borrow(r);
+      view.get(i)
+    };
+
+    let mut j: Nat = i;
+    while j > 0 && buf[j - 1] > key {
+      proof {
+        decreases j;
+        assert j <= i;
+      }
+      let prev: Int = buf[j - 1];
+      buf = buf.set_inplace(j, prev);
+      j = j - 1;
+    }
+
+    buf = buf.set_inplace(j, key);
+    obs { #probe(i, j, buf); }
+  }
+
+  return buf;
+}
+
+fn check_sorted(arr: unique Array<Int, n>, n: Nat) -> Bool {
+  let mut ok: Bool = true;
+  for i in 0..n {
+    if i + 1 < n && arr[i] > arr[i + 1] {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+// Live-evaluable harness: sorts [42, 7, 19, 3, 25, 11] in place and returns (sorted?, min, max).
+fn demo_insertion_sort() -> (Bool, Int, Int) {
+  let mut data: unique Array<Int, 6> = Array::fill(6, 0);
+  data = data.set_inplace(0, 42);
+  data = data.set_inplace(1, 7);
+  data = data.set_inplace(2, 19);
+  data = data.set_inplace(3, 3);
+  data = data.set_inplace(4, 25);
+  data = data.set_inplace(5, 11);
+
+  let sorted: unique Array<Int, 6> = insertion_sort(data, 6);
+  let is_ok: Bool = check_sorted(sorted, 6);
+  return (is_ok, sorted[0], sorted[5]);
+}
+
+zoom SortEdge : insertion_sort <=[TS] SortSpec {
+  sequential_bounded: true;
+  invariant forall k: Nat. (k + 1 < i) => (buf[k] <= buf[k + 1]);
+  witness sorted_seq := to_seq(buf, n);
+  collapse mode buf: unique -> pure;
+}

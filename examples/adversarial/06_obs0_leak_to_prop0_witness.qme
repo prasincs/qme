@@ -1,0 +1,7 @@
+// expect-error: E-Obs0-Isolation
+// Gap 2b: First-class `Prop_0` `zoom` witness rejects nested `Obs_0` `#probe(x)` subterms!
+
+zoom BadObsWitness : L0 <=[TS] L1 {
+  invariant x == x;
+  witness bad_w := #probe(x);
+}

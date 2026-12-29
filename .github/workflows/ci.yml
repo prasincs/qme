@@ -1,0 +1,93 @@
+name: Core-QME CI (Governance, Gate 1 Fuzzing, Gate 2 Lean/Doppio)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly deeper fuzzing sweep every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      proptest_cases:
+        description: 'Number of proptest cases per property in Gate 1 fuzzing'
+        required: false
+        default: '512'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-and-governance:
+    name: Pure-Rust Workspace, Clippy & Governance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Stage A & Stage B Frozen SHA-256 Manifest
+        run: sha256sum -c specs/SHA256SUMS
+      - name: Build fail-closed qme-hooks release binary
+        run: cargo build --release -p qme-hooks
+      - name: Strict Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace unit, integration, and doc tests (non-Lean)
+        run: cargo test --workspace -- --skip gate2_runs_end_to_end_and_passes_on_workspace --skip gate2_fails_closed_on_banned_lean_sorry_in_isolated_workspace
+      - name: Governance & .qme adversarial soundness suite
+        run: |
+          cargo run -p qme-harness -- check-governance
+          cargo run -p qme-harness -- suite
+
+  gate1-fuzz:
+    name: Gate 1 Soundness & Crypto Property Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Gate 1 Soundness Fuzzing (proptest + bolero across 7 frozen properties)
+        env:
+          PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '1024' || '512') }}
+        run: |
+          echo "Running Gate 1 with PROPTEST_CASES=${PROPTEST_CASES}"
+          cargo run -p qme-harness -- gate1
+      - name: Run Curve25519 fe25519_mul Differential Fuzzing vs curve25519-dalek
+        env:
+          PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '512' || '256') }}
+        run: |
+          cargo test --release -p qme-core --test fe25519_dalek_oracle -- --nocapture
+
+  gate2-lean-doppio:
+    name: Gate 2 Lean 4 v4.37.0 + Comparator + Pinned Doppio
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install elan & Lean 4 v4.37.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache Lean 4 .lake build
+        uses: actions/cache@v4
+        with:
+          path: proofs/.lake/build
+          key: lean4-v4.37.0-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.toml', 'proofs/**/*.lean') }}
+      - name: Fetch & SHA-256 verify pinned leanprover/doppio
+        run: |
+          mkdir -p "$HOME/.cache/core-qme/bin"
+          curl -sSfL "https://raw.githubusercontent.com/leanprover/doppio/519cff12133ef034313107a7b46c8822be52f905/checker/bin/doppio" \
+            -o "$HOME/.cache/core-qme/bin/doppio"
+          chmod +x "$HOME/.cache/core-qme/bin/doppio"
+          echo "ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa  $HOME/.cache/core-qme/bin/doppio" | sha256sum -c -
+      - name: Run Gate 2 (lake build + AxiomAudit + leanexport + con-ron --compare + doppio)
+        run: |
+          cargo run -p qme-harness -- gate2
+          cargo test -p qme-harness --test integration_tests

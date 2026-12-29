@@ -1,0 +1,8 @@
+// expect-error: E-Zoom-OnceCollapse
+// Asymmetric Mode Collapse: `once` handle cannot collapse to `pure` without `via lexical_defer`.
+
+zoom BadOnceCollapse : L1 <=[LIVE] L2 {
+  invariant a == b;
+  witness w := a;
+  collapse mode tx: once -> pure;
+}

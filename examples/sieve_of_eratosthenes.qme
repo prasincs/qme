@@ -1,0 +1,66 @@
+// Core-QME Runnable Example: Sieve of Eratosthenes (Single Implementation — Zero Duplication)
+// Demonstrates:
+// - ONE real `sieve_inplace(n)` implementation (zero repeated naive trial division)
+// - Idiomatic Rust loops (`for`, auto-inferred monotone `while` — zero `decreases` boilerplate)
+// - `unique` in-place array updates (Perceus reuse) + `local` region borrows (zero `'a` lifetimes)
+// - Grade-0 `Obs_0` live probes (`obs { #probe(...); }`) erased to `()` before MIR
+// - Live evaluation via `demo_sieve_20()` calling `sieve_inplace(21)` directly!
+
+spec SieveSpec {
+  predicate is_prime(k: Nat) :=
+    k >= 2 && forall d: Nat. (2 <= d && d * d <= k) => (k % d != 0);
+
+  op sieve(n: Nat) -> Seq<Bool>
+    ensures res.len() == n && forall i: Nat. (i < n) => (res[i] == is_prime(i));
+}
+
+fn sieve_inplace(n: Nat) -> unique Array<Bool, n> {
+  let mut flags: unique Array<Bool, n> = Array::fill(n, true);
+
+  if n > 0 {
+    flags = flags.set_inplace(0, false);
+  }
+  if n > 1 {
+    flags = flags.set_inplace(1, false);
+  }
+
+  let mut p: Nat = 2;
+  while p * p < n {
+    let is_p_prime: Bool = region r {
+      let view: local Array<Bool, n> = flags.borrow(r);
+      view.get(p)
+    };
+
+    if is_p_prime {
+      let mut m: Nat = p * p;
+      while m < n {
+        flags = flags.set_inplace(m, false);
+        m = m + p;
+      }
+    }
+
+    obs { #probe(p, flags); }
+    p = p + 1;
+  }
+
+  return flags;
+}
+
+// Thin harness entrypoint: runs `sieve_inplace(21)` itself and counts primes in 0..=20 (8 primes).
+fn demo_sieve_20() -> Int {
+  let flags: unique Array<Bool, 21> = sieve_inplace(21);
+  let mut count: Int = 0;
+  for i in 0..21 {
+    if flags[i] {
+      count = count + 1;
+    }
+  }
+  return count;
+}
+
+zoom SieveEdge : sieve_inplace <=[TS] SieveSpec {
+  sequential_bounded: true;
+  invariant forall i: Nat. (i < n) => (flags[i] == is_prime(i));
+  witness prime_seq := to_seq(flags, n);
+  collapse mode flags: unique -> pure;
+}

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "qme-harness": {
+      "command": "../target/release/qme-harness",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "RUST_LOG": "info"
+      }
+    }
+  }
+}

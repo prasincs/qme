@@ -1,0 +1,10 @@
+// expect-error: E-Local-Escape
+// Region Locality (no `'a` lifetimes): a `local` reference cannot escape `region r`.
+
+fn bad_local_escape(buf: aliased RingBuf) -> Slot {
+  let leaked = region r {
+    let slot_ref: local Slot = buf.borrow_head(r);
+    return slot_ref;
+  };
+  return leaked;
+}

@@ -1,0 +1,284 @@
+// Core-QME Cryptographic Example: Curve25519 Prime-Field Arithmetic (F_{2^255 - 19})
+// Demonstrates (`ADR-014` & `ADR-016`):
+// - Pure `TS` `comptime fn` computing limb counts and 51-bit radix masks at compile time
+// - Reference `fe25519_mul_ref` (clean folded schoolbook loop) vs. dalek/Donna `fe25519_mul_opt`
+//   (precomputed 19*b[1..4], unrolled 5-accumulator schedule, fused 2-round carry chain)
+// - Dedicated `fe25519_sq_opt` exploiting cross-term symmetry (25 -> 15 multiplies)
+// - `unique Array<Int, 5>` in-place Perceus updates + `region r` read-only `local` borrows
+// - Verified bit-for-bit against `curve25519-dalek` & `num-bigint` in `fe25519_dalek_oracle.rs`!
+
+spec Field25519Spec {
+  predicate in_bounds(limbs: Seq<Int>) :=
+    limbs.len() == 5 && forall i: Nat. (i < 5) => (0 <= limbs[i] && limbs[i] < (1 << 52));
+
+  op mul_mod_p(a: Seq<Int>, b: Seq<Int>) -> Seq<Int>
+    ensures in_bounds(res) && eval_radix51(res) % P25519 == (eval_radix51(a) * eval_radix51(b)) % P25519;
+}
+
+comptime fn limbs_for(bits: Nat, limb_bits: Nat) -> Nat {
+  return (bits + limb_bits - 1) / limb_bits;
+}
+
+comptime fn limb_mask(limb_bits: Nat) -> Int {
+  return (1 << limb_bits) - 1;
+}
+
+// Canonical constant-time-style reduction into [0, 2^255 - 19) with 51-bit limbs.
+fn fe25519_reduce_canonical(raw: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  comptime let mask: Int = limb_mask(51);
+  let mut h: unique Array<Int, 5> = raw;
+
+  // Two full carry passes guarantee every limb < 2^51 (except tiny carry into h0 < 2^51 + 19).
+  let mut c0: Int = h[0] >> 51;
+  h = h.set_inplace(0, h[0] & mask);
+  h = h.set_inplace(1, h[1] + c0);
+  let c1: Int = h[1] >> 51;
+  h = h.set_inplace(1, h[1] & mask);
+  h = h.set_inplace(2, h[2] + c1);
+  let c2: Int = h[2] >> 51;
+  h = h.set_inplace(2, h[2] & mask);
+  h = h.set_inplace(3, h[3] + c2);
+  let c3: Int = h[3] >> 51;
+  h = h.set_inplace(3, h[3] & mask);
+  h = h.set_inplace(4, h[4] + c3);
+  let c4: Int = h[4] >> 51;
+  h = h.set_inplace(4, h[4] & mask);
+  h = h.set_inplace(0, h[0] + c4 * 19);
+
+  c0 = h[0] >> 51;
+  h = h.set_inplace(0, h[0] & mask);
+  h = h.set_inplace(1, h[1] + c0);
+
+  // Subtract p = 2^255 - 19 if h >= p (checked by adding 19 and testing top carry out of limb 4).
+  let mut q: Int = (h[0] + 19) >> 51;
+  q = (h[1] + q) >> 51;
+  q = (h[2] + q) >> 51;
+  q = (h[3] + q) >> 51;
+  q = (h[4] + q) >> 51;
+
+  h = h.set_inplace(0, h[0] + 19 * q);
+  let r0: Int = h[0] >> 51;
+  h = h.set_inplace(0, h[0] & mask);
+  h = h.set_inplace(1, h[1] + r0);
+  let r1: Int = h[1] >> 51;
+  h = h.set_inplace(1, h[1] & mask);
+  h = h.set_inplace(2, h[2] + r1);
+  let r2: Int = h[2] >> 51;
+  h = h.set_inplace(2, h[2] & mask);
+  h = h.set_inplace(3, h[3] + r2);
+  let r3: Int = h[3] >> 51;
+  h = h.set_inplace(3, h[3] & mask);
+  h = h.set_inplace(4, (h[4] + r3) & mask);
+
+  return h;
+}
+
+// 1. Clean reference implementation: folded schoolbook multiplication mod (2^255 - 19).
+fn fe25519_mul_ref(a: unique Array<Int, 5>, b: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  comptime let k: Nat = limbs_for(255, 51);
+  comptime let mask: Int = limb_mask(51);
+  let mut acc: unique Array<Int, 5> = Array::fill(k, 0);
+
+  let dims: (Int, Int) = region r {
+    let va: local Array<Int, 5> = a.borrow(r);
+    let vb: local Array<Int, 5> = b.borrow(r);
+    (va.len(), vb.len())
+  };
+  obs { #probe(dims.0, dims.1); }
+
+  for i in 0..k {
+    for j in 0..k {
+      let prod: Int = a[i] * b[j];
+      if i + j < k {
+        let idx: Nat = i + j;
+        acc = acc.set_inplace(idx, acc[idx] + prod);
+      } else {
+        let idx: Nat = i + j - k;
+        acc = acc.set_inplace(idx, acc[idx] + 19 * prod);
+      }
+    }
+  }
+
+  // Two-pass carry propagation (matching dalek's unsaturated output invariant < 2^52)
+  let c0: Int = acc[0] >> 51;
+  acc = acc.set_inplace(0, acc[0] & mask);
+  acc = acc.set_inplace(1, acc[1] + c0);
+  let c1: Int = acc[1] >> 51;
+  acc = acc.set_inplace(1, acc[1] & mask);
+  acc = acc.set_inplace(2, acc[2] + c1);
+  let c2: Int = acc[2] >> 51;
+  acc = acc.set_inplace(2, acc[2] & mask);
+  acc = acc.set_inplace(3, acc[3] + c2);
+  let c3: Int = acc[3] >> 51;
+  acc = acc.set_inplace(3, acc[3] & mask);
+  acc = acc.set_inplace(4, acc[4] + c3);
+  let c4: Int = acc[4] >> 51;
+  acc = acc.set_inplace(4, acc[4] & mask);
+  acc = acc.set_inplace(0, acc[0] + c4 * 19);
+
+  let c0b: Int = acc[0] >> 51;
+  acc = acc.set_inplace(0, acc[0] & mask);
+  acc = acc.set_inplace(1, acc[1] + c0b);
+
+  return acc;
+}
+
+// 2. Optimized curve25519-dalek / Donna 5x51 schedule:
+//    - Precomputes `19 * b[1..4]` (eliminates 10 redundant `* 19` products)
+//    - Fully unrolled straight-line 5-accumulator schedule (zero loop/branch overhead)
+//    - Fused 2-round carry chain guaranteeing output limbs strictly < 2^52
+fn fe25519_mul_opt(a: unique Array<Int, 5>, b: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  comptime let mask: Int = 0x7ffff_ffffffff;
+
+  let a0: Int = a[0];
+  let a1: Int = a[1];
+  let a2: Int = a[2];
+  let a3: Int = a[3];
+  let a4: Int = a[4];
+
+  let b0: Int = b[0];
+  let b1: Int = b[1];
+  let b2: Int = b[2];
+  let b3: Int = b[3];
+  let b4: Int = b[4];
+
+  let b1_19: Int = b1 * 19;
+  let b2_19: Int = b2 * 19;
+  let b3_19: Int = b3 * 19;
+  let b4_19: Int = b4 * 19;
+
+  let mut t0: Int = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
+  let mut t1: Int = a0 * b1 + a1 * b0    + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+  let mut t2: Int = a0 * b2 + a1 * b1    + a2 * b0    + a3 * b4_19 + a4 * b3_19;
+  let mut t3: Int = a0 * b3 + a1 * b2    + a2 * b1    + a3 * b0    + a4 * b4_19;
+  let mut t4: Int = a0 * b4 + a1 * b3    + a2 * b2    + a3 * b1    + a4 * b0;
+
+  // Fused carry chain (dalek FieldElement51::mul exact reduction sequence)
+  t1 = t1 + (t0 >> 51); t0 = t0 & mask;
+  t2 = t2 + (t1 >> 51); t1 = t1 & mask;
+  t3 = t3 + (t2 >> 51); t2 = t2 & mask;
+  t4 = t4 + (t3 >> 51); t3 = t3 & mask;
+  t0 = t0 + (t4 >> 51) * 19; t4 = t4 & mask;
+  t1 = t1 + (t0 >> 51); t0 = t0 & mask;
+
+  obs { #probe(t0, t1, t2, t3, t4); }
+
+  let mut out: unique Array<Int, 5> = Array::fill(5, 0);
+  out = out.set_inplace(0, t0);
+  out = out.set_inplace(1, t1);
+  out = out.set_inplace(2, t2);
+  out = out.set_inplace(3, t3);
+  out = out.set_inplace(4, t4);
+  return out;
+}
+
+// 3. Dedicated optimized squaring (dalek/Donna symmetry: 15 multiplies instead of 25).
+fn fe25519_sq_opt(a: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  comptime let mask: Int = 0x7ffff_ffffffff;
+
+  let a0: Int = a[0];
+  let a1: Int = a[1];
+  let a2: Int = a[2];
+  let a3: Int = a[3];
+  let a4: Int = a[4];
+
+  let a0_2: Int = a0 * 2;
+  let a1_2: Int = a1 * 2;
+  let a2_2: Int = a2 * 2;
+  let a1_38: Int = a1 * 38;
+  let a2_38: Int = a2 * 38;
+  let a3_38: Int = a3 * 38;
+  let a3_19: Int = a3 * 19;
+  let a4_19: Int = a4 * 19;
+
+  let mut t0: Int = a0 * a0 + a1_38 * a4 + a2_38 * a3;
+  let mut t1: Int = a0_2 * a1 + a2_38 * a4 + a3_19 * a3;
+  let mut t2: Int = a0_2 * a2 + a1 * a1 + a3_38 * a4;
+  let mut t3: Int = a0_2 * a3 + a1_2 * a2 + a4_19 * a4;
+  let mut t4: Int = a0_2 * a4 + a1_2 * a3 + a2 * a2;
+
+  t1 = t1 + (t0 >> 51); t0 = t0 & mask;
+  t2 = t2 + (t1 >> 51); t1 = t1 & mask;
+  t3 = t3 + (t2 >> 51); t2 = t2 & mask;
+  t4 = t4 + (t3 >> 51); t3 = t3 & mask;
+  t0 = t0 + (t4 >> 51) * 19; t4 = t4 & mask;
+  t1 = t1 + (t0 >> 51); t0 = t0 & mask;
+
+  let mut out: unique Array<Int, 5> = Array::fill(5, 0);
+  out = out.set_inplace(0, t0);
+  out = out.set_inplace(1, t1);
+  out = out.set_inplace(2, t2);
+  out = out.set_inplace(3, t3);
+  out = out.set_inplace(4, t4);
+  return out;
+}
+
+fn fe25519_pow2k(a: unique Array<Int, 5>, k: Nat) -> unique Array<Int, 5> {
+  let mut r: unique Array<Int, 5> = a;
+  for _i in 0..k {
+    r = fe25519_sq_opt(r);
+  }
+  return r;
+}
+
+// Fermat inversion: a^(2^255 - 21) mod (2^255 - 19) using the standard Curve25519 addition chain.
+fn fe25519_inv(z: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  let z2: unique Array<Int, 5> = fe25519_sq_opt(z);
+  let z9: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z2, 2), z);
+  let z11: unique Array<Int, 5> = fe25519_mul_opt(z9, z2);
+  let z_5_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_sq_opt(z11), z9);
+  let z_10_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_5_0, 5), z_5_0);
+  let z_20_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_10_0, 10), z_10_0);
+  let z_40_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_20_0, 20), z_20_0);
+  let z_50_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_40_0, 10), z_10_0);
+  let z_100_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_50_0, 50), z_50_0);
+  let z_200_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_100_0, 100), z_100_0);
+  let z_250_0: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_200_0, 50), z_50_0);
+  let z_255_21: unique Array<Int, 5> = fe25519_mul_opt(fe25519_pow2k(z_250_0, 5), z11);
+  return fe25519_reduce_canonical(z_255_21);
+}
+
+// Live-evaluable zero-arg demo: checks (a * b_opt == a * b_ref) and (9 * 9^-1 == 1) mod (2^255 - 19).
+fn demo_fe25519_roundtrip() -> (Bool, Bool) {
+  let mut a: unique Array<Int, 5> = Array::fill(5, 0);
+  a = a.set_inplace(0, 9);
+  a = a.set_inplace(1, 0x12345_6789a);
+  a = a.set_inplace(4, 0x7ffff_ffff0000);
+
+  let mut b: unique Array<Int, 5> = Array::fill(5, 0);
+  b = b.set_inplace(0, 0x7ffff_ffffffed);
+  b = b.set_inplace(2, 0x55555_55555555);
+  b = b.set_inplace(4, 0x3ffff_ffffffff);
+
+  let prod_ref: unique Array<Int, 5> = fe25519_reduce_canonical(fe25519_mul_ref(a, b));
+  let prod_opt: unique Array<Int, 5> = fe25519_reduce_canonical(fe25519_mul_opt(a, b));
+
+  let mut mul_matches: Bool = true;
+  for i in 0..5 {
+    if prod_ref[i] != prod_opt[i] {
+      mul_matches = false;
+    }
+  }
+
+  let mut nine: unique Array<Int, 5> = Array::fill(5, 0);
+  nine = nine.set_inplace(0, 9);
+  let inv_nine: unique Array<Int, 5> = fe25519_inv(nine);
+  let one: unique Array<Int, 5> = fe25519_reduce_canonical(fe25519_mul_opt(nine, inv_nine));
+  let inv_ok: Bool = one[0] == 1 && one[1] == 0 && one[2] == 0 && one[3] == 0 && one[4] == 0;
+
+  return (mul_matches, inv_ok);
+}
+
+zoom Fe25519MulSpec : fe25519_mul_ref <=[TS] Field25519Spec {
+  sequential_bounded: true;
+  invariant eval_radix51(acc) % P25519 == (eval_radix51(a) * eval_radix51(b)) % P25519;
+  witness field_elem := eval_radix51(acc) % P25519;
+  collapse mode acc: unique -> pure;
+}
+
+zoom Fe25519OptEquiv : fe25519_mul_opt <=[TS] fe25519_mul_ref {
+  sequential_bounded: true;
+  invariant forall i: Nat. (i < 5) => (opt_limbs[i] == ref_limbs[i]);
+  witness limb_eq := to_seq(out, 5);
+  collapse mode out: unique -> pure;
+}

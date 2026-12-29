@@ -1,0 +1,6 @@
+name = "core-qme-proofs"
+version = "0.1.0"
+defaultTargets = ["CoreQME"]
+
+[[lean_lib]]
+name = "CoreQME"

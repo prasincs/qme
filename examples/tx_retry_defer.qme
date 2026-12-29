@@ -1,0 +1,62 @@
+// Core-QME Runnable Example: Two-Resource Transactional Commit with Abortive Retry
+// Demonstrates:
+// - TWO independent linear handles (`1 once unique TxHandle`, `1 once unique ConnHandle`)
+// - Nested per-binding `defer` discharging BOTH handles on abortive cancellation (`ADR-013` Gap 3)
+// - Colorless async retry backoff via `Cap<Yield>` (`LinearOneShot`) inside a bounded `for` loop
+// - Abortive error channel via `Cap<Abort>` (`AbortiveOneShot`)
+// - Opt-in `zoom` edge collapsing both linear handles via `lexical_defer` and private `Yield`
+
+effect Yield : LinearOneShot   { op yield() -> () }
+effect Abort : AbortiveOneShot { op fail(code: Int) -> () }
+
+spec AtomicTxSpec {
+  op commit_transfer(amount: Int) -> Bool
+    ensures amount > 0 => (tx_committed || tx_rolled_back);
+}
+
+fn rollback_tx(tx: 1 once unique TxHandle) -> () {
+  tx_abort(tx);
+  return ();
+}
+
+fn close_conn(conn: 1 once unique ConnHandle) -> () {
+  conn_release(conn);
+  return ();
+}
+
+fn commit_with_backoff(
+  tx: 1 once unique TxHandle,
+  conn: 1 once unique ConnHandle,
+  amount: Int,
+  max_retries: Nat,
+  y: Cap<Yield>,
+  a: Cap<Abort>,
+) -> Bool ! (Yield + Abort) {
+  defer tx => rollback_tx(tx) {
+    defer conn => close_conn(conn) {
+      if amount <= 0 {
+        let _ = perform a.fail(400);
+      }
+
+      for attempt in 0..max_retries {
+        obs { #probe(attempt, amount); }
+        let _ = perform y.yield();
+      }
+
+      let ok: Bool = tx_try_commit(tx, conn, amount);
+      if !ok {
+        let _ = perform a.fail(503);
+      }
+
+      return true;
+    }
+  }
+}
+
+zoom TxCommitEdge : commit_with_backoff <=[LIVE] AtomicTxSpec {
+  invariant tx_balanced && conn_closed_on_exit;
+  witness commit_witness := fair_tx_journal(tx, conn);
+  collapse mode tx: once unique -> pure via lexical_defer;
+  collapse mode conn: once unique -> pure via lexical_defer;
+  collapse effect Yield via context_local;
+}

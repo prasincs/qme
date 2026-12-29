@@ -1,0 +1,6 @@
+// expect-error: E-Mode-AliasedMutation
+// Uniqueness (past exclusivity): in-place mutation requires `unique` mode, not `aliased`.
+
+fn bad_aliased_mutate(buf: aliased RingBuf) -> RingBuf {
+  return buf.write_inplace(0, 42);
+}

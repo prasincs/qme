@@ -1,0 +1,12 @@
+[package]
+name = "qme-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Compiled fail-closed Antigravity lifecycle hook CLI (PreToolUse, PostToolUse, Stop) for Core-QME."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

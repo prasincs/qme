@@ -1,0 +1,26 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Agent orchestration scratch metadata (never commit teamwork state)
+.agents/teamwork/
+
+# Explicitly keep version-controlled Antigravity workspace governance
+!.agents/rules/
+!.agents/rules/**
+!.agents/skills/
+!.agents/skills/**
+!.agents/agents/
+!.agents/agents/**
+!.agents/hooks.json
+!.agents/mcp_config.json
+
+# Local cached verification tool binaries (e.g., pinned doppio, con-ron)
+.tools/
+
+# Temporary Lean export artifacts
+*.ndjson.tmp
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

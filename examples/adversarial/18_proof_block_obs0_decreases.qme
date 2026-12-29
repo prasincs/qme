@@ -1,0 +1,10 @@
+// expect-error: E-Obs0-Isolation
+// `proof { decreases ...; }` lives strictly in `Prop_0` and statically rejects `Obs_0` `#probe(...)` leaks!
+
+fn bad_proof_block_obs(mut x: Int) -> Int {
+  while x > 0 {
+    proof { decreases #probe(x); }
+    x = x - 1;
+  }
+  return x;
+}

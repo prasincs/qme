@@ -1,0 +1,67 @@
+// Core-QME Runnable Example: Binary Search with Explicit `proof { decreases ...; }`
+// Demonstrates:
+// - When `proof { decreases hi - lo; }` earns its keep (non-linear halving interval)
+// - Zero-lifetime `region r` read-only `local` borrow of a `unique` array
+// - Grade-0 `Obs_0` live probes (`obs { #probe(lo, mid, hi); }`) erased before MIR
+// - Live evaluation verifying found & not-found cases with Grade-0 erasure equivalence
+
+spec BinarySearchSpec {
+  predicate sorted(a: Seq<Int>, n: Nat) :=
+    forall i: Nat. forall j: Nat. (i <= j && j < n) => (a[i] <= a[j]);
+
+  op find(a: Seq<Int>, n: Nat, target: Int) -> Int
+    ensures (res >= 0 => (res < n && a[res] == target))
+      && (res == -1 => forall k: Nat. (k < n) => (a[k] != target));
+}
+
+fn binary_search(arr: unique Array<Int, n>, n: Nat, target: Int) -> Int {
+  let mut lo: Nat = 0;
+  let mut hi: Nat = n;
+
+  while lo < hi {
+    proof {
+      decreases hi - lo;
+      assert lo <= hi && hi <= n;
+    }
+
+    let mid: Nat = lo + (hi - lo) / 2;
+    let val: Int = region r {
+      let view: local Array<Int, n> = arr.borrow(r);
+      view.get(mid)
+    };
+
+    obs { #probe(lo, mid, hi, val); }
+
+    if val == target {
+      return mid;
+    } else if val < target {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  return -1;
+}
+
+// Live-evaluable harness: searches sorted [3, 7, 11, 19, 25, 42] for 19 (idx 3) and 20 (-1).
+fn demo_binary_search() -> (Int, Int) {
+  let mut arr: unique Array<Int, 6> = Array::fill(6, 0);
+  arr = arr.set_inplace(0, 3);
+  arr = arr.set_inplace(1, 7);
+  arr = arr.set_inplace(2, 11);
+  arr = arr.set_inplace(3, 19);
+  arr = arr.set_inplace(4, 25);
+  arr = arr.set_inplace(5, 42);
+
+  let found_idx: Int = binary_search(arr, 6, 19);
+  let missing_idx: Int = binary_search(arr, 6, 20);
+  return (found_idx, missing_idx);
+}
+
+zoom BinarySearchEdge : binary_search <=[TS] BinarySearchSpec {
+  sequential_bounded: true;
+  invariant lo <= hi && hi <= n;
+  witness search_seq := to_seq(arr, n);
+  collapse mode arr: unique -> pure;
+}

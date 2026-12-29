@@ -1,0 +1,35 @@
+// Core-QME Runnable Example: Safe Multishot Search with Isolated `unique` Scratchpad
+// Demonstrates:
+// - Legal `Choice : Multishot` nondeterministic branching (`perform ch.flip()`)
+// - Only `omega (aliased, many, global)` state (`target`, `a`, `b`) is live across `perform ch.flip()`
+// - A fresh `unique Array<Int, 4>` scratchpad is allocated ONLY AFTER branching (never live across multishot!)
+// - Contrasts with `adversarial/07_multishot_with_once_handle.qme` which statically rejects live `once`/`unique` handles
+
+effect Choice : Multishot { op flip() -> Bool }
+
+fn evaluate_branch(choice_a: Bool, choice_b: Bool, target: Int) -> Bool {
+  // Fresh `unique` buffer allocated strictly inside a pure leaf (never crosses a multishot suspension)
+  let mut scratch: unique Array<Int, 4> = Array::fill(4, 0);
+  if choice_a {
+    scratch = scratch.set_inplace(0, 3);
+  }
+  if choice_b {
+    scratch = scratch.set_inplace(1, 5);
+  }
+  let sum: Int = scratch[0] + scratch[1];
+  obs { #probe(choice_a, choice_b, sum); }
+  return sum == target;
+}
+
+fn search_subset_sum(target: Int, ch: Cap<Choice>) -> Bool ! (Choice) {
+  let take_a: Bool = perform ch.flip();
+  let take_b: Bool = perform ch.flip();
+  return evaluate_branch(take_a, take_b, target);
+}
+
+fn run_handled_search(target: Int) -> Bool {
+  let matched: Bool = provide ch : Cap<Choice> {
+    search_subset_sum(target, ch)
+  };
+  return matched;
+}

@@ -1,0 +1,9 @@
+// expect-error: E-FireTriangle
+// Gap 2: Effectful `thunk(perform ch.flip())` is banned from `T-DefEq-Pure` / `Prop_0`.
+
+effect Choice : Multishot { op flip() -> Bool }
+
+fn bad_effectful_thunk_defeq(ch: Cap<Choice>) -> () ! Choice {
+  let 0 eq_pf = defeq(thunk(perform ch.flip()), thunk(true));
+  return ();
+}

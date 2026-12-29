@@ -1,0 +1,11 @@
+// expect-error: E-CFL-Violation
+// Gap 3b: `defer` cleanup body cannot perform an `AbortiveOneShot` or `Multishot` effect.
+
+effect Cancel : AbortiveOneShot { op abort() -> () }
+
+fn unsafe_defer_cleanup(tx: 1 once Sender, c: Cap<Cancel>) -> () ! Cancel {
+  defer tx => perform c.abort() {
+    close_tx(tx);
+    return ();
+  }
+}

@@ -1,0 +1,8 @@
+// expect-error: E-Zoom-EffectCollapse
+// Context-Local Handler Exclusion: collapsing private `Yield` without proved `context_local` is rejected.
+
+zoom BadEffectCollapse : L2 <=[LIVE] L3 {
+  invariant a == b;
+  witness w := a;
+  collapse effect Yield via unverified;
+}

@@ -1,0 +1,19 @@
+// expect-error: E-Zoom-NoLaunder
+// Gap 5b: A lower-prefix `TS` edge that collapses/hides an effect cannot lift under `LIVE`.
+
+zoom E01 : L0 <=[TS] L1 {
+  sequential_bounded: true;
+  invariant a == b;
+  witness w := a;
+  collapse effect Yield via context_local;
+}
+
+zoom E12 : L1 <=[LIVE] L2 {
+  invariant b == c;
+  witness w := b;
+}
+
+zoom_chain HiddenEffectTsLift <=[LIVE] {
+  edges: [E01, E12];
+  allow_ts_lift: true;
+}

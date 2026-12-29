@@ -1,0 +1,55 @@
+// Core-QME Runnable Example: 4-Layer Colorless-Async Bounded Channel (L0 <= L1 <= L2 <= L3)
+// Demonstrates:
+// - Updated `close_rx -> Seq<T>` preserving linear `once` payloads (`ADR-013` Gap 4)
+// - First-class parsed `Prop_0` gluing invariants & witnesses (zero strings)
+// - Asymmetric Mode Collapse (`unique` ring -> pure `Seq<T>`, `once` handles preserved)
+// - Lower-prefix `ts_lifts_under_live` earning composite `LIVE` across `L0 <= L1 <= L2 <= L3`
+
+effect Yield  : LinearOneShot   { op yield() -> () }
+effect Cancel : AbortiveOneShot { op abort() -> () }
+
+spec AsyncChannelL3 {
+  invariant buf.len() <= cap;
+  op close_tx(tx: 1 once Sender) -> ()
+    ensures closed == true && buf == old(buf);
+  op close_rx(rx: 1 once Receiver) -> Seq<T>
+    ensures closed == true && buf == Seq::empty() && res == old(buf);
+}
+
+fn push_slot(buf: unique RingBuf, val: Int, cap: Nat) -> (unique RingBuf, Bool) {
+  let idx: { i: Nat | i < cap } = (buf.head + buf.len) % cap;
+  let buf2: unique RingBuf = buf.write_inplace(idx, val);
+  obs { #probe(idx, buf2); }
+  return (buf2, true);
+}
+
+zoom E01 : L0 <=[TS] L1 {
+  sequential_bounded: true;
+  invariant ring_l0.head == ring_l1.head && ring_l0.len == ring_l1.len && cap > 0;
+  witness slot_idx := (head + len) % cap;
+  preserve mode ring_buf: unique -> unique;
+  preserve mode tx: once -> once;
+  preserve mode rx: once -> once;
+}
+
+zoom E12 : L1 <=[LIVE] L2 {
+  invariant to_seq(ring_l1.arr, ring_l1.head, ring_l1.len) == itree_l2.buf && itree_l2.buf.len() <= cap;
+  witness buf_seq := slice_ring(arr, head, len);
+  collapse mode ring_buf: unique -> pure;
+  preserve mode tx: once -> once;
+  preserve mode rx: once -> once;
+  preserve effect Yield;
+}
+
+zoom E23 : L2 <=[LIVE] L3 {
+  invariant itree_l2.buf == spec_l3.buf && itree_l2.closed == spec_l3.closed && fair_log_fulfilled;
+  witness ghost_log := lion_accept_fulfill_trace(sched);
+  preserve mode tx: once -> once;
+  preserve mode rx: once -> once;
+  collapse effect Yield via context_local;
+}
+
+zoom_chain BoundedChannel <=[LIVE] {
+  edges: [E01, E12, E23];
+  allow_ts_lift: true;
+}

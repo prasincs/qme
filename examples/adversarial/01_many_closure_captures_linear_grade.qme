@@ -1,0 +1,8 @@
+// expect-error: E-Mode-Capture
+// Gap 1: `many` closure capturing a grade-1 binding (`aliased, many, global` is NOT enough;
+// invoking the closure 0 or >=2 times violates QTT multiplicity unless grade is `0` or `omega`).
+
+fn bad_many_captures_linear_grade(x: 1 Int) -> () {
+  let f = fn[many]() => x + 1;
+  return ();
+}

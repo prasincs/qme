@@ -1,0 +1,219 @@
+# Core-QME Decision & Tradeoff Log
+
+This version-controlled Architecture Decision Record (ADR) log tracks every major architectural decision, tradeoff, assumption, and clean backtrack path made from **M0** onward (and maintained across **M1–M3**). `docs/research_baseline.md` remains an untouched historical baseline; deviations and concrete resolutions live here.
+
+Status legend:
+- **Accepted** — Active architectural decision enforced by specs, rules, and tests.
+- **Reversible** — Active default with low-to-moderate migration cost if a trigger fires.
+- **Superseded** — Replaced by a newer ADR (link target ADR when superseding).
+
+---
+
+## ADR-001: Three Core OxCaml Mode Axes in M0–M2 (Q1)
+- **Decision ID & Status:** `ADR-001` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `docs/research_baseline.md` lists five OxCaml mode axes (`unique`/`aliased`, `once`/`many`, `local`/`global`, plus thread-safety `uncontended`/`shared`/`corrupted`/`contended` and `portable`/`nonportable`), whereas `ORIGINAL_REQUEST.md` specifies the three sequential/region axes (`unique`/`aliased`, `once`/`many`, `local`/`global`). Limiting M0–M2 to the 3 core axes keeps the M1 Lean 4 metatheory formalization (`proofs/CoreQME/`) and M2 bidirectional elaborator tractable, eliminating Rust `'a` lifetimes and capturing past uniqueness vs. future linearity without premature shared-memory concurrency complexity. Tradeoff: multi-threaded data-race freedom across OS threads is deferred until post-M3.
+- **Assumptions / Backtrack Triggers:**
+  1. M3 verifies a cooperative single-domain fiber-scheduled channel (`ADR-003`) rather than multi-threaded atomic CAS lock-free concurrency.
+  2. Trigger to reverse: a requirement emerges in M2/M3 to support multi-threaded parallel actors, shared-memory atomics, or OS-thread work-stealing within Core-QME.
+- **Backtrack / Migration Path:**
+  - Extend `Mode` product lattice in `specs/core_qme_calculus.md` (§3) and `crates/qme-core/src/modes.rs` with two orthogonal fields (`Contention::{Uncontended, Shared, Corrupted, Contended}`, `Portability::{Portable, Nonportable}`).
+  - Extend Lean 4 mode product structure and mode-splitting lemmas in `proofs/CoreQME/Modes.lean` and `proofs/Lib/ModeAlgebra.lean`.
+  - Add thread-boundary capture checks to `crates/qme-core/src/effects.rs` and `crates/qme-viz` Ownership Mode Graph projections.
+
+---
+
+## ADR-002: QTT 5-Point Semiring Interval Semantics & OxCaml Coupling (Q2)
+- **Decision ID & Status:** `ADR-002` — **Accepted**
+- **Context & Tradeoff:** `docs/research_baseline.md` specifies the 5-point semiring `{0, 1, Aff, Rel, ω}` without fixing exact edge-case Cayley entries (`1 + ω`, `Aff * Rel`) or how QTT grades couple with OxCaml `once`/`many`. We adopt **exact interval semantics over $\mathbb{N}$**:
+  - `0 = {0}`, `1 = {1}`, `Aff = {0, 1}`, `Rel = ℕ_{≥1}`, `ω = ℕ`.
+  - Consequently `1 + ω = Rel` (preserving at-least-once relevance rather than absorbing to `ω`), `Aff + Aff = ω`, `Aff * Rel = ω`, and sub-usaging `demand ≤ supply` strictly forbids promoting `0` supply to any runtime demand (`{1, Aff, Rel, ω}`).
+  - **Coupling:** QTT grades track *binder usage multiplicity*; OxCaml `once`/`many` constrains *future consumption* of a handle/closure (a `once` handle binds at grade `1` for non-droppable linear resources or `Aff` for droppable one-shot values); `unique`/`aliased` tracks *past aliasing exclusivity* independently of future multiplicity.
+  - Alternative considered: absorbing-top semiring where `1 + ω = ω` (simpler table, but loses relevance information when adding a guaranteed use to an unrestricted context).
+- **Assumptions / Backtrack Triggers:**
+  1. Preserving `Rel` under `1 + ω = Rel` does not create unacceptable constraint-solving friction in M2 bidirectional elaboration.
+  2. Trigger to reverse: M1 Lean 4 semiring proofs or M2 type-inference benchmarks show frequent unintuitive `Rel` vs. `ω` unification failures or >15% elaboration overhead.
+- **Backtrack / Migration Path:**
+  - Update the Cayley tables in `specs/core_qme_calculus.md` (§2) prior to Stage A freeze (or via formal spec revision), adjust `Grade::add` / `Grade::mul` in `crates/qme-core/src/qtt.rs`, and update the corresponding `Semiring` instance in `proofs/CoreQME/Qtt.lean`.
+
+---
+
+## ADR-003: Cooperative Fiber-Scheduled Colorless-Async Bounded Channel for M3 (Q3)
+- **Decision ID & Status:** `ADR-003` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `docs/research_baseline.md` describes M3 as both a "lock-free bounded channel" and a deterministic cooperative `Yield`/`Recv`/`Send` ITree protocol over a `unique` ring buffer with `once` `Sender`/`Receiver` handles and a Lion-style fair-scheduler ghost log. We select the **cooperative fiber-scheduled colorless-async bounded channel** for M3, paired with a mandatory **`L0 ⊑ L1` badge `≥ TS`** so the composite chain `L0 ⊑ L1 ⊑ L2 ⊑ L3` validly earns `LIVE` under the badge meet law (`TI < TS < LIVE`). Alternative considered: multi-threaded atomic CAS lock-free channel, which requires a weak-memory axiomatic model (C11/Acquire-Release) and thread-safety mode axes (`ADR-001`), risking M3 stall without adding signal to Verified Semantic Zoom's effect/mode-collapse thesis.
+- **Assumptions / Backtrack Triggers:**
+  1. Single-domain cooperative fiber concurrency faithfully exercises colorless async, `unique` Perceus ring-buffer reuse, `once` handle cancellation safety, Blaze context-local scheduler collapse, and Lion fair-scheduler `LIVE` proofs.
+  2. Trigger to reverse: stakeholders require hardware multi-core lock-free verification in M3 rather than post-M3.
+- **Backtrack / Migration Path:**
+  - Trigger `ADR-001` migration first to add contention/portability axes.
+  - Add an atomic memory-model layer in `proofs/SemanticZoom/MemoryModel.lean` and swap `L1`/`L0` channel implementations in `examples/async_channel/` while keeping `specs/async_channel_l3.md` (`L3` pure FIFO `Seq<T>`) unchanged—leveraging Semantic Zoom's vertical factorization.
+
+---
+
+## ADR-004: Official `elan` + Lean 4 `v4.37.0` with Cached Commit-Pinned `doppio` & `TracerPid == 0` Check (Q4)
+- **Decision ID & Status:** `ADR-004` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `leanprover/doppio` has no GitHub Releases/Tags; its proved x86-64 Linux ELF binary (`checker/bin/doppio`, 4.99 MB) is committed at `519cff12133ef034313107a7b46c8822be52f905` with `Doppio.sound` SHA-256 `ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa` and `lean-toolchain = leanprover/lean4:v4.37.0`. We pin official `elan` + `leanprover/lean4:v4.37.0` as the primary authoring toolchain (with optional `vjeux/slean` `v4.37.0-slean.1.28.0` drop-in backend), store the commit-pinned `doppio` binary in a gitignored cache (`~/.cache/core-qme/bin/doppio` or `.tools/doppio`) verified by SHA-256 at every Gate 2 startup, and check `/proc/self/status` `TracerPid == 0` (handling absent Yama `/proc/sys/kernel/yama/ptrace_scope` cleanly on devbox kernels). Alternative considered: committing the 5 MB ELF binary into git (bloats repo history) or defaulting strictly to `slean` before empirically confirming `.ndjson` export parity with `doppio`.
+- **Assumptions / Backtrack Triggers:**
+  1. `leanexport` from `leanprover/lean4:v4.37.0` matches `doppio` commit `519cff12...` with zero format drift.
+  2. Trigger to reverse: `leanprover/doppio` advances to a newer Lean release (`v4.38+`), adds Arm64 support, or `vjeux/slean` proves 100% `leanexport` parity and 2× faster builds in M1 benchmarks.
+- **Backtrack / Migration Path:**
+  - Update `[lean]` and `[doppio]` (`commit`, `sha256`) in `specs/axiom_whitelist.toml` and `proofs/lean-toolchain` via a single approved plan artifact.
+  - Flip default backend flag in `crates/qme-harness/src/gate2.rs` between `elan` and `slean`; `con-ron`/`con-leche` fallback routing remains unchanged.
+
+---
+
+## ADR-005: Two-Stage Spec Freeze Across M0 → M1 (Q5)
+- **Decision ID & Status:** `ADR-005` — **Accepted**
+- **Context & Tradeoff:** Gate 2 requires a frozen `benchmarks/frozen/challenge.ndjson` exported by Lean 4's `leanexport` so `lake comparator --paranoid` / `con-ron --compare` can detect statement swaps. However, `challenge.ndjson` cannot be validly generated until Lean 4 is installed and Core-QME's Lean AST definitions exist in M1. We therefore split freezing into two auditable checkpoints:
+  - **Stage A (post-M0 human review & `/grill-me`):** Freeze `specs/` (`core_qme_calculus.md`, `semantic_zoom_contract.md`, `axiom_whitelist.toml`, `async_channel_l3.md`) and `benchmarks/frozen/benchmark_targets.toml` by generating `specs/SHA256SUMS`.
+  - **Stage B (start of M1, before `@metatheory-prover` proves theorems):** Human-review and freeze `benchmarks/frozen/metatheory_challenges.lean` + deterministically exported `benchmarks/frozen/challenge.ndjson`, extending `specs/SHA256SUMS`.
+  - Alternative considered: fabricating a dummy placeholder `challenge.ndjson` in M0 (violates anti-cheat integrity and would immediately require thawing in M1).
+- **Assumptions / Backtrack Triggers:**
+  1. `qme-hooks` supports pre-freeze draft editing when `specs/SHA256SUMS` is absent (while still allowing `QME_ENFORCE_FROZEN=1` to exercise frozen denial in M0 tests/demos) and locks `specs/` + `benchmarks/frozen/` immediately once `specs/SHA256SUMS` is generated.
+  2. Trigger to reverse: Lean 4 toolchain is preinstalled before M0 completes and the team wants a single-stage freeze.
+- **Backtrack / Migration Path:**
+  - Generate `benchmarks/frozen/metatheory_challenges.lean` + `challenge.ndjson` and regenerate `specs/SHA256SUMS` in one step; `crates/qme-hooks` and `crates/qme-harness` require zero code changes.
+
+---
+
+## ADR-006: Pure-Rust Workspace Overrides, Canonical `.agents/` Paths, Fail-Closed Hooks Wrapper, & `model_decision` Audit Rule (Q6)
+- **Decision ID & Status:** `ADR-006` — **Accepted**
+- **Context & Tradeoff:** `docs/research_baseline.md` references Python/bash hook scripts, a Python SDK benchmark runner, React/ESModule `viz/`, root `/hooks.json` and `/mcp_config.json`, and `trigger: manual` for `release-audit.md`. We keep `docs/research_baseline.md` untouched as the immutable baseline and apply four authoritative overrides:
+  1. **Pure-Rust 6-crate workspace** (`crates/qme-{salsa,core,smt,viz,harness,hooks}`) with zero Python/Node/TS/React/bash scripts.
+  2. **Canonical Antigravity paths:** `.agents/hooks.json` and `.agents/mcp_config.json` (required by Antigravity discovery; relative hook commands execute with CWD = `.agents/`).
+  3. **Fail-closed `PreToolUse` binary wrapper:** Because Antigravity workspace hooks fail open on missing binary/non-zero exit, `.agents/hooks.json` wraps `../target/release/qme-hooks pre-tool-use || printf '{"decision":"deny",...}'` and matches both active and legacy edit tool names plus `run_command`.
+  4. **`trigger: model_decision` for `release-audit.md`:** Antigravity CLI ignores `trigger: manual`; `model_decision` works identically across Desktop App, IDE, and CLI. `.agents/teamwork/` is gitignored while `.agents/{rules,skills,agents,hooks.json,mcp_config.json}` are committed.
+- **Assumptions / Backtrack Triggers:**
+  1. `cargo build -p qme-hooks --release` is fast (<10s) and produces a self-contained static/dynamic binary usable in offline sandboxes.
+  2. Trigger to reverse: Antigravity changes workspace hook discovery paths, natively supports fail-closed workspace `PreToolUse` policies, or adds CLI support for `trigger: manual`.
+- **Backtrack / Migration Path:**
+  - Update `.agents/hooks.json`, `.agents/mcp_config.json`, `.agents/rules/release-audit.md`, and `AGENTS.md`; update validation expectations in `crates/qme-harness/src/governance.rs`.
+
+---
+
+## ADR-007: `qme-smt` Library-Level `oxiz 0.3.4` + Fail-Closed Independent Rust Proof-Checker Kernel (Q7a)
+- **Decision ID & Status:** `ADR-007` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `ORIGINAL_REQUEST.md` mandates pure-Rust Tier-1 SMT via `oxiz` + small Rust proof-checker kernel (replacing Z3 C++ FFI). Live verification of `oxiz 0.3.4` revealed that SMT-LIB2 `(get-proof)` still errors and open soundness bugs (`#P2b-31`, `#P2b-81`) exist, while library-level `oxiz-sat` (online LRAT) and `oxiz-proof` (DRAT/LRAT/Alethe) are available. We therefore isolate `oxiz 0.3.4` strictly behind a **fail-closed Rust proof-checker kernel** (`crates/qme-smt/src/kernel.rs`): `ProofCert` has private fields constructible ONLY by `kernel::verify_certificate`; any unverified or malformed `oxiz` `Unsat` is downgraded to `SmtVerdict::Unknown(SmtTelemetry)`. Tradeoff: slightly narrower Tier-1 auto-discharge coverage in M2 until Alethe/EUF+LIA certificate coverage matures, in exchange for an airtight TCB.
+- **Assumptions / Backtrack Triggers:**
+  1. LRAT + Alethe covers M2/M3 refinement obligations (bounds checks, Event-B gluing arithmetic) with explicit witnesses reducing quantifier load.
+  2. Trigger to reverse: `oxiz` (>0.3.4) resolves `(get-proof)` and soundness bugs, OR `oxiz`'s theory proof export proves insufficient for M3 LIA/EUF obligations requiring either Lean `omega`/`grind` delegation or an optional external Alethe-producing solver (e.g., `cvc5` behind a non-default feature flag, still verified by the same Rust kernel).
+- **Backtrack / Migration Path:**
+  - Keep `crates/qme-smt/src/kernel.rs` (`ProofCert` trust boundary) completely unchanged.
+  - Swap or extend only the untrusted solver backend adapter behind the `RefinementSolver` trait in `crates/qme-smt/src/solver.rs`.
+
+---
+
+## ADR-008: `qme-viz` Split Between Pure-Rust Headless Graph/SVG/HTML Exporter and `eframe`/`egui_graphs` UI Shell (Q7b)
+- **Decision ID & Status:** `ADR-008` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `egui_graphs 0.33.0` (`egui ^0.38`, `eframe ^0.38`, `petgraph ^0.8`) is marked upstream as *"not in active development. Feel free to fork it"*, `egui` renders GPU triangles rather than SVG DOM (needed for `artifacts/viz/*.svg` and `artifacts/viz/channel_zoom.html` in `walkthrough.md`), and headless Linux CI/devboxes lack native OpenGL/Wayland/xkbcommon headers (`libxkbcommon-dev`, `libgl-dev`, `libwayland-dev`). Splitting `crates/qme-viz` into (a) a zero-GUI-dependency **pure-Rust headless graph layout + deterministic SVG/HTML snapshot exporter** (usable immediately in M0 and headless CI) and (b) a feature-gated `eframe`/`egui_graphs` dual native+WASM interactive shell (M2) unblocks M0 demos and CI snapshot testing with zero host apt installs.
+- **Assumptions / Backtrack Triggers:**
+  1. Headless SVG/HTML exports cover CI verification, M0 demos, and `walkthrough.md` audit artifacts, while `egui 0.38.1` + `egui_graphs 0.33.0` covers M2 interactive desktop/WASM inspection.
+  2. Trigger to reverse: `egui` advances past `0.38` breaking `egui_graphs 0.33.0` compatibility, or richer graph layout physics are needed.
+- **Backtrack / Migration Path:**
+  - Keep the headless `VizGraph`, `TextEdit`, and SVG/HTML exporter API in `crates/qme-viz/src/lib.rs` stable.
+  - Either vendor/fork `egui_graphs` into `crates/qme-viz/src/graph_widget/` or replace the optional UI shell crate while preserving identical `InfoTree` inputs and `TextEdit` outputs.
+
+---
+
+## ADR-009: Self-Contained Lightweight Lean 4 Semantic Zoom Kernel with Transitive Vertical Composition
+- **Decision ID & Status:** `ADR-009` — **Accepted**
+- **Context & Tradeoff:** Core-QME's Semantic Zoom synthesizes CertiKOS CAL/CCAL, CCR 2.0, DimSum, ITrees, Event-B, Blaze (POPL 2026), and Simuliris/Lion—most of which exist in literature as Rocq/Iris libraries. Because Gate 2 commits strictly to **Lean 4 + `leanprover/doppio`**, we implement a **self-contained lightweight Lean 4 refinement kernel** in `proofs/SemanticZoom/` rather than adding a dual Rocq/Iris toolchain. Critically, Blaze (POPL 2026) notes that raw step-indexed relational effect theories are **non-transitive**; therefore `specs/semantic_zoom_contract.md` and `proofs/SemanticZoom/` compose vertical zoom chains ($L_0 \sqsubseteq L_1 \sqsubseteq L_2 \sqsubseteq L_3$) via **transitive closed/ITree/CCR behavioral refinement**, invoking Blaze-style context-local handler exclusion lemmas strictly per individual zoom edge.
+- **Assumptions / Backtrack Triggers:**
+  1. A lightweight coinductive/inductive trace/ITree + CCR wrapper + Lion ghost-log encoding in Lean 4 suffices for Core-QME's metatheory and M3 bounded channel without pulling Mathlib or Iris.
+  2. Trigger to reverse: higher-order impredicative state or fine-grained relaxed-memory concurrency requires full step-indexed Iris invariants beyond a lightweight Lean 4 kernel.
+- **Backtrack / Migration Path:**
+  - Preserve the high-level zoom contract in `specs/semantic_zoom_contract.md` (badges `TI`/`TS`/`LIVE`, Event-B witnesses, Asymmetric Mode Collapse, WET).
+  - Swap internal proof modules under `proofs/SemanticZoom/` (e.g., adopting a Lean Iris port such as `lean-iris` when mature) while keeping `benchmarks/frozen/challenge.ndjson` theorem signatures stable.
+
+---
+
+## ADR-010: `rmcp 3.17.1` with `default-features = false` (Mitigating `RUSTSEC-2026-0543`)
+- **Decision ID & Status:** `ADR-010` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Survey verification identified that `rmcp`'s default feature set pulls in `chrono`, which is affected by security advisory `RUSTSEC-2026-0543`. When wiring the MCP server in `crates/qme-harness` (M2), we configure `rmcp = { version = "3.17.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }`. Tradeoff: timestamp formatting in `qme-harness` uses `std::time` or a patched non-vulnerable time crate instead of `rmcp`'s re-exported `chrono`.
+- **Assumptions / Backtrack Triggers:**
+  1. Disabling default features preserves full MCP stdio server and Streamable HTTP capability needed by `.agents/mcp_config.json`.
+  2. Trigger to reverse: `rmcp` upgrades past the `RUSTSEC-2026-0543`-affected `chrono` release (verified via `cargo audit`).
+- **Backtrack / Migration Path:**
+  - Update the `rmcp` dependency line in root `Cargo.toml` / `crates/qme-harness/Cargo.toml`; no public MCP tool schemas or `.agents/mcp_config.json` entries change.
+
+---
+
+## ADR-011: M0.5 Standalone `.qme` Language Combining Rust-Like `Exec` with Explicit Sub-DSLs & First-Class `Prop_0` ASTs
+- **Decision ID & Status:** `ADR-011` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Before freezing Stage A `specs/`, `/grill-me` surfaced that abstract Rust algebra demos alone do not test surface ergonomics or concrete `.qme` counterexamples. We considered (a) minimal S-expression syntax (rejected by user as unreadable), (b) embedded Rust proc-macros inside `.rs` files (constrained by `rustc`'s borrow checker), and (c) a **standalone `.qme` language** combining clean Rust-like `Exec` code (with `omega (aliased, many, global)` inferred defaults, bounded `for x in a..b` / `a..=b` loops, and auto-inferred monotone `while` termination) with explicitly delimited sub-language DSL blocks (`effect`, `spec`, `proof { decreases ...; assert ...; }`, `obs { ... }`, `zoom ... { ... }`). Crucially, `invariant`, `ensures`, `proof { decreases ...; }`, and `witness` clauses parse as **first-class `Prop_0` AST expressions** rather than opaque string literals or dangling Dafny-style `while ... decreases` headers so syntax, scope, CBPV Fire Triangle (`T-DependentIndex-Pure`), and `Obs_0` isolation are genuinely typechecked.
+- **Assumptions / Backtrack Triggers:**
+  1. A zero-dependency recursive-descent `.qme` parser in `crates/qme-core/src/lang/` scales directly into M2's full bidirectional elaborator with minimal throwaway code.
+  2. Trigger to reverse: users want direct interop inside existing Cargo crates via Rust proc-macros (`qme!`, `spec!`, `zoom!`) or prefer an ML/Lean indentation grammar.
+- **Backtrack / Migration Path:**
+  - Keep the core AST (`crates/qme-core/src/lang/ast.rs`) and checker (`crates/qme-core/src/lang/checker.rs`) decoupled from concrete token syntax in `lexer.rs`/`parser.rs`.
+  - Swap only `lexer.rs`/`parser.rs` (or add a thin proc-macro frontend crate) without changing `qme-core` algebra, `qme-viz`, or `specs/`.
+
+---
+
+## ADR-012: Two-Tier Zoom — Inferred `Obs_0` Debug Zoom vs. Opt-In `Prop_0` Verified Semantic Zoom
+- **Decision ID & Status:** `ADR-012` — **Accepted**
+- **Context & Tradeoff:** Requiring manual `zoom` blocks on ordinary functions creates unnecessary proof ceremony, obscuring day-1 utility. Because every `.qme` function already exposes static QTT grades, 3-axis modes, `region` scopes, `perform` effects, per-binding `defer` handlers, and `decreases` measures, we split Zoom into two cleanly stratified tiers:
+  1. **Tier 1 — Inferred Debug Zoom (`Obs_0`, zero boilerplate):** Automatically projects *any* checked `.qme` function into 3 comprehension views (Full Impl → Ownership/Effect Skeleton → Caller Summary) tagged honestly as **`AUTO [TI | TS]`**. Strictly observational (`Obs_0`): never enters `Prop_0` or claims `VERIFIED`.
+  2. **Tier 2 — Opt-In Verified Semantic Zoom (`Prop_0`):** Explicit `zoom L_low <=[BADGE] L_high { invariant ...; witness ...; }` blocks reserved for high-leverage primitives (channels, locks, allocators), upgraded to **`VERIFIED [TI | TS | LIVE]`** via Lean 4 / Doppio.
+- **Assumptions / Backtrack Triggers:**
+  1. Keeping `AUTO` debug zoom in `Obs_0` provides immediate debugging/comprehension value on every `.qme` program without weakening `specs/semantic_zoom_contract.md`.
+  2. Trigger to reverse: users confuse `AUTO [TS]` heuristic badges with machine-checked `VERIFIED [TS]` proofs in UI snapshots.
+- **Backtrack / Migration Path:**
+  - Adjust badge labeling/styling in `crates/qme-core/src/lang/debug_zoom.rs` and `crates/qme-viz/src/html.rs` (e.g., separate visual palette or hide `AUTO` badges behind `--debug-zoom`).
+
+---
+
+## ADR-013: Six Pre-Freeze `/grill-me` Soundness Hardening Patches
+- **Decision ID & Status:** `ADR-013` — **Accepted**
+- **Context & Tradeoff:** Adversarial `/grill-me` review of unfrozen draft `specs/` and M0 `crates/qme-core` / `qme-hooks` surfaced 6 concrete soundness holes, all patched prior to Stage A spec freeze:
+  1. **`many` closure QTT coupling:** Non-zero captures in `many` closures must have grade `omega` (symmetric with `Multishot`), rejecting `1`/`Aff`/`Rel`.
+  2. **Thunk / `Obs_0` isolation in `Prop_0`:** Effectful `thunk(M)` ($\zeta \neq \emptyset$) and any nested `Obs_0` subterm are banned from `T-DependentIndex-Pure` and `T-DefEq-Pure`.
+  3. **Per-binding `defer` + cleanup purity:** Removed coarse scope-wide `scope_has_lexical_defer` flag; every live `once`/linear binding needs its own lexical `defer`, and cleanup bodies may only use pure ($\emptyset$) or `LinearOneShot` effects.
+  4. **Linear `once` channel payload safety:** `AsyncChannelL3::close_rx` returns drained `Seq<T>` instead of `()`, preventing silent drop of `once` payloads (e.g., `once Fd`).
+  5. **Strict lower-prefix `ts_lifts_under_live`:** Lifting `TS` under `LIVE` requires zero `TI` edges, all `TS` edges strictly *below* all `LIVE` edges, `sequential_bounded_steps == true`, and zero collapsed/hidden effects on lifted `TS` edges.
+  6. **Lean 4 / Doppio bypass hardening:** Expanded `banned_lean_tokens` in `specs/axiom_whitelist.toml` and `qme-hooks` to reject `sorryAx`, `native_decide`, `Lean.ofReduceBool`, `Lean.trustCompiler`, `@[implemented_by`, `@[extern`, and Lean `unsafe`, plus mandatory `challenge.ndjson` SHA-256 & non-empty export checks in Gate 2.
+- **Assumptions / Backtrack Triggers:**
+  1. Slight tightening (e.g., rejecting `Rel` captures in `many` closures and returning `Seq<T>` from `close_rx`) preserves airtight soundness for M1 mechanization with minimal ergonomic cost.
+  2. Trigger to reverse: M3 ergonomic case studies need a convenience `close_rx_discard` helper for `Aff`/`many` payloads or `Rel`-callable closures.
+- **Backtrack / Migration Path:**
+  - Add an opt-in `close_rx_discard` wrapper constrained by `T : Aff` on top of `close_rx -> Seq<T>` without weakening the core linear contract; refine `modes.rs` closure capture rules only alongside a matching Lean 4 soundness proof in `proofs/CoreQME/Modes.lean`.
+
+---
+
+## ADR-014: Hybrid Vertical Semantic Zoom Layers + Horizontal Verified Rewrites (Deferred to M2/M3)
+- **Decision ID & Status:** `ADR-014` — **Accepted (Deferred to M2/M3)**
+- **Context & Tradeoff:** Prototyping `examples/sieve_of_eratosthenes.qme` showed that **vertical Semantic Zoom (`zoom`)** excels across genuine abstraction boundaries (dropping `unique` ownership, discharging `once` handles, collapsing private `Yield`/`Cancel` handlers into a pure FIFO spec with a `LIVE` badge), whereas repeating full implementations for intra-layer loop/layout optimizations (basic sieve → odd-only → bit-packed `u64` → cache-segmented) produces noisy code duplication. Adopting a 2D model — **Vertical `zoom` layers** for mode/effect/liveness abstractions + **Horizontal Halide/Exo-style `optimize` schedules** composed of pre-verified `TS` semantics-preserving rewrites (`proofs/Rewrites/` + `qme-smt` side-conditions) — lets algorithms be written *once* and inherit vertical `zoom` correctness automatically via badge transitivity. We defer implementing the `optimize` rewrite DSL to M2/M3 so M1 stays laser-focused on mechanizing the core calculus and vertical zoom soundness proofs first.
+- **Assumptions / Backtrack Triggers:**
+  1. Every horizontal rewrite proves a `TS` observational equivalence (`impl_{i+1} <=[TS] impl_i`) with zero collapsed effects, so it composes seamlessly under `zoom` without altering `specs/semantic_zoom_contract.md`.
+  2. Trigger to reverse: horizontal schedule syntax proves too rigid for non-local algorithmic restructurings (e.g., switching from array sieve to segmented wheel with auxiliary prime tables), in which case explicit `zoom` edges remain the universal escape hatch.
+- **Backtrack / Migration Path:**
+  - Keep `optimize` strictly as an additive elaboration layer compiling down to standard `VerifiedZoomEdge` (`TS`) certificates; removing or modifying `optimize` never invalidates `qme-core` or `proofs/SemanticZoom/`.
+
+---
+
+## ADR-015: Minimal v0 Grade-0 Visualization Design (Iterate Empirically With More Programs)
+- **Decision ID & Status:** `ADR-015` — **Accepted (Active for M0.5–M1)**
+- **Context & Tradeoff:** Over-designing interactive graph editors, 2D rewrite sliders, or `egui`/`egui_graphs` chrome with only 3 example programs risks building speculative UI that misses real developer comprehension bottlenecks. For v0 (M0.5 through M1), we freeze `crates/qme-viz` at a **minimal, headless Pure-Rust design** strictly inside `Obs_0` (erased to `()`, deterministic SVG/HTML):
+  1. **Text-first CLI (`--zoom`) + single-file HTML/SVG snapshot (`--viz-html`)** — zero GUI runtime or WASM bundle overhead until M2.
+  2. **Three fixed views only:** (a) **Inferred Debug Zoom card** (`L0`/`L1`/`L2`, honest `AUTO [TS|TI]` badge), (b) **Ownership Mode & Lexical Effect Graph** (highlighting `unique`/`once`/`local` handles, `region`/`defer` scopes, and `F°_eff` handlers), and (c) **Verified Semantic Zoom Lattice** (rendered only when explicit `zoom` edges exist).
+  3. **Zero speculative widgets:** Defer live-probe value timelines, interactive `TextEdit` graph manipulators, and 2D horizontal/vertical rewrite explorers until we have a broader corpus (~8–10 real `.qme` programs across algorithms, concurrency, I/O, and state machines) to validate what actually clarifies bugs.
+- **Assumptions / Backtrack Triggers:**
+  1. Deterministic headless SVG/HTML snapshots + CLI `--zoom` give immediate visual inspection in artifacts and CI diffs while keeping `crates/qme-viz` tiny (<1,000 LoC) and fast to compile.
+  2. Trigger to reverse: once we reach ~8–10 realistic `.qme` programs (or enter M2's interactive workbench phase) and observe recurring visual noise (e.g., too many trivial scalar `SHARED` nodes in the mode graph, or need for interactive click-to-zoom on multi-function call graphs), iterate on `qme-viz` based on concrete failure cases.
+- **Backtrack / Migration Path:**
+  - `crates/qme-viz` consumes only `qme_core::lang::CheckReport` (and later `qme-salsa` `InfoTree` snapshots), completely decoupled from the typechecker and proofs. Upgrading from static SVG/HTML to interactive `egui`/`egui_graphs` (native + WASM) in M2 requires zero changes to `qme-core`, `qme-smt`, or `proofs/`.
+
+---
+
+## ADR-016: Three-Tier Type Architecture — Refinement-First `Exec`, Pure `TS` `comptime`, and `Prop_0` Proof Escape Hatch
+- **Decision ID & Status:** `ADR-016` — **Accepted (Target for M2 Elaborator & M2/M3 Crypto Rewrites)**
+- **Context & Tradeoff:** Empirical evaluation across 9 runnable `.qme` programs plus systems-programming requirements (zero-copy wire formats, multi-level page tables, typed protocol combinators, and Fiat-Crypto-style constant-time prime-field arithmetic) showed that full runtime-dependent `Π`-type reduction (Idris/Agda) imposes severe `n + m == m + n` `transport`/`cast` overhead and hurts `< 250ms` incremental IDE latency, whereas pure refinement types alone cannot compute distinct struct/limb/register types from static parameters. We therefore adopt a **3-tier stratified architecture** fully compliant with the frozen CBPV Fire Triangle (`specs/core_qme_calculus.md` & `proofs/CoreQME/CBPV.lean`):
+  1. **Tier 1 — Refinement-First `Exec` (Default):** Length-indexed containers like `Array<T, n>` desugar to refinement types `{ a: Array<T> | a.len() == n }` and arithmetic refinements `{ i: Nat | i < cap }` discharge invisibly via `qme-smt` (`oxiz` + fail-closed Rust proof kernel), eliminating manual equality-transport casts while staying strictly orthogonal to `unique`/`once`/`local` modes.
+  2. **Tier 2 — Pure `TS` `comptime` Evaluation:** Pure terminating CBPV functions (effect row $\zeta = \emptyset$, zero `Obs_0`, `TS` termination) may execute at compile time (`comptime`) to compute fixed-size crypto limb counts/radices (e.g., Curve25519 5×51-bit unsaturated limbs, Montgomery constants), zero-copy packet layouts, page-table hierarchies, and effect-row transforms — replacing untyped proc-macros/`build.rs` codegen while keeping compile-time reduction decidable and Fire-Triangle-sound.
+  3. **Tier 3 — Grade-0 `Prop_0` Proofs, `zoom`, & Horizontal `optimize` Schedules (`ADR-014`):** Deep inductive/algebraic correctness (e.g. prime-field equivalence $\bmod\,p$, fair-scheduler `LIVE` concurrency) lives in `Prop_0`/`zoom` verified by Lean 4 + `doppio`, while horizontal `optimize` schedules derive carry-chain, unrolled, Montgomery, and SIMD-vectorized crypto kernels from a single clean reference implementation without duplicating code or breaking constant-time invariants.
+- **Assumptions / Backtrack Triggers:**
+  1. Restricting type-level computation to pure `TS` `comptime` values captures ~95% of real systems and cryptographic use cases with decidable typechecking and zero runtime `transport` boilerplate.
+  2. Trigger to reverse: a core M2/M3 library genuinely requires runtime-dependent `Π`-types whose return type shape varies on dynamic (non-`comptime`) runtime values without an enum/existential wrapper.
+- **Backtrack / Migration Path:**
+  - Because `specs/core_qme_calculus.md` and `proofs/CoreQME/CBPV.lean` already enforce general CBPV value-restriction (`Val` indices only), Tier 1 + Tier 2 `comptime` is a strict sound subset; full runtime-dependent `Π`-type reduction can be enabled additively in `qme-core` without breaking refinement-first code or frozen Gate 2 proofs.
+
+

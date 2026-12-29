@@ -1,0 +1,8 @@
+// expect-error: E-FireTriangle
+// CBPV Fire Triangle: effectful computation `perform ch.flip()` cannot index a dependent type.
+
+effect Choice : Multishot { op flip() -> Bool }
+
+fn bad_effectful_index(ch: Cap<Choice>) -> Vec<Int, perform ch.flip()> ! Choice {
+  return empty_vec();
+}

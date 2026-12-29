@@ -1,0 +1,56 @@
+# Status: FROZEN — Stage A (Human-Approved after /grill-me Audit & ADR-013 Hardening)
+# Quantitative Gate 1, Gate 2, and Gate 3 benchmark targets anchored to docs/research_baseline.md:401-406.
+# Locked in Stage A by specs/SHA256SUMS (ADR-005). Do NOT modify without an approved /plan artifact.
+
+[meta]
+stage = "Stage-A-Frozen"
+baseline_reference = "docs/research_baseline.md#L401-L406"
+freeze_status = "frozen"
+
+[gate1_fuzz]
+# Type-aware coverage-guided property fuzzing (bolero + proptest)
+budget_seconds = 60
+wall_timeout_seconds = 90
+max_counterexamples = 0
+required_properties = [
+  "progress",
+  "preservation",
+  "qtt_zero_non_promotability",
+  "mode_integrity_unique_once_local",
+  "control_flow_linearity_multishot_abortive",
+  "cbpv_fire_triangle_safety",
+  "grade0_obs0_erasure_equivalence",
+]
+
+[gate2_metatheory]
+# Mechanized Lean 4 + leanprover/doppio + comparator verification
+isolated_metatheory_solve_rate_min = 0.95
+repo_level_solve_rate_min = 0.80
+clean_axiom_closure_rate = 1.00
+max_sorry_count = 0
+reject_non_empty_leanexport_stderr = true
+require_comparator_match = true
+require_doppio_sha256_pin = true
+require_tracer_pid_zero = true
+allowed_axioms = ["propext", "Quot.sound", "Classical.choice"]
+
+[gate3_incremental_compiler]
+# Incremental check latency & content-addressed InfoTree stability
+incremental_check_latency_ms_max = 250
+prototype_loc_scale = 100000
+spurious_widget_reloads_max = 0
+
+[gate3_systems_runtime]
+# Systems runtime, colorless-async 1-shot resume, Wasm & Grade-0 overhead
+runtime_vs_rust_ratio_max = 1.05
+oneshot_handler_resume_ns_max = 15
+grade0_binary_overhead_bytes_max = 0
+
+[gate3_semantic_zoom]
+# Verified Semantic Zoom compression & liveness badge auditability
+zoom_compression_ratio_min = 10.0
+explicit_liveness_badge_coverage_min = 1.00
+require_wet_closure = true
+forbid_ti_under_live_laundering = true
+m3_channel_l0_to_l1_min_badge = "TS"
+m3_channel_composite_badge = "LIVE"
