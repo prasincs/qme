@@ -243,3 +243,19 @@ Status legend:
   2. Trigger to reverse: if `secret` information-flow tracking interacts non-trivially with `Obs_0` probes or abortive effects, restrict `secret` strictly to pure `TS` functions (`zeta = empty`) until mechanized in a dedicated Lean module.
 - **Backtrack / Migration Path:**
   - All four M2 features elaborate into the existing frozen Core-QME calculus (`qme-core`) without modifying `specs/SHA256SUMS` or `proofs/CoreQME/`; each can be landed independently behind Gate 1 property tests.
+
+---
+
+## ADR-019: Carbon Adversarial Audit — Live Crack A/B Checker Hardening, `declassify_ct`/`carry_split_signed`, & Explicit Non-Goal Boundaries
+- **Decision ID & Status:** `ADR-019` — **Accepted (Live Cracks A & B Fixed; 3 Stress-Test Prototypes Verified)**
+- **Context & Tradeoff:** An adversarial cross-domain audit (`carbon-breaker`) stress-tested our frozen calculus and 18 examples against 9 harder domains (ML-DSA rejection sampling, in-place `pdqsort`/Chase-Lev, `io_uring` DMA cancellation, weak-memory EBR/RCU, CDCL/E-graphs, Zstd `rANS`/`LZ77`, ZK Pippenger MSM, crash-consistent `LMDB`, and mixed-precision Krylov CG) and caught **three live cracks**:
+  1. **Live Crack A (Fixed in `checker.rs` + `tx_retry_defer.qme` + `19_defer_post_consume_double_free.qme`):** Performing an `AbortiveOneShot` effect after already consuming a `defer`-protected linear binding would fire `defer` cleanup a second time; `checker.rs` now rejects `has_lexical_defer && is_consumed` on abort with `E-CFL-Violation`. Validated via `examples/io_uring_dma_cancel.qme` (`IdleBuf -> 1 once unique DmaTicket -> CompletedBuf`, `LIVE` badge).
+  2. **Live Crack B (Fixed in `checker.rs` + `fe25519_mul.qme` + `20`/`21` adversarial tests):** Same-call duplicate `unique` arguments (e.g., `fe25519_mul(radix, a, a)`) are now rejected with `E-Mode-UniqueAlias`, and borrowing a parent via `region r` freezes that parent until region exit (`E-Mode-BorrowFrozen`). Validated via `examples/pdqsort_inplace_slices.qme`.
+  3. **Probabilistic PQC & Signed Splits (`examples/mldsa_rej_sign.qme`):** Added `carry_split_signed(x, width)` (`ADR-017` trigger #2) and explicit `declassify_ct(val)` audit boundary + fuel-bounded `TS` retry so rejection sampling lifts cleanly under `LIVE` async channels without weakening `Z-No-Launder`.
+  4. **Explicit M2–M3 Scope Boundaries:** (a) Weak-memory EBR/RCU/Chase-Lev stay isolated in `crates/qme-core/src/runtime_tcb/` (exposed safely via `region` guards); (b) relational specs (`decode(encode(x)) == x`, Live Crack C) will be modeled via an additive `RelBehavior` Lean module without altering frozen `Zoom.Behavior`; (c) verified IEEE-754 floating-point error bounds and `QF_FP` are explicitly scoped post-M3 (M2–M3 verified numerics target exact integers, finite fields, and quantized `int8 -> int32`).
+- **Assumptions / Backtrack Triggers:**
+  1. Enforcing `E-Mode-UniqueAlias` and `E-Mode-BorrowFrozen` in `qme-core` closes immediate aliasing holes without forcing `'a` lifetime annotations; M2 will extend this with lexical `region r split(buf, mid)` and branded/generational arena handles (`NodeId<r>`) for cyclic graphs/trees.
+  2. Trigger to reverse: if a core M3 case study genuinely requires lock-free reclamation or relational `L3` specs inside verified user code, add the additive `RelBehavior` Lean module or promote the primitive via an approved `/plan`.
+- **Backtrack / Migration Path:**
+  - All checker tightenings, pure builtins (`carry_split_signed`, `declassify_ct`, `Array::clone`), and new adversarial tests live strictly outside frozen `specs/` and `benchmarks/frozen/`, keeping Stage A + Stage B `specs/SHA256SUMS` (`7/7`) intact.
+

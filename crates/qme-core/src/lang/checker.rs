@@ -7,7 +7,8 @@
 
 use crate::cbpv::{TermKind, Universe, check_prop0_value, check_universe_flow};
 use crate::effects::{
-    EffectLabel, EffectRow, LiveBinding, check_continuation_capture, check_defer_cleanup_effects,
+    ControlFlowLinearity, EffectLabel, EffectRow, LiveBinding, check_continuation_capture,
+    check_defer_cleanup_effects,
 };
 use crate::lang::ast::{
     Block, EffectDecl, Expr, FnDecl, Item, Program, ProofStmt, Span, SpecDecl, Stmt, TypeExpr,
@@ -140,6 +141,7 @@ struct Binding {
     universe: Universe,
     cap_effect: Option<String>,
     has_lexical_defer: bool,
+    frozen_by_region: usize,
     runtime_uses: usize,
     is_consumed: bool,
 }
@@ -154,6 +156,7 @@ struct Checker {
     verified_edges: Vec<VerifiedZoomEdge>,
     verified_chains: Vec<VerifiedZoomChain>,
     debug_zooms: Vec<InferredDebugZoom>,
+    region_freeze_stack: Vec<Vec<String>>,
 }
 
 impl Checker {
@@ -198,6 +201,7 @@ impl Checker {
                         },
                         cap_effect: p.ty.cap_effect_name().map(str::to_string),
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     },
@@ -225,6 +229,7 @@ impl Checker {
                         },
                         cap_effect: p.ty.cap_effect_name().map(str::to_string),
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     },
@@ -322,6 +327,7 @@ impl Checker {
                     universe,
                     cap_effect: p.ty.cap_effect_name().map(str::to_string),
                     has_lexical_defer: false,
+                        frozen_by_region: 0,
                     runtime_uses: 0,
                     is_consumed: false,
                 },
@@ -475,6 +481,7 @@ impl Checker {
                         universe: binding_universe,
                         cap_effect,
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     };
@@ -483,6 +490,15 @@ impl Checker {
                     recorded_bindings.push((name.clone(), *grade, eff_mode));
                 }
                 Stmt::Assign { name, value, span } => {
+                    if env.get(name).is_some_and(|b| b.frozen_by_region > 0) {
+                        self.emit(
+                            "E-Mode-BorrowFrozen",
+                            format!(
+                                "cannot mutate `{name}` while it is borrowed inside an active `region`"
+                            ),
+                            *span,
+                        );
+                    }
                     let val_info =
                         self.check_expr(value, env, allowed_effects, Universe::Exec, recorded_bindings);
                     if let Err(err) = check_universe_flow(
@@ -598,6 +614,7 @@ impl Checker {
                             universe: Universe::Exec,
                             cap_effect: None,
                             has_lexical_defer: false,
+                        frozen_by_region: 0,
                             runtime_uses: 0,
                             is_consumed: false,
                         },
@@ -837,7 +854,24 @@ impl Checker {
                 ExprInfo::pure_exec()
             }
             Expr::Call { args, span, .. } => {
+                let mut seen_unique_args: BTreeSet<String> = BTreeSet::new();
                 for arg in args {
+                    if ctx_universe == Universe::Exec
+                        && let Expr::Var(name, arg_span) = arg
+                        && let Some(b) = env.get(name)
+                        && b.mode.uniqueness == Uniqueness::Unique
+                        && b.cap_effect.is_none()
+                        && !b.grade.is_erased()
+                        && !seen_unique_args.insert(name.clone())
+                    {
+                        self.emit(
+                            "E-Mode-UniqueAlias",
+                            format!(
+                                "unique binding `{name}` cannot be passed multiple times in the same call (simultaneous unique aliasing)"
+                            ),
+                            *arg_span,
+                        );
+                    }
                     let a_info = self.check_expr(
                         arg,
                         env,
@@ -864,7 +898,7 @@ impl Checker {
                     if matches!(method.as_str(), "borrow" | "borrow_head" | "read" | "get" | "len")
                     {
                         // Non-consuming borrow/read inspection — still MUST enforce Grade-0 non-promotability & Obs_0 isolation!
-                        if let Some(b) = env.get(rname) {
+                        let info = if let Some(b) = env.get(rname) {
                             if ctx_universe == Universe::Exec {
                                 if b.universe == Universe::Obs0 {
                                     if let Err(err) = check_universe_flow(
@@ -891,8 +925,30 @@ impl Checker {
                             }
                         } else {
                             ExprInfo::pure_exec()
+                        };
+                        if matches!(method.as_str(), "borrow" | "borrow_head")
+                            && ctx_universe == Universe::Exec
+                            && let Some(frame) = self.region_freeze_stack.last_mut()
+                            && let Some(b) = env.get_mut(rname)
+                        {
+                            b.frozen_by_region += 1;
+                            frame.push(rname.clone());
                         }
+                        info
                     } else {
+                        if matches!(
+                            method.as_str(),
+                            "set_inplace" | "write_inplace" | "push_inplace"
+                        ) && env.get(rname).is_some_and(|b| b.frozen_by_region > 0)
+                        {
+                            self.emit(
+                                "E-Mode-BorrowFrozen",
+                                format!(
+                                    "cannot mutate `{rname}` via `.{method}` while it is borrowed inside an active `region`"
+                                ),
+                                *span,
+                            );
+                        }
                         self.check_expr(
                             receiver,
                             env,
@@ -1057,6 +1113,7 @@ impl Checker {
                 }
             }
             Expr::Region { name, body, span } => {
+                self.region_freeze_stack.push(Vec::new());
                 let info = self.check_block(
                     body,
                     env,
@@ -1066,6 +1123,13 @@ impl Checker {
                     recorded_bindings,
                     &format!("region `{name}`"),
                 );
+                if let Some(frozen_names) = self.region_freeze_stack.pop() {
+                    for fname in frozen_names {
+                        if let Some(b) = env.get_mut(&fname) {
+                            b.frozen_by_region = b.frozen_by_region.saturating_sub(1);
+                        }
+                    }
+                }
                 if let Err(err) = check_region_escape(
                     name,
                     info.mode,
@@ -1104,6 +1168,7 @@ impl Checker {
                         universe: Universe::Exec,
                         cap_effect: Some(effect_name.clone()),
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     },
@@ -1156,6 +1221,22 @@ impl Checker {
                             );
                         }
                         if let Some(label) = self.effects.get(&eff).cloned() {
+                            // Live Crack A: aborting after consuming a `defer`-protected linear/once binding
+                            // would double-consume it when the deferred cleanup fires.
+                            if label.cfl == ControlFlowLinearity::AbortiveOneShot {
+                                for b in env.values() {
+                                    if b.has_lexical_defer && b.is_consumed {
+                                        self.emit(
+                                            "E-CFL-Violation",
+                                            format!(
+                                                "deferred linear/once binding `{}` was already consumed before abortive effect `{eff}` (firing `defer` would double-consume it)",
+                                                b.name
+                                            ),
+                                            *span,
+                                        );
+                                    }
+                                }
+                            }
                             // Build Δ_live: all non-consumed, non-capability live bindings in scope
                             let live: Vec<LiveBinding> = env
                                 .values()
@@ -1238,6 +1319,7 @@ impl Checker {
                             },
                             cap_effect: p.ty.cap_effect_name().map(str::to_string),
                             has_lexical_defer: false,
+                        frozen_by_region: 0,
                             runtime_uses: 0,
                             is_consumed: false,
                         },
@@ -1350,6 +1432,7 @@ impl Checker {
                         universe: Universe::Exec,
                         cap_effect: None,
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     },
@@ -1459,6 +1542,7 @@ impl Checker {
                         universe: Universe::Exec,
                         cap_effect: Some(effect_name.clone()),
                         has_lexical_defer: false,
+                        frozen_by_region: 0,
                         runtime_uses: 0,
                         is_consumed: false,
                     },

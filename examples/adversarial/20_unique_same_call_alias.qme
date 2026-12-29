@@ -1,0 +1,14 @@
+// expect-error: E-Mode-UniqueAlias
+// Live Crack B (part 1): passing the same `unique` binding more than once
+// in a single call creates simultaneous unique aliases.
+
+fn dup_unique_mul(
+  a: unique Array<Int, 5>,
+  b: unique Array<Int, 5>,
+) -> unique Array<Int, 5> {
+  return a;
+}
+
+fn bad_same_call_alias(a: unique Array<Int, 5>) -> unique Array<Int, 5> {
+  return dup_unique_mul(a, a);
+}

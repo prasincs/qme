@@ -1,0 +1,13 @@
+// expect-error: E-Mode-BorrowFrozen
+// Live Crack B (part 2): mutating a parent binding while it is borrowed inside
+// an active `region` invalidates the live immutable borrow view.
+
+fn bad_region_parent_mutation(n: Nat) -> Int {
+  let mut buf: unique Array<Int, n> = Array::fill(n, 0);
+  let x: Int = region r {
+    let view: local Array<Int, n> = buf.borrow(r);
+    buf = buf.set_inplace(0, 42);
+    view.get(0)
+  };
+  return x;
+}

@@ -42,15 +42,11 @@ fn commit_with_backoff(
         obs { #probe(attempt, amount); }
         let _ = perform y.yield();
       }
-
-      let ok: Bool = tx_try_commit(tx, conn, amount);
-      if !ok {
-        let _ = perform a.fail(503);
-      }
-
-      return true;
     }
   }
+
+  let ok: Bool = tx_try_commit(tx, conn, amount);
+  return ok;
 }
 
 zoom TxCommitEdge : commit_with_backoff <=[LIVE] AtomicTxSpec {

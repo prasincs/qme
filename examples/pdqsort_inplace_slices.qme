@@ -1,0 +1,180 @@
+// Core-QME Surgical Stress Test 2: Zero-Alloc Recursive In-Place PDQSort / Quicksort
+// Demonstrates:
+// - Strictly threaded `unique Array<Int, n>` through recursive in-place Hoare partition (zero clones!)
+// - Median-of-three pivot selection via scoped `region r` read-only borrow (obeys `E-Mode-BorrowFrozen`)
+// - Insertion-sort small-leaf fallback when `hi - lo <= 8`
+// - Verified `TS` Semantic Zoom edge to `SortedPermutationSpec`
+
+spec SortedPermutationSpec {
+  predicate is_sorted_slice(a: Seq<Int>, lo: Int, hi: Int) :=
+    forall i: Nat. (lo <= i && i < hi) => (a[i] <= a[i + 1]);
+
+  op sort_inplace(a: Seq<Int>, lo: Int, hi: Int) -> Seq<Int>
+    ensures lo <= hi => is_sorted_slice(res, lo, hi);
+}
+
+fn swap_inplace(
+  arr: unique Array<Int, n>,
+  i: Int,
+  j: Int,
+) -> unique Array<Int, n> {
+  if i == j {
+    return arr;
+  }
+  let mut a: unique Array<Int, n> = arr;
+  let vi: Int = a[i];
+  let vj: Int = a[j];
+  a = a.set_inplace(i, vj);
+  a = a.set_inplace(j, vi);
+  return a;
+}
+
+// Insertion sort fallback for small subarrays (`hi - lo <= 8`).
+fn insertion_sort_range(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  hi: Int,
+) -> unique Array<Int, n> {
+  let mut a: unique Array<Int, n> = arr;
+  let mut i: Int = lo + 1;
+  while i <= hi {
+    let key: Int = a[i];
+    let mut j: Int = i - 1;
+    while j >= lo && a[j] > key {
+      let shifted: Int = a[j];
+      a = a.set_inplace(j + 1, shifted);
+      j = j - 1;
+    }
+    a = a.set_inplace(j + 1, key);
+    i = i + 1;
+  }
+  return a;
+}
+
+// Scoped read-only median-of-three pivot selection: borrows `arr` inside `region r`
+// and exits the region cleanly before any subsequent mutation (satisfies `E-Mode-BorrowFrozen`).
+fn median3_value(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  mid: Int,
+  hi: Int,
+) -> Int {
+  return region r {
+    let view: local Array<Int, n> = arr.borrow(r);
+    let a: Int = view.get(lo);
+    let b: Int = view.get(mid);
+    let c: Int = view.get(hi);
+    let mut med: Int = c;
+    if (a <= b && b <= c) || (c <= b && b <= a) {
+      med = b;
+    } else if (b <= a && a <= c) || (c <= a && a <= b) {
+      med = a;
+    }
+    med
+  };
+}
+
+// Hoare partition around median-of-three pivot.
+// Guarantees `lo <= split < hi`, strictly shrinking both recursive subranges.
+fn hoare_partition(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  hi: Int,
+) -> (Int, unique Array<Int, n>) {
+  let mid: Int = lo + (hi - lo) / 2;
+  let pivot: Int = median3_value(arr, lo, mid, hi);
+  let mut a: unique Array<Int, n> = arr;
+  let mut i: Int = lo - 1;
+  let mut j: Int = hi + 1;
+  let mut done: Bool = false;
+
+  while !done {
+    i = i + 1;
+    while a[i] < pivot {
+      i = i + 1;
+    }
+    j = j - 1;
+    while a[j] > pivot {
+      j = j - 1;
+    }
+    if i >= j {
+      done = true;
+    } else {
+      a = swap_inplace(a, i, j);
+    }
+  }
+
+  return (j, a);
+}
+
+// Recursive zero-alloc in-place quicksort with PDQSort-style median-of-three + small-leaf insertion sort.
+fn quicksort_range(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  hi: Int,
+) -> unique Array<Int, n> {
+  if lo >= hi {
+    return arr;
+  }
+  if hi - lo <= 8 {
+    return insertion_sort_range(arr, lo, hi);
+  }
+  let pr: (Int, unique Array<Int, n>) = hoare_partition(arr, lo, hi);
+  let p: Int = pr.0;
+  let mut a: unique Array<Int, n> = pr.1;
+  obs { #probe(lo, p, hi); }
+  a = quicksort_range(a, lo, p);
+  a = quicksort_range(a, p + 1, hi);
+  return a;
+}
+
+// Scoped read-only sortedness verification obeying parent freeze during `region r`.
+fn is_sorted_checked(arr: unique Array<Int, n>) -> Bool {
+  let n: Nat = arr.len();
+  if n <= 1 {
+    return true;
+  }
+  return region r {
+    let view: local Array<Int, n> = arr.borrow(r);
+    let mut ok: Bool = true;
+    for i in 0..(n - 1) {
+      if view.get(i) > view.get(i + 1) {
+        ok = false;
+      }
+    }
+    ok
+  };
+}
+
+// Zero-arg runnable demo exercising recursion, median-of-three `region` borrow, Hoare partition,
+// insertion-sort fallback, and post-sort verification.
+fn demo_pdqsort_inplace() -> (Bool, unique Array<Int, 16>) {
+  let mut a: unique Array<Int, 16> = Array::fill(16, 0);
+  a = a.set_inplace(0, 42);
+  a = a.set_inplace(1, -7);
+  a = a.set_inplace(2, 19);
+  a = a.set_inplace(3, 0);
+  a = a.set_inplace(4, 42);
+  a = a.set_inplace(5, -100);
+  a = a.set_inplace(6, 8);
+  a = a.set_inplace(7, 3);
+  a = a.set_inplace(8, 3);
+  a = a.set_inplace(9, 100);
+  a = a.set_inplace(10, -1);
+  a = a.set_inplace(11, 25);
+  a = a.set_inplace(12, 19);
+  a = a.set_inplace(13, -7);
+  a = a.set_inplace(14, 7);
+  a = a.set_inplace(15, 1);
+
+  let sorted: unique Array<Int, 16> = quicksort_range(a, 0, 15);
+  let ok: Bool = is_sorted_checked(sorted);
+  return (ok, sorted);
+}
+
+zoom PdqSortZoom : quicksort_range <=[TS] SortedPermutationSpec {
+  sequential_bounded: true;
+  invariant is_permutation(arr, out) && is_sorted_slice(out, lo, hi);
+  witness slice_span := hi - lo;
+  collapse mode arr: unique -> pure;
+}

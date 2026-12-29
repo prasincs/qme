@@ -1,0 +1,150 @@
+// Core-QME Surgical Stress Test 1: ML-DSA / Dilithium Constant-Time Fiat-Shamir Rejection Signer
+// Demonstrates:
+// - `carry_split_signed(x, width)` (`ADR-017` trigger #2) for centered FIPS 204 Power2Round decomposition
+// - Constant-time `ct_abs` and `ct_inf_norm_exceeds` with ZERO `if` branches (full-scan bitwise masks)
+// - Proof-carrying 1-bit `declassify_ct` ONLY on the aggregate reject flag before looping
+// - Fuel-bounded `TS` rejection signing loop lifting cleanly under a `LIVE` async TLS channel
+
+effect Yield : LinearOneShot { op yield() -> () }
+
+spec MldsaSignSpec {
+  predicate norm_within(vec: Seq<Int>, bound: Int) :=
+    forall i: Nat. (i < vec.len()) => (vec[i] >= -bound && vec[i] <= bound);
+
+  op sign_bounded(seed: Int, max_attempts: Nat, bound: Int) -> Bool
+    ensures max_attempts > 0 => (accepted => norm_within(z_vec, bound));
+}
+
+spec AsyncTlsSpec {
+  op pump_frame(req_id: Int) -> Bool
+    ensures req_id >= 0 => frame_delivered;
+}
+
+// Centered FIPS 204 Power2Round decomposition: r == r0 + r1 * 2^d with -2^(d-1) < r0 <= 2^(d-1).
+fn mldsa_power2round(r: Int, d: Nat) -> (Int, Int) {
+  return carry_split_signed(r, d);
+}
+
+// Branchless constant-time absolute value over 128-bit signed integers.
+// ZERO `if` statements; no secret-dependent control flow.
+fn ct_abs(x: Int) -> Int {
+  let mask: Int = x >> 127;
+  return (x ^ mask) - mask;
+}
+
+// Branchless constant-time predicate returning 1 iff a > b, else 0.
+fn ct_gt_bit(a: Int, b: Int) -> Int {
+  let diff: Int = b - a;
+  return (diff >> 127) & 1;
+}
+
+// Constant-time infinity-norm check: returns 1 iff any |vec[i]| > bound, else 0.
+// ZERO `if` branches; scans ALL `n` coefficients without early exit.
+fn ct_inf_norm_exceeds(vec: unique Array<Int, n>, bound: Int) -> Int {
+  let n: Nat = vec.len();
+  let mut flag: Int = 0;
+  for i in 0..n {
+    let mag: Int = ct_abs(vec[i]);
+    flag = flag | ct_gt_bit(mag, bound);
+  }
+  return flag;
+}
+
+// Deterministic candidate vector z = y + c * s1 with centered mask y from `carry_split_signed`.
+fn mldsa_candidate_z(
+  seed: Int,
+  attempt: Int,
+  n: Nat,
+  y_width: Nat,
+  s1: unique Array<Int, n>,
+) -> unique Array<Int, n> {
+  let mut z: unique Array<Int, n> = Array::fill(n, 0);
+  // Deterministic challenge scalar in {-1, 0, 1}
+  let c_raw: Int = ((seed * 31 + attempt * 17 + 5) & 3) - 1;
+  let mut c: Int = c_raw;
+  if c > 1 {
+    c = 0;
+  }
+  for i in 0..n {
+    let mixed: Int = (seed * 6364136223846793005 + attempt * 1442695040888963407 + i * 2654435761) & 16777215;
+    let split: (Int, Int) = carry_split_signed(mixed, y_width);
+    let y_i: Int = split.0;
+    z = z.set_inplace(i, y_i + c * s1[i]);
+  }
+  return z;
+}
+
+// Fuel-bounded constant-time Fiat-Shamir rejection signing loop.
+// Declassifies ONLY the single 1-bit aggregate reject flag (`declassify_ct`).
+fn mldsa_sign_bounded(
+  seed: Int,
+  n: Nat,
+  max_attempts: Nat,
+  gamma1: Int,
+  beta: Int,
+  y_width: Nat,
+  s1: unique Array<Int, n>,
+) -> (Bool, Int, unique Array<Int, n>) {
+  let bound: Int = gamma1 - beta;
+  let mut best_z: unique Array<Int, n> = Array::fill(n, 0);
+  let mut attempts: Int = 0;
+
+  for k in 0..max_attempts {
+    attempts = k + 1;
+    let z: unique Array<Int, n> = mldsa_candidate_z(seed, k, n, y_width, Array::clone(s1));
+    let rej_z: Int = ct_inf_norm_exceeds(Array::clone(z), bound);
+
+    // Also verify centered low-bits of Power2Round remain strictly bounded using `carry_split_signed`.
+    let mut r0_vec: unique Array<Int, n> = Array::fill(n, 0);
+    for i in 0..n {
+      let pr: (Int, Int) = mldsa_power2round(z[i], 13);
+      r0_vec = r0_vec.set_inplace(i, pr.0);
+    }
+    let rej_r0: Int = ct_inf_norm_exceeds(r0_vec, 4096);
+    let rej_flag: Int = rej_z | rej_r0;
+    let pub_reject: Int = declassify_ct(rej_flag);
+
+    obs { #probe(k, pub_reject, bound); }
+
+    if pub_reject == 0 {
+      best_z = z;
+      return (true, attempts, best_z);
+    }
+  }
+
+  return (false, attempts, best_z);
+}
+
+fn tls_session_pump(req_id: Int, y: Cap<Yield>) -> Bool ! Yield {
+  let _ = perform y.yield();
+  obs { #probe(req_id); }
+  return true;
+}
+
+// Zero-arg runnable demo exercising centered `carry_split_signed`, CT norm check, and bounded signing.
+fn demo_mldsa_rej_sign() -> (Bool, Int, unique Array<Int, 4>) {
+  let mut s1: unique Array<Int, 4> = Array::fill(4, 0);
+  s1 = s1.set_inplace(0, 2);
+  s1 = s1.set_inplace(1, -3);
+  s1 = s1.set_inplace(2, 1);
+  s1 = s1.set_inplace(3, -2);
+  return mldsa_sign_bounded(42, 4, 32, 4200, 78, 13, s1);
+}
+
+zoom MldsaSignEdge : mldsa_sign_bounded <=[TS] MldsaSignSpec {
+  sequential_bounded: true;
+  invariant attempts <= max_attempts && (accepted => norm_within(best_z, gamma1 - beta));
+  witness sign_fuel := max_attempts - attempts;
+  collapse mode best_z: unique -> pure;
+}
+
+zoom AsyncTlsEdge : MldsaSignSpec <=[LIVE] AsyncTlsSpec {
+  invariant frame_ordered && session_responsive;
+  witness tls_progress := yield_credit(req_id);
+  collapse effect Yield via context_local;
+}
+
+zoom_chain MldsaOverAsyncTls <=[LIVE] {
+  edges: [MldsaSignEdge, AsyncTlsEdge];
+  allow_ts_lift: true;
+}

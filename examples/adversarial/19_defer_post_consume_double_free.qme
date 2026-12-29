@@ -1,0 +1,24 @@
+// expect-error: E-CFL-Violation
+// Live Crack A: aborting AFTER consuming a `defer`-protected linear/once binding
+// would double-consume it when the deferred cleanup handler fires.
+
+effect Abort : AbortiveOneShot { op fail(code: Int) -> () }
+
+fn rollback_tx(tx: 1 once unique TxHandle) -> () {
+  tx_abort(tx);
+  return ();
+}
+
+fn post_consume_defer_double_free(
+  tx: 1 once unique TxHandle,
+  amount: Int,
+  a: Cap<Abort>,
+) -> Bool ! Abort {
+  defer tx => rollback_tx(tx) {
+    let ok: Bool = tx_try_commit(tx, amount);
+    if !ok {
+      let _ = perform a.fail(503);
+    }
+    return ok;
+  }
+}

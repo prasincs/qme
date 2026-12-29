@@ -685,6 +685,12 @@ fn eval_expr(
                 let init = eval_expr(&args[1], env, fns, fuel)?;
                 return Ok(EvalValue::Array(vec![init; len]));
             }
+            if callee == "Array::clone" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Array(elems) => Ok(EvalValue::Array(elems)),
+                    other => Err(format!("Array::clone expected Array, got {other}")),
+                };
+            }
             if callee == "carry_split" && args.len() == 2 {
                 let x = match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Int(n) if n >= 0 => n,
@@ -699,6 +705,37 @@ fn eval_expr(
                     EvalValue::Int(x & mask),
                     EvalValue::Int(x >> width),
                 ]));
+            }
+            if callee == "carry_split_signed" && args.len() == 2 {
+                let x = match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Int(n) => n,
+                    other => return Err(format!("carry_split_signed expected Int, got {other}")),
+                };
+                let width = match eval_expr(&args[1], env, fns, fuel)? {
+                    EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
+                    other => {
+                        return Err(format!(
+                            "carry_split_signed expected width in 1..126, got {other}"
+                        ));
+                    }
+                };
+                let modulus = 1i128 << width;
+                let half = 1i128 << (width - 1);
+                let mut lo = x.rem_euclid(modulus);
+                let mut hi = x.div_euclid(modulus);
+                if lo > half {
+                    lo -= modulus;
+                    hi = hi
+                        .checked_add(1)
+                        .ok_or_else(|| "integer overflow in carry_split_signed".to_string())?;
+                }
+                return Ok(EvalValue::Tuple(vec![
+                    EvalValue::Int(lo),
+                    EvalValue::Int(hi),
+                ]));
+            }
+            if callee == "declassify_ct" && args.len() == 1 {
+                return eval_expr(&args[0], env, fns, fuel);
             }
             if let Some(target_fn) = fns.get(callee) {
                 if target_fn.params.len() != args.len() {

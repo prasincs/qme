@@ -141,7 +141,7 @@ fn fe25519_mul(
 
 // Radix-polymorphic squaring (same algebraic semantics, zero hardcoded limb counts).
 fn fe25519_sq(radix: unique Array<Int, k>, a: unique Array<Int, k>) -> unique Array<Int, k> {
-  return fe25519_mul(radix, a, a);
+  return fe25519_mul(radix, a, Array::clone(a));
 }
 
 // Radix-polymorphic canonical constant-time reduction into [0, 2^255 - 19).
