@@ -9,10 +9,11 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 /// Runtime value produced by pure evaluation of a `.qme` function.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum EvalValue {
     Unit,
     Int(i128),
+    Float(f64),
     Bool(bool),
     Str(String),
     Tuple(Vec<EvalValue>),
@@ -28,11 +29,51 @@ pub enum EvalValue {
     },
 }
 
+impl PartialEq for EvalValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unit, Self::Unit) => true,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Tuple(a), Self::Tuple(b)) => a == b,
+            (Self::Array(a), Self::Array(b)) => a == b,
+            (
+                Self::Struct {
+                    name: n1,
+                    fields: f1,
+                },
+                Self::Struct {
+                    name: n2,
+                    fields: f2,
+                },
+            ) => n1 == n2 && f1 == f2,
+            (
+                Self::Enum {
+                    enum_name: e1,
+                    variant: v1,
+                    fields: f1,
+                },
+                Self::Enum {
+                    enum_name: e2,
+                    variant: v2,
+                    fields: f2,
+                },
+            ) => e1 == e2 && v1 == v2 && f1 == f2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for EvalValue {}
+
 impl fmt::Display for EvalValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unit => write!(f, "()"),
             Self::Int(n) => write!(f, "{n}"),
+            Self::Float(x) => write!(f, "{x:?}"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::Str(s) => write!(f, "{s}"),
             Self::Tuple(elems) => {
@@ -92,6 +133,7 @@ pub fn erase_fn_grade0(f: &FnDecl) -> FnDecl {
     FnDecl {
         is_comptime: f.is_comptime,
         name: f.name.clone(),
+        type_params: f.type_params.clone(),
         params: f
             .params
             .iter()
@@ -258,6 +300,7 @@ fn erase_expr(expr: &Expr) -> Expr {
         | Expr::DefEq { span, .. } => Expr::Unit(*span),
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _) => expr.clone(),
@@ -799,6 +842,12 @@ fn eval_expr(
             Ok(EvalValue::Unit)
         }
         Expr::Int(n, _) => Ok(EvalValue::Int(*n)),
+        Expr::Float(s, _) => {
+            let v = s
+                .parse::<f64>()
+                .map_err(|_| eval_err(format!("invalid float literal `{s}` during eval")))?;
+            Ok(EvalValue::Float(v))
+        }
         Expr::Bool(b, _) => Ok(EvalValue::Bool(*b)),
         Expr::Str(s, _) => Ok(EvalValue::Str(s.clone())),
         Expr::Var(name, _) => {
@@ -820,6 +869,7 @@ fn eval_expr(
                 .checked_neg()
                 .map(EvalValue::Int)
                 .ok_or_else(|| eval_err("integer overflow in unary `-`")),
+            (UnOp::Neg, EvalValue::Float(x)) => Ok(EvalValue::Float(-x)),
             (op, val) => Err(eval_err(format!("invalid unary `{op}` on `{val}`"))),
         },
         Expr::Binary { op, lhs, rhs, .. } => {
@@ -885,6 +935,18 @@ fn eval_expr(
                 (BinOp::Rem, EvalValue::Int(a), EvalValue::Int(b)) if b != 0 => {
                     Ok(EvalValue::Int(a % b))
                 }
+                (BinOp::Add, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Float(a + b))
+                }
+                (BinOp::Sub, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Float(a - b))
+                }
+                (BinOp::Mul, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Float(a * b))
+                }
+                (BinOp::Div, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Float(a / b))
+                }
                 (BinOp::BitAnd, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Int(a & b)),
                 (BinOp::BitOr, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Int(a | b)),
                 (BinOp::BitXor, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Int(a ^ b)),
@@ -906,12 +968,61 @@ fn eval_expr(
                 (BinOp::Le, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a <= b)),
                 (BinOp::Gt, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a > b)),
                 (BinOp::Ge, EvalValue::Int(a), EvalValue::Int(b)) => Ok(EvalValue::Bool(a >= b)),
+                (BinOp::Lt, EvalValue::Float(a), EvalValue::Float(b)) => Ok(EvalValue::Bool(a < b)),
+                (BinOp::Le, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Bool(a <= b))
+                }
+                (BinOp::Gt, EvalValue::Float(a), EvalValue::Float(b)) => Ok(EvalValue::Bool(a > b)),
+                (BinOp::Ge, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Bool(a >= b))
+                }
+                (BinOp::Eq, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Bool(a == b))
+                }
+                (BinOp::Ne, EvalValue::Float(a), EvalValue::Float(b)) => {
+                    Ok(EvalValue::Bool(a != b))
+                }
                 (BinOp::Eq, a, b) => Ok(EvalValue::Bool(a == b)),
                 (BinOp::Ne, a, b) => Ok(EvalValue::Bool(a != b)),
                 (op, a, b) => Err(eval_err(format!("invalid binary `{op}` on `{a}` and `{b}`"))),
             }
         }
         Expr::Call { callee, args, .. } => {
+            if callee == "sqrt_f64" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Float(x) => Ok(EvalValue::Float(x.sqrt())),
+                    other => Err(eval_err(format!("sqrt_f64 expected Float, got {other}"))),
+                };
+            }
+            if callee == "abs_f64" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Float(x) => Ok(EvalValue::Float(x.abs())),
+                    other => Err(eval_err(format!("abs_f64 expected Float, got {other}"))),
+                };
+            }
+            if callee == "int_to_float" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Int(n) => Ok(EvalValue::Float(n as f64)),
+                    other => Err(eval_err(format!("int_to_float expected Int, got {other}"))),
+                };
+            }
+            if callee == "float_to_int" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Float(x) => Ok(EvalValue::Int(x as i128)),
+                    other => Err(eval_err(format!(
+                        "float_to_int expected Float, got {other}"
+                    ))),
+                };
+            }
+            if callee == "print_float" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Float(x) => {
+                        println!("{x}");
+                        Ok(EvalValue::Unit)
+                    }
+                    other => Err(eval_err(format!("print_float expected Float, got {other}"))),
+                };
+            }
             if callee == "Array::fill" && args.len() == 2 {
                 let len = match eval_expr(&args[0], env, fns, fuel)? {
                     EvalValue::Int(n) if (0..=100_000).contains(&n) => n as usize,

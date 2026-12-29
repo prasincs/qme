@@ -1656,6 +1656,7 @@ fn expr_contains_grade0(expr: &Expr) -> bool {
         | Expr::Exists { .. } => true,
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _) => false,

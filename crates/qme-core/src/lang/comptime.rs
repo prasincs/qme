@@ -197,6 +197,7 @@ fn expr_has_effect_ops(expr: &Expr) -> bool {
         Expr::Perform { .. } | Expr::Provide { .. } => true,
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
@@ -336,6 +337,7 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
@@ -360,6 +362,7 @@ impl ComptimeFolder {
             Item::ZoomChain(zc) => Item::ZoomChain(zc.clone()),
             Item::Struct(st) => Item::Struct(StructDecl {
                 name: st.name.clone(),
+                type_params: st.type_params.clone(),
                 fields: st
                     .fields
                     .iter()
@@ -373,6 +376,7 @@ impl ComptimeFolder {
             }),
             Item::Enum(en) => Item::Enum(EnumDecl {
                 name: en.name.clone(),
+                type_params: en.type_params.clone(),
                 variants: en
                     .variants
                     .iter()
@@ -452,6 +456,7 @@ impl ComptimeFolder {
                 Item::Fn(FnDecl {
                     is_comptime: func.is_comptime,
                     name: func.name.clone(),
+                    type_params: func.type_params.clone(),
                     params,
                     ret_ty,
                     effects: func.effects.clone(),
@@ -749,6 +754,7 @@ impl ComptimeFolder {
         match expr {
             Expr::Unit(_)
             | Expr::Int(_, _)
+            | Expr::Float(_, _)
             | Expr::Bool(_, _)
             | Expr::Str(_, _)
             | Expr::Var(_, _) => expr.clone(),
@@ -985,7 +991,11 @@ impl ComptimeFolder {
 
     fn is_const_expr(&self, expr: &Expr, const_env: &BTreeMap<String, EvalValue>) -> bool {
         match expr {
-            Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => true,
+            Expr::Unit(_)
+            | Expr::Int(_, _)
+            | Expr::Float(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _) => true,
             Expr::Var(name, _) => const_env.contains_key(name) || name.contains("::"),
             Expr::Unary { operand, .. } => self.is_const_expr(operand, const_env),
             Expr::Binary { lhs, rhs, .. } => {
@@ -1004,7 +1014,15 @@ impl ComptimeFolder {
             Expr::Call { callee, args, .. } => {
                 let allowed_callee = self.verified_comptime_fns.contains(callee)
                     || callee.contains("::")
-                    || matches!(callee.as_str(), "carry_split" | "carry_split_signed");
+                    || matches!(
+                        callee.as_str(),
+                        "carry_split"
+                            | "carry_split_signed"
+                            | "sqrt_f64"
+                            | "abs_f64"
+                            | "int_to_float"
+                            | "float_to_int"
+                    );
                 allowed_callee && args.iter().all(|a| self.is_const_expr(a, const_env))
             }
             _ => false,
@@ -1017,6 +1035,7 @@ pub fn eval_value_to_expr(val: &EvalValue, span: Span) -> Expr {
     match val {
         EvalValue::Unit => Expr::Unit(span),
         EvalValue::Int(n) => Expr::Int(*n, span),
+        EvalValue::Float(x) => Expr::Float(format!("{x:?}"), span),
         EvalValue::Bool(b) => Expr::Bool(*b, span),
         EvalValue::Str(s) => Expr::Str(s.clone(), span),
         EvalValue::Tuple(elems) => Expr::Tuple(

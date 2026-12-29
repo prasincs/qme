@@ -8,6 +8,7 @@
 use crate::{DefinitionHash, InfoNode, InfoTree};
 use qme_core::cbpv::Universe;
 use qme_core::effects::EffectLabel;
+use qme_core::lang::ast::Item;
 use qme_core::lang::{
     AutoBadge, CheckedFn, Diagnostic, InferredDebugZoom, Span,
 };
@@ -254,6 +255,10 @@ impl DefInfoTree {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleInfoTree {
     pub module_path: String,
+    #[serde(default)]
+    pub imports: Vec<String>,
+    #[serde(default)]
+    pub interface_hash: Option<DefinitionHash>,
     pub parse_error: Option<Diagnostic>,
     pub definition_order: Vec<String>,
     pub definitions: BTreeMap<String, DefInfoTree>,
@@ -271,5 +276,58 @@ impl ModuleInfoTree {
             .values()
             .map(|d| d.obs_probes.len())
             .sum()
+    }
+}
+
+/// Canonical exported public signature for one top-level declaration in a `.qme` module.
+///
+/// Strictly excludes function bodies and raw source spans so body-only edits NEVER
+/// alter `signature_hash` or invalidate cross-module importers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedSignature {
+    pub def_name: String,
+    pub def_kind: DefKind,
+    pub signature_hash: DefinitionHash,
+    /// Body-stripped canonical AST item injected into downstream modules during checking
+    /// (`Item::Fn` is lowered to body-free `Item::ExternFn`).
+    pub interface_item: Item,
+}
+
+/// Canonical public signature table for a `.qme` module (2-tier early-cutoff boundary).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleInterface {
+    pub module_path: String,
+    /// Map of exported `fn`/`extern fn`/`struct`/`enum`/`spec`/`effect` names to
+    /// their SHA-256 signature hash (strictly excluding function bodies).
+    pub signatures: BTreeMap<String, DefinitionHash>,
+    /// Exported signature entries keyed by symbol name.
+    pub items: BTreeMap<String, ExportedSignature>,
+    /// Aggregate SHA-256 hash over the entire public signature table.
+    pub interface_hash: DefinitionHash,
+}
+
+/// Workspace-wide incremental check summary returned by `QmeSalsaDb::check_workspace_incremental`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCheckSummary {
+    pub total_modules: usize,
+    pub total_definitions: usize,
+    pub modules_ok: usize,
+    pub modules_with_errors: usize,
+    pub total_diagnostics: usize,
+    /// Diagnostics grouped by module path (only modules with non-empty diagnostics).
+    pub diagnostics_by_module: BTreeMap<String, Vec<Diagnostic>>,
+    /// Exact number of `check_definition` Salsa queries executed during this check pass.
+    pub defs_recomputed: u64,
+    /// Number of modules that had at least one definition recomputed during this check pass.
+    pub modules_rechecked: usize,
+    /// Sorted list of module paths that had at least one definition recomputed during this pass.
+    pub rechecked_modules: Vec<String>,
+    /// Total SMT proof obligations discharged across the workspace.
+    pub smt_discharged: usize,
+}
+
+impl WorkspaceCheckSummary {
+    pub fn is_ok(&self) -> bool {
+        self.total_diagnostics == 0
     }
 }

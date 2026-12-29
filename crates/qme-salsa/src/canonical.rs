@@ -122,6 +122,7 @@ pub fn strip_spans_item(item: &Item) -> Item {
         }),
         Item::Struct(d) => Item::Struct(StructDecl {
             name: d.name.clone(),
+            type_params: d.type_params.clone(),
             fields: d
                 .fields
                 .iter()
@@ -135,6 +136,7 @@ pub fn strip_spans_item(item: &Item) -> Item {
         }),
         Item::Enum(d) => Item::Enum(EnumDecl {
             name: d.name.clone(),
+            type_params: d.type_params.clone(),
             variants: d
                 .variants
                 .iter()
@@ -157,6 +159,7 @@ pub fn strip_spans_item(item: &Item) -> Item {
         Item::Fn(d) => Item::Fn(FnDecl {
             is_comptime: d.is_comptime,
             name: d.name.clone(),
+            type_params: d.type_params.clone(),
             params: d.params.iter().map(strip_spans_param).collect(),
             ret_ty: strip_spans_type(&d.ret_ty),
             effects: d.effects.clone(),
@@ -231,6 +234,12 @@ fn strip_spans_type(ty: &TypeExpr) -> TypeExpr {
         TypeKind::Bool => TypeKind::Bool,
         TypeKind::Nat => TypeKind::Nat,
         TypeKind::Int => TypeKind::Int,
+        TypeKind::Float => TypeKind::Float,
+        TypeKind::U8 => TypeKind::U8,
+        TypeKind::U32 => TypeKind::U32,
+        TypeKind::U64 => TypeKind::U64,
+        TypeKind::I64 => TypeKind::I64,
+        TypeKind::Usize => TypeKind::Usize,
         TypeKind::String => TypeKind::String,
         TypeKind::View => TypeKind::View,
         TypeKind::Cap(eff) => TypeKind::Cap(eff.clone()),
@@ -489,6 +498,7 @@ fn strip_spans_expr(expr: &Expr) -> Expr {
     match expr {
         Expr::Unit(_) => Expr::Unit(ZERO_SPAN),
         Expr::Int(v, _) => Expr::Int(*v, ZERO_SPAN),
+        Expr::Float(s, _) => Expr::Float(s.clone(), ZERO_SPAN),
         Expr::Bool(b, _) => Expr::Bool(*b, ZERO_SPAN),
         Expr::Str(s, _) => Expr::Str(s.clone(), ZERO_SPAN),
         Expr::Var(s, _) => Expr::Var(s.clone(), ZERO_SPAN),
@@ -661,6 +671,9 @@ pub fn extract_direct_deps(item: &Item) -> Vec<String> {
             for f in &d.fields {
                 collect_deps_type(&f.ty, &mut deps);
             }
+            for tp in &d.type_params {
+                deps.remove(tp);
+            }
         }
         Item::Enum(d) => {
             for v in &d.variants {
@@ -670,6 +683,9 @@ pub fn extract_direct_deps(item: &Item) -> Vec<String> {
                 if let Some(ref_expr) = &v.refinement {
                     collect_deps_expr(ref_expr, &mut deps);
                 }
+            }
+            for tp in &d.type_params {
+                deps.remove(tp);
             }
         }
         Item::ExternFn(d) => {
@@ -690,6 +706,9 @@ pub fn extract_direct_deps(item: &Item) -> Vec<String> {
             }
             collect_deps_type(&d.ret_ty, &mut deps);
             collect_deps_block(&d.body, &mut deps);
+            for tp in &d.type_params {
+                deps.remove(tp);
+            }
         }
         Item::Zoom(d) => {
             deps.insert(d.source_layer.clone());
@@ -721,6 +740,12 @@ fn collect_deps_type(ty: &TypeExpr, out: &mut BTreeSet<String>) {
         | TypeKind::Bool
         | TypeKind::Nat
         | TypeKind::Int
+        | TypeKind::Float
+        | TypeKind::U8
+        | TypeKind::U32
+        | TypeKind::U64
+        | TypeKind::I64
+        | TypeKind::Usize
         | TypeKind::String
         | TypeKind::View => {}
         TypeKind::Cap(eff) => {
@@ -868,7 +893,11 @@ fn collect_deps_block(block: &Block, out: &mut BTreeSet<String>) {
 
 fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {}
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _) => {}
         Expr::Var(name, _) => {
             if let Some((prefix, _)) = name.split_once("::") {
                 out.insert(prefix.to_string());
@@ -1034,6 +1063,7 @@ fn collect_obs_expr(expr: &Expr, out: &mut Vec<ObsProbeMarker>) {
     match expr {
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _) => {}

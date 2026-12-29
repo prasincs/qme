@@ -9,6 +9,7 @@ use crate::lang::ast::Span;
 pub enum TokenKind {
     Ident(String),
     Int(i128),
+    FloatLit(String),
     StrLit(String),
     // Punctuation & Operators
     LParen,
@@ -235,11 +236,11 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
             continue;
         }
 
-        // Integer literal (supports `0x...` hex and `_` digit separators, parsed as `i128`)
+        // Integer or IEEE-754 Float literal (supports `0x...` hex, `_` digit separators,
+        // fractional digits `3.14`, and scientific notation `1.0e-9`, `4.84143144246472090e+00`)
         if b.is_ascii_digit() {
             let start = i;
-            let val = if b == b'0' && i + 1 < len && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
-            {
+            if b == b'0' && i + 1 < len && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
                 i += 2;
                 col += 2;
                 let hex_start = i;
@@ -248,25 +249,71 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
                     col += 1;
                 }
                 let cleaned: String = source[hex_start..i].chars().filter(|&c| c != '_').collect();
-                i128::from_str_radix(&cleaned, 16).map_err(|_| LexError {
+                let val = i128::from_str_radix(&cleaned, 16).map_err(|_| LexError {
                     message: format!("invalid hex literal `{}`", &source[start..i]),
                     span,
-                })?
-            } else {
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Int(val),
+                    span,
+                });
+                continue;
+            }
+
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+                col += 1;
+            }
+
+            let mut is_float = false;
+            // Fractional part `.digits` (must be followed by an ASCII digit so `0..10` and `0.foo` stay intact)
+            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                col += 1;
                 while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                     col += 1;
                 }
-                let cleaned: String = source[start..i].chars().filter(|&c| c != '_').collect();
-                cleaned.parse::<i128>().map_err(|_| LexError {
+            }
+            // Optional scientific exponent `(e|E)[+|-]?digits`
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut exp_pos = i + 1;
+                if exp_pos < len && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+                    exp_pos += 1;
+                }
+                if exp_pos < len && bytes[exp_pos].is_ascii_digit() {
+                    is_float = true;
+                    let delta = exp_pos - i;
+                    i = exp_pos;
+                    col += delta;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                        col += 1;
+                    }
+                }
+            }
+
+            let cleaned: String = source[start..i].chars().filter(|&c| c != '_').collect();
+            if is_float {
+                cleaned.parse::<f64>().map_err(|_| LexError {
+                    message: format!("invalid float literal `{}`", &source[start..i]),
+                    span,
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::FloatLit(cleaned),
+                    span,
+                });
+            } else {
+                let val = cleaned.parse::<i128>().map_err(|_| LexError {
                     message: format!("invalid integer literal `{}`", &source[start..i]),
                     span,
-                })?
-            };
-            tokens.push(Token {
-                kind: TokenKind::Int(val),
-                span,
-            });
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Int(val),
+                    span,
+                });
+            }
             continue;
         }
 

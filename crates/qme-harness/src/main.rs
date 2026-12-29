@@ -11,6 +11,7 @@
 //! - `gate2` (M1 Lean 4 + leanexport + binary-verified doppio runner)
 //! - `gate3 [--record-jsonl <path>] [--label <name>] [--decision KEEP|DISCARD] [--scorecard <path>]`
 //!   (M3 real fail-closed systems, incremental compiler, & Semantic Zoom benchmark runner)
+//! - `wasm-bench [--json]` (M4 real `wasm32-unknown-unknown` binary size & `0 B` Grade-0 Wasm runner)
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +26,7 @@ use qme_harness::mcp::run_mcp_stdio_server;
 use qme_harness::playground::{
     CheckOptions, CompileOptions, run_check_file, run_compile_file, run_repl, run_suite,
 };
+use qme_harness::wasm_bench::{WasmBenchOptions, run_wasm_bench_cli};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +61,7 @@ fn print_help() {
     println!("  qme-harness gate2                   Run Gate 2 Lean 4 build, axiom audit, leanexport, & pinned doppio");
     println!("  qme-harness gate3 [--record-jsonl <path>] [--label <name>] [--decision KEEP|DISCARD] [--scorecard <path>]");
     println!("                                      Run Gate 3 systems, incremental-latency, & Semantic Zoom benchmarks");
+    println!("  qme-harness wasm-bench [--json]     Run M4 real `wasm32-unknown-unknown` binary size & `0 B` Grade-0 Wasm bench");
 }
 
 fn main() -> ExitCode {
@@ -356,6 +359,19 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        "wasm-bench" => {
+            let mut opts = WasmBenchOptions::default();
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => opts.json_only = true,
+                    other => {
+                        eprintln!("qme-harness error: unknown flag `{other}` for `wasm-bench`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            ExitCode::from(run_wasm_bench_cli(&repo_root, &opts))
         }
         other => {
             eprintln!("qme-harness error: unknown subcommand `{other}`");

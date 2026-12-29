@@ -313,3 +313,24 @@ Status legend:
   2. Trigger to reverse: when Core-QME enters M4 (multi-file modules, real `<T>` generics, fixed-width primitives, and Cranelift dev-JIT), freeze a Stage C `challenge_m3.ndjson` manifest covering all `57+` theorems via an approved `/plan`.
 - **Backtrack / Migration Path:**
   - `gate3.rs`, `proofs/SemanticZoom/`, `bench/results.jsonl`, and `artifacts/viz/` are purely additive; every threshold remains governed solely by frozen `benchmarks/frozen/benchmark_targets.toml`.
+
+---
+
+## ADR-023: Milestone M4 Wave 1 — IEEE-754 `Float`, Fixed-Width Integers, Parametric `<T>` Generics, Cross-Module 2-Tier Salsa Cutoff, & `wasm32` Size Benchmarks
+- **Decision ID & Status:** `ADR-023` — **Accepted (M4 Wave 1 Complete & Independently Verified; 0 Defects)**
+- **Context & Tradeoff:** Closed three major gaps separating Core-QME from `anomalyco/blood-benchmarks` (`clbg-kernels`, `compile-scale`, and `benches/wasm`) while keeping `specs/SHA256SUMS` (`7/7 OK`) untouched and `#![forbid(unsafe_code)]` intact across all 6 crates:
+  1. **`Float` (`f64`), Fixed-Width Integers (`U8`/`U32`/`U64`/`I64`/`Usize`), & Real Parametric Generics `<T>` (`crates/qme-core/`):**
+     - Replaced `skip_optional_generic_params` with real `parse_optional_type_params`, populating `type_params` on `StructDecl`/`EnumDecl`/`FnDecl`, type-parameter unification & substitution in `checker.rs`, and real Rust generic lowering in `codegen_rust.rs`.
+     - Added IEEE-754 `Float` literals & builtins (`sqrt_f64`, `abs_f64`, `int_to_float`, `float_to_int`, `print_float`), strict `Int`/`Float` and cross-width `E-Type-Mismatch` checks, `E-CT-VarTimeOp` banning `Float` in `secret` contexts, and strict exclusion of `Float` from exact integer `qme-smt` LIA lowering.
+     - Verified exact CLBG `f64` parity in `examples/clbg_nbody.qme` (`-0.169075164 -> -0.169087605`, `0.933x` vs. Rust at `500k` steps) and `examples/clbg_spectral_norm.qme` (`1.274224153` at `N=5500`, `0.970x` vs. Rust at `N=500`), plus `examples/generic_collections.qme` (`Pair<A, B>`, `Maybe<T>`).
+  2. **Cross-Module Import Graph & 2-Tier Signature/Body Early Cutoff (`crates/qme-salsa/`):**
+     - Added `// use <mod>` / `// import <mod>` dependency resolution and canonical SHA-256 `ModuleInterface` signature tables (`SignatureInput`) strictly excluding function bodies and spans.
+     - On a realistic **500-module × 2,000-LOC = 1,000,000 LOC** (`100,000` fns) workspace (`crates/qme-salsa/tests/cross_module_compile_scale.rs`), body edits in leaf/mid modules take **`17.42 / 17.53 ms`** with **`0` downstream invalidations**, while signature breaks in mid-chain `mod_250` recheck only `2` modules in **`19.02 ms`** and immediately emit cross-module mismatch diagnostics (`0.162 ms` warm no-op).
+  3. **Real `wasm32-unknown-unknown` Size & `0 B` Grade-0 Verification (`crates/qme-harness/src/wasm_bench.rs`):**
+     - Added `qme-harness wasm-bench` compiling 6 real `.qme` workloads individually and combined (`-C opt-level=z -C lto=fat -C panic=abort -C strip=symbols`) vs. faithful hand-written safe Rust baselines (`combined_6_workloads`: `43,088 B` raw / `1.040x`, `16,634 B` `gzip -9` / `1.007x` vs. Rust `16,513 B`), and proved **`0 B` raw & gzip `.wasm` diff + identical `.wasm` SHA-256** with vs. without `obs { #probe(...); }` on `async_channel_l3 (L0)` (`23` erased) and `fe25519_mul`.
+- **Assumptions / Backtrack Triggers:**
+  1. Using `// use <module_path>` comment headers keeps 100% syntax compatibility with existing `.qme` programs and frozen Stage A/B grammar until a Stage C `use` keyword grammar extension is approved.
+  2. Trigger to reverse: M4 Wave 2 will address Roast #2's core compiler/soundness findings—closing the `Nat`/`Int` ex-falso & fail-open SMT holes in `checker.rs`, compiling real `perform`/`provide`/abort-only `defer` in `codegen_rust.rs` (replacing Gate 3's synthetic 1-shot microbench), making `modL0`/`modL1`/`modL2` distinct in `FairLiveness.lean`, and adding `std.io`/`Bytes` + Cranelift dev-JIT.
+- **Backtrack / Migration Path:**
+  - All M4 Wave 1 additions (`wasm_bench.rs`, `SignatureInput`, `Float`/fixed-width types, `type_params`) are strictly additive and backwards-compatible with all 60 `.qme` examples and adversarial tests.
+

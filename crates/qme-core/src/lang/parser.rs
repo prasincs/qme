@@ -177,7 +177,7 @@ impl Parser {
     fn parse_struct_decl(&mut self) -> Result<StructDecl, ParseError> {
         let span = self.expect_kw("struct")?;
         let (name, _) = self.expect_ident()?;
-        self.skip_optional_generic_params()?;
+        let type_params = self.parse_optional_type_params()?;
         self.expect(TokenKind::LBrace)?;
         let mut fields = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
@@ -195,13 +195,18 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok(StructDecl { name, fields, span })
+        Ok(StructDecl {
+            name,
+            type_params,
+            fields,
+            span,
+        })
     }
 
     fn parse_enum_decl(&mut self) -> Result<EnumDecl, ParseError> {
         let span = self.expect_kw("enum")?;
         let (name, _) = self.expect_ident()?;
-        self.skip_optional_generic_params()?;
+        let type_params = self.parse_optional_type_params()?;
         self.expect(TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
@@ -246,6 +251,7 @@ impl Parser {
         self.expect(TokenKind::RBrace)?;
         Ok(EnumDecl {
             name,
+            type_params,
             variants,
             span,
         })
@@ -301,7 +307,7 @@ impl Parser {
         let span = self.expect_kw("spec")?;
         let (name, _) = self.expect_ident()?;
         // Optional generic parameters `<T, cap: Nat>`
-        self.skip_optional_generic_params()?;
+        let _ = self.parse_optional_type_params()?;
         self.expect(TokenKind::LBrace)?;
         let mut predicates = Vec::new();
         let mut invariants = Vec::new();
@@ -371,7 +377,7 @@ impl Parser {
         let span = self.expect_kw("extern")?;
         self.expect_kw("fn")?;
         let (name, _) = self.expect_ident()?;
-        self.skip_optional_generic_params()?;
+        let _ = self.parse_optional_type_params()?;
         let params = self.parse_param_list()?;
         let ret_ty = if self.eat(&TokenKind::Arrow) {
             self.parse_type()?
@@ -393,7 +399,7 @@ impl Parser {
         let is_comptime = self.eat_kw("comptime");
         let span = self.expect_kw("fn")?;
         let (name, _) = self.expect_ident()?;
-        self.skip_optional_generic_params()?;
+        let type_params = self.parse_optional_type_params()?;
         let params = self.parse_param_list()?;
         let ret_ty = if self.eat(&TokenKind::Arrow) {
             self.parse_type()?
@@ -405,6 +411,7 @@ impl Parser {
         Ok(FnDecl {
             is_comptime,
             name,
+            type_params,
             params,
             ret_ty,
             effects,
@@ -659,19 +666,55 @@ impl Parser {
         }
     }
 
-    fn skip_optional_generic_params(&mut self) -> Result<(), ParseError> {
+    fn parse_optional_type_params(&mut self) -> Result<Vec<String>, ParseError> {
         if !self.eat(&TokenKind::Lt) {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let mut depth = 1usize;
-        while depth > 0 && !self.at_eof() {
-            match self.bump().kind {
-                TokenKind::Lt => depth += 1,
-                TokenKind::Gt => depth -= 1,
-                _ => {}
+        let mut type_params = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::Gt | TokenKind::Eof) {
+            let (ident, _) = self.expect_ident()?;
+            // Filter out lowercase length-index params like `k`/`n` or value-typed `cap: Nat`
+            // so existing `Array<Int, k>` dependent index code stays 100% compatible.
+            let mut is_value_index = ident.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+            if self.eat(&TokenKind::Colon) {
+                if let TokenKind::Ident(bound_ty) = &self.peek().kind
+                    && matches!(
+                        bound_ty.as_str(),
+                        "Nat" | "Int" | "U8" | "U32" | "U64" | "I64" | "Usize" | "Bool" | "Float"
+                    )
+                {
+                    is_value_index = true;
+                }
+                let mut depth = 0usize;
+                while !self.at_eof() {
+                    match self.peek().kind {
+                        TokenKind::Lt => {
+                            depth += 1;
+                            self.bump();
+                        }
+                        TokenKind::Gt => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                            self.bump();
+                        }
+                        TokenKind::Comma if depth == 0 => break,
+                        _ => {
+                            self.bump();
+                        }
+                    }
+                }
+            }
+            if !is_value_index {
+                type_params.push(ident);
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
             }
         }
-        Ok(())
+        self.expect(TokenKind::Gt)?;
+        Ok(type_params)
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
@@ -949,6 +992,12 @@ impl Parser {
             "Bool" => TypeKind::Bool,
             "Nat" => TypeKind::Nat,
             "Int" => TypeKind::Int,
+            "Float" => TypeKind::Float,
+            "U8" => TypeKind::U8,
+            "U32" => TypeKind::U32,
+            "U64" => TypeKind::U64,
+            "I64" => TypeKind::I64,
+            "Usize" => TypeKind::Usize,
             "String" => TypeKind::String,
             "View" => TypeKind::View,
             "Cap" => {
@@ -1812,6 +1861,10 @@ impl Parser {
                 kind: TokenKind::Int(n),
                 span,
             } => Ok(Expr::Int(n, span)),
+            Token {
+                kind: TokenKind::FloatLit(s),
+                span,
+            } => Ok(Expr::Float(s, span)),
             Token {
                 kind: TokenKind::StrLit(s),
                 span,

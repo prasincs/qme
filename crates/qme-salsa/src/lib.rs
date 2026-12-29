@@ -12,12 +12,13 @@ pub mod infotree;
 
 pub use engine::{
     Db, DefinitionInput, ParsedDefEntry, ParsedModuleIndex, QmeSalsaDb, QueryExecutionStats,
-    SalsaEngineDb, SourceModule, TransitiveFingerprint, build_definition_info_tree,
-    check_definition, definition_transitive_fingerprint, parse_module_index,
+    SalsaEngineDb, SignatureInput, SourceModule, TransitiveFingerprint, build_definition_info_tree,
+    check_definition, definition_transitive_fingerprint, parse_module_imports, parse_module_index,
 };
 pub use infotree::{
     BindingModeInfo, DebugZoomL0, DebugZoomL1, DebugZoomL2, DebugZoomProjection, DefCheckSummary,
-    DefInfoTree, DefKey, DefKind, ModuleInfoTree, ObsProbeKind, ObsProbeMarker,
+    DefInfoTree, DefKey, DefKind, ExportedSignature, ModuleInfoTree, ModuleInterface, ObsProbeKind,
+    ObsProbeMarker, WorkspaceCheckSummary,
 };
 
 use qme_core::modes::Mode;

@@ -40,10 +40,12 @@ pub enum Item {
     ZoomChain(ZoomChainDecl),
 }
 
-/// `struct Point { x: Int, y: Int }`
+/// `struct Point { x: Int, y: Int }` or `struct Pair<A, B> { first: A, second: B }`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructDecl {
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub fields: Vec<StructField>,
     pub span: Span,
 }
@@ -55,10 +57,12 @@ pub struct StructField {
     pub span: Span,
 }
 
-/// `enum RBTree { Leaf, Node(Int, RBTree, Int, RBTree) }`
+/// `enum RBTree { Leaf, Node(Int, RBTree, Int, RBTree) }` or `enum Maybe<T> { Nothing, Just(T) }`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumDecl {
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub variants: Vec<EnumVariant>,
     pub span: Span,
 }
@@ -127,11 +131,13 @@ pub struct ExternFnDecl {
     pub span: Span,
 }
 
-/// `[comptime] fn name(params) -> RetTy ! (Eff1 + Eff2) { body }`
+/// `[comptime] fn name<T>(params) -> RetTy ! (Eff1 + Eff2) { body }`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnDecl {
     pub is_comptime: bool,
     pub name: String,
+    #[serde(default)]
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub effects: Vec<String>,
@@ -185,6 +191,60 @@ impl TypeExpr {
             mode: Mode::global_shared(),
             is_secret: false,
             kind: TypeKind::Nat,
+        }
+    }
+
+    pub fn float() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Float,
+        }
+    }
+
+    pub fn u8_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::U8,
+        }
+    }
+
+    pub fn u32_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::U32,
+        }
+    }
+
+    pub fn u64_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::U64,
+        }
+    }
+
+    pub fn i64_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::I64,
+        }
+    }
+
+    pub fn usize_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Usize,
         }
     }
 
@@ -250,6 +310,19 @@ impl TypeExpr {
         }
     }
 
+    pub fn named_with_args(name: impl Into<String>, type_args: Vec<TypeExpr>) -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Named {
+                name: name.into(),
+                type_args,
+                value_indices: Vec::new(),
+            },
+        }
+    }
+
     pub fn is_view(&self) -> bool {
         matches!(self.kind, TypeKind::View)
     }
@@ -268,6 +341,12 @@ pub enum TypeKind {
     Bool,
     Nat,
     Int,
+    Float,
+    U8,
+    U32,
+    U64,
+    I64,
+    Usize,
     String,
     View,
     Cap(String),
@@ -637,6 +716,7 @@ pub struct MatchArm {
 pub enum Expr {
     Unit(Span),
     Int(i128, Span),
+    Float(String, Span),
     Bool(bool, Span),
     Str(String, Span),
     Var(String, Span),
@@ -758,6 +838,7 @@ impl Expr {
         match self {
             Self::Unit(s)
             | Self::Int(_, s)
+            | Self::Float(_, s)
             | Self::Bool(_, s)
             | Self::Str(_, s)
             | Self::Var(_, s)
@@ -804,6 +885,7 @@ impl fmt::Display for Expr {
         match self {
             Self::Unit(_) => write!(f, "()"),
             Self::Int(n, _) => write!(f, "{n}"),
+            Self::Float(s, _) => write!(f, "{s}"),
             Self::Bool(b, _) => write!(f, "{b}"),
             Self::Str(s, _) => write!(f, "{s:?}"),
             Self::Var(v, _) => write!(f, "{v}"),

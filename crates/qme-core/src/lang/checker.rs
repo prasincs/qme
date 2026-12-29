@@ -117,6 +117,7 @@ pub fn check_program(program: &Program) -> CheckReport {
                 checker.fn_sigs.insert(
                     ef.name.clone(),
                     FnSig {
+                        type_params: Vec::new(),
                         params: ef.params.iter().map(|p| p.ty.clone()).collect(),
                         ret_ty: ef.ret_ty.clone(),
                         effects: ef.effects.clone(),
@@ -131,6 +132,7 @@ pub fn check_program(program: &Program) -> CheckReport {
                 checker.fn_sigs.insert(
                     func.name.clone(),
                     FnSig {
+                        type_params: func.type_params.clone(),
                         params: func.params.iter().map(|p| p.ty.clone()).collect(),
                         ret_ty: func.ret_ty.clone(),
                         effects: func.effects.clone(),
@@ -183,6 +185,7 @@ pub fn check_program(program: &Program) -> CheckReport {
 
 #[derive(Debug, Clone)]
 struct FnSig {
+    type_params: Vec<String>,
     params: Vec<TypeExpr>,
     ret_ty: TypeExpr,
     #[allow(dead_code)]
@@ -202,6 +205,7 @@ struct FnZoomMeta {
 #[derive(Debug, Clone, Default)]
 struct SmtFactEnv {
     nat_vars: BTreeSet<String>,
+    float_vars: BTreeSet<String>,
     atoms: Vec<ArithAtom>,
     var_init: BTreeMap<String, LinearExpr>,
 }
@@ -217,6 +221,14 @@ impl SmtFactEnv {
         }
         out.extend(self.atoms.iter().cloned());
         out
+    }
+
+    fn mentions_float(&self, lin: &LinearExpr) -> bool {
+        lin.coeffs.keys().any(|k| self.float_vars.contains(k))
+    }
+
+    fn atom_mentions_float(&self, atom: &ArithAtom) -> bool {
+        self.mentions_float(&atom.lhs) || self.mentions_float(&atom.rhs)
     }
 
     fn invalidate_var(&mut self, name: &str) {
@@ -332,6 +344,16 @@ impl Checker {
             }
             self.check_type_expr(&p.ty, &env, p.span);
             let param_secret = p.is_secret || p.ty.is_secret;
+            if param_secret && is_float_ty(&p.ty) {
+                self.emit(
+                    "E-CT-VarTimeOp",
+                    format!(
+                        "parameter `{}` cannot combine `secret` with IEEE-754 `Float` (variable-time floating-point timing side-channel; ADR-019)",
+                        p.name
+                    ),
+                    p.span,
+                );
+            }
             env.insert(
                 p.name.clone(),
                 Binding {
@@ -549,6 +571,16 @@ impl Checker {
                 Universe::Exec
             };
             let param_secret = p.is_secret || p.ty.is_secret;
+            if param_secret && is_float_ty(&p.ty) {
+                self.emit(
+                    "E-CT-VarTimeOp",
+                    format!(
+                        "parameter `{}` cannot combine `secret` with IEEE-754 `Float` (variable-time floating-point timing side-channel; ADR-019)",
+                        p.name
+                    ),
+                    p.span,
+                );
+            }
             record_type_smt_facts(&p.name, &p.ty, &mut smt_facts);
             let binding = Binding {
                 name: p.name.clone(),
@@ -761,16 +793,32 @@ impl Checker {
                     let eff_secret = declared_secret || val_info.is_secret;
                     let resolved_ty = ty.clone().or(val_info.ty);
 
-                    smt_facts.invalidate_var(name);
-                    if let Some(ref rt) = resolved_ty {
-                        record_type_smt_facts(name, rt, smt_facts);
+                    if eff_secret && resolved_ty.as_ref().is_some_and(is_float_ty) {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            format!(
+                                "binding `{name}` cannot combine `secret` with IEEE-754 `Float` (variable-time floating-point timing side-channel; ADR-019)"
+                            ),
+                            *span,
+                        );
                     }
-                    if name != "_"
-                        && let Some(lin) = lower_linear_expr(value)
-                    {
-                        // Even for `let mut`, record initial value until mutated or loop-widened.
-                        let _ = mutable;
-                        smt_facts.var_init.insert(name.clone(), lin);
+
+                    smt_facts.invalidate_var(name);
+                    if resolved_ty.as_ref().is_some_and(is_float_ty) {
+                        smt_facts.float_vars.insert(name.clone());
+                    } else {
+                        smt_facts.float_vars.remove(name);
+                        if let Some(ref rt) = resolved_ty {
+                            record_type_smt_facts(name, rt, smt_facts);
+                        }
+                        if name != "_"
+                            && let Some(lin) = lower_linear_expr(value)
+                            && !smt_facts.mentions_float(&lin)
+                        {
+                            // Even for `let mut`, record initial value until mutated or loop-widened.
+                            let _ = mutable;
+                            smt_facts.var_init.insert(name.clone(), lin);
+                        }
                     }
 
                     let binding = Binding {
@@ -953,8 +1001,10 @@ impl Checker {
                         );
                     }
                     smt_facts.invalidate_var(name);
-                    if let Some(lin) = lower_linear_expr(value)
+                    if !smt_facts.float_vars.contains(name)
+                        && let Some(lin) = lower_linear_expr(value)
                         && !lin.coeffs.contains_key(name)
+                        && !smt_facts.mentions_float(&lin)
                     {
                         smt_facts.var_init.insert(name.clone(), lin);
                     }
@@ -1403,7 +1453,12 @@ impl Checker {
                     }
                     let mut then_env = env.clone();
                     let mut then_smt = smt_facts.clone();
+                    let float_vars_snap = then_smt.float_vars.clone();
                     extract_linear_conjuncts(cond, &mut then_smt.atoms);
+                    then_smt.atoms.retain(|a| {
+                        !a.lhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
+                            && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
+                    });
                     let assigned_then = collect_assigned_vars_block(then_block);
                     let _ = self.check_block(
                         then_block,
@@ -1420,7 +1475,9 @@ impl Checker {
                     if let Some(eb) = else_block {
                         let mut else_env = env.clone();
                         let mut else_smt = smt_facts.clone();
-                        if let Some(neg_atom) = negate_linear_atom(cond) {
+                        if let Some(neg_atom) = negate_linear_atom(cond)
+                            && !else_smt.atom_mentions_float(&neg_atom)
+                        {
                             else_smt.atoms.push(neg_atom);
                         }
                         let assigned_else = collect_assigned_vars_block(eb);
@@ -1545,6 +1602,7 @@ impl Checker {
         match expr {
             Expr::Unit(_) => ExprInfo::pure_exec_ty(TypeExpr::unit()),
             Expr::Int(_, _) => ExprInfo::pure_exec_ty(TypeExpr::int()),
+            Expr::Float(_, _) => ExprInfo::pure_exec_ty(TypeExpr::float()),
             Expr::Bool(_, _) => ExprInfo::pure_exec_ty(TypeExpr::bool_ty()),
             Expr::Str(_, _) => ExprInfo::pure_exec_ty(TypeExpr::string()),
             Expr::Var(name, span) => {
@@ -1621,6 +1679,8 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
+                let l_is_float = l.ty.as_ref().is_some_and(is_float_ty);
+                let r_is_float = r.ty.as_ref().is_some_and(is_float_ty);
                 if ctx_universe == Universe::Exec {
                     for (side, u) in [("lhs", l.universe), ("rhs", r.universe)] {
                         if let Err(err) = check_universe_flow(u, Universe::Exec, side) {
@@ -1635,14 +1695,78 @@ impl Checker {
                             ),
                             *span,
                         );
+                    } else if (l_is_float || r_is_float) && (l.is_secret || r.is_secret) {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            format!(
+                                "IEEE-754 `Float` operator `{op}` cannot be applied to a `secret` operand (floating-point timing side-channel; ADR-019)"
+                            ),
+                            *span,
+                        );
                     }
                 }
                 let result_ty = match op {
-                    BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Rem
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        if l_is_float || r_is_float {
+                            if let Some(lt) = l.ty.as_ref()
+                                && !is_float_ty(lt)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "operator `{op}` cannot mix `{}` with `Float` (use explicit `int_to_float(x)` or `float_to_int(x)`)",
+                                        format_type_expr(lt)
+                                    ),
+                                    *span,
+                                );
+                            }
+                            if let Some(rt) = r.ty.as_ref()
+                                && !is_float_ty(rt)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "operator `{op}` cannot mix `Float` with `{}` (use explicit `int_to_float(x)` or `float_to_int(x)`)",
+                                        format_type_expr(rt)
+                                    ),
+                                    *span,
+                                );
+                            }
+                            Some(TypeExpr::float())
+                        } else {
+                            for (side, ty_opt) in [("lhs", l.ty.as_ref()), ("rhs", r.ty.as_ref())] {
+                                if let Some(ty) = ty_opt
+                                    && !is_int_family(ty)
+                                {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "operator `{op}` expects `Int`/`Nat` or `Float` on {side}, found `{}`",
+                                            format_type_expr(ty)
+                                        ),
+                                        *span,
+                                    );
+                                }
+                            }
+                            if let (Some(lt), Some(rt)) = (l.ty.as_ref(), r.ty.as_ref())
+                                && is_int_family(lt)
+                                && is_int_family(rt)
+                                && !self.types_compatible(lt, rt)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "operator `{op}` cannot mix `{}` with `{}`",
+                                        format_type_expr(lt),
+                                        format_type_expr(rt)
+                                    ),
+                                    *span,
+                                );
+                            }
+                            Some(merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref()))
+                        }
+                    }
+                    BinOp::Rem
                     | BinOp::BitAnd
                     | BinOp::BitOr
                     | BinOp::BitXor
@@ -1655,28 +1779,55 @@ impl Checker {
                                 self.emit(
                                     "E-Type-Mismatch",
                                     format!(
-                                        "operator `{op}` expects `Int`/`Nat` on {side}, found `{}`",
+                                        "operator `{op}` expects integer type on {side}, found `{}`",
                                         format_type_expr(ty)
                                     ),
                                     *span,
                                 );
                             }
                         }
-                        Some(TypeExpr::int())
+                        Some(merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref()))
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        for (side, ty_opt) in [("lhs", l.ty.as_ref()), ("rhs", r.ty.as_ref())] {
-                            if let Some(ty) = ty_opt
-                                && !is_int_family(ty)
+                        if l_is_float || r_is_float {
+                            if let Some(lt) = l.ty.as_ref()
+                                && !is_float_ty(lt)
                             {
                                 self.emit(
                                     "E-Type-Mismatch",
                                     format!(
-                                        "comparison `{op}` expects `Int`/`Nat` on {side}, found `{}`",
-                                        format_type_expr(ty)
+                                        "comparison `{op}` cannot mix `{}` with `Float` (use explicit `int_to_float(x)`)",
+                                        format_type_expr(lt)
                                     ),
                                     *span,
                                 );
+                            }
+                            if let Some(rt) = r.ty.as_ref()
+                                && !is_float_ty(rt)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "comparison `{op}` cannot mix `Float` with `{}` (use explicit `int_to_float(x)`)",
+                                        format_type_expr(rt)
+                                    ),
+                                    *span,
+                                );
+                            }
+                        } else {
+                            for (side, ty_opt) in [("lhs", l.ty.as_ref()), ("rhs", r.ty.as_ref())] {
+                                if let Some(ty) = ty_opt
+                                    && !is_int_family(ty)
+                                {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "comparison `{op}` expects integer or `Float` on {side}, found `{}`",
+                                            format_type_expr(ty)
+                                        ),
+                                        *span,
+                                    );
+                                }
                             }
                         }
                         Some(TypeExpr::bool_ty())
@@ -1733,10 +1884,20 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
-                if ctx_universe == Universe::Exec
-                    && let Err(err) = check_universe_flow(info.universe, Universe::Exec, "unary op")
-                {
-                    self.emit("E-Obs0-Isolation", err.to_string(), *span);
+                if ctx_universe == Universe::Exec {
+                    if let Err(err) = check_universe_flow(info.universe, Universe::Exec, "unary op")
+                    {
+                        self.emit("E-Obs0-Isolation", err.to_string(), *span);
+                    }
+                    if info.is_secret && info.ty.as_ref().is_some_and(is_float_ty) {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            format!(
+                                "IEEE-754 `Float` unary `{op}` cannot be applied to a `secret` operand (floating-point timing side-channel; ADR-019)"
+                            ),
+                            *span,
+                        );
+                    }
                 }
                 let result_ty = match op {
                     UnOp::Not => {
@@ -1755,19 +1916,25 @@ impl Checker {
                         Some(TypeExpr::bool_ty())
                     }
                     UnOp::Neg => {
-                        if let Some(ref ty) = info.ty
-                            && !is_int_family(ty)
-                        {
-                            self.emit(
-                                "E-Type-Mismatch",
-                                format!(
-                                    "unary `-` expects `Int`/`Nat`, found `{}`",
-                                    format_type_expr(ty)
-                                ),
-                                *span,
-                            );
+                        if let Some(ref ty) = info.ty {
+                            if is_float_ty(ty) {
+                                Some(TypeExpr::float())
+                            } else if is_int_family(ty) {
+                                Some(merge_int_result_ty(Some(ty), None))
+                            } else {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "unary `-` expects integer or `Float`, found `{}`",
+                                        format_type_expr(ty)
+                                    ),
+                                    *span,
+                                );
+                                Some(TypeExpr::int())
+                            }
+                        } else {
+                            Some(TypeExpr::int())
                         }
-                        Some(TypeExpr::int())
                     }
                 };
                 ExprInfo {
@@ -2335,6 +2502,11 @@ impl Checker {
                 let mut joined_locality = Locality::Global;
                 let mut joined_universe = ctx_universe;
                 let mut any_secret = false;
+                let tp_set: BTreeSet<String> = struct_decl
+                    .as_ref()
+                    .map(|d| d.type_params.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
                 for (fname, fexpr) in fields {
                     if ctx_universe == Universe::Exec
                         && let Expr::Var(vname, vspan) = fexpr
@@ -2364,13 +2536,14 @@ impl Checker {
                     if let Some(ref decl) = struct_decl
                         && let Some(sf) = decl.fields.iter().find(|f| f.name == *fname)
                         && let Some(ref actual) = info.ty
-                        && !self.types_compatible(&sf.ty, actual)
+                        && !self.unify_type_params(&sf.ty, actual, &tp_set, &mut subst)
                     {
+                        let expected_shown = subst_type(&sf.ty, &subst);
                         self.emit(
                             "E-Type-Mismatch",
                             format!(
                                 "field `{fname}` of struct `{name}` expects `{}`, found `{}`",
-                                format_type_expr(&sf.ty),
+                                format_type_expr(&expected_shown),
                                 format_type_expr(actual)
                             ),
                             fexpr.span(),
@@ -2393,8 +2566,21 @@ impl Checker {
                         joined_universe = Universe::Obs0;
                     }
                 }
+                let resolved_args: Vec<TypeExpr> = struct_decl
+                    .as_ref()
+                    .map(|d| {
+                        if d.type_params.iter().all(|tp| subst.contains_key(tp)) {
+                            d.type_params
+                                .iter()
+                                .filter_map(|tp| subst.get(tp).cloned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
                 ExprInfo {
-                    ty: Some(TypeExpr::named(name)),
+                    ty: Some(TypeExpr::named_with_args(name, resolved_args)),
                     universe: joined_universe,
                     mode: Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality),
                     cap_effect: None,
@@ -3184,11 +3370,135 @@ impl Checker {
                 }
                 return (Some(TypeExpr::unit()), Mode::global_shared());
             }
+            "sqrt_f64" | "abs_f64" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `{callee}` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    if ctx_universe == Universe::Exec && arg_infos[0].is_secret {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            format!(
+                                "IEEE-754 `Float` builtin `{callee}` cannot operate on a `secret` operand (ADR-019)"
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                    if let Some(ref ty) = arg_infos[0].ty
+                        && !is_float_ty(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `{callee}` expects `Float`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                }
+                return (Some(TypeExpr::float()), Mode::global_shared());
+            }
+            "int_to_float" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!(
+                            "builtin `int_to_float` expects 1 arg(s), got {}",
+                            args.len()
+                        ),
+                        span,
+                    );
+                } else {
+                    if ctx_universe == Universe::Exec && arg_infos[0].is_secret {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            "builtin `int_to_float` cannot convert a `secret` value to IEEE-754 `Float` (ADR-019)",
+                            args[0].span(),
+                        );
+                    }
+                    if let Some(ref ty) = arg_infos[0].ty
+                        && !is_int_family(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `int_to_float` expects integer type, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                }
+                return (Some(TypeExpr::float()), Mode::global_shared());
+            }
+            "float_to_int" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!(
+                            "builtin `float_to_int` expects 1 arg(s), got {}",
+                            args.len()
+                        ),
+                        span,
+                    );
+                } else {
+                    if ctx_universe == Universe::Exec && arg_infos[0].is_secret {
+                        self.emit(
+                            "E-CT-VarTimeOp",
+                            "builtin `float_to_int` cannot operate on a `secret` `Float` (ADR-019)",
+                            args[0].span(),
+                        );
+                    }
+                    if let Some(ref ty) = arg_infos[0].ty
+                        && !is_float_ty(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `float_to_int` expects `Float`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                }
+                return (Some(TypeExpr::int()), Mode::global_shared());
+            }
+            "print_float" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!(
+                            "builtin `print_float` expects 1 arg(s), got {}",
+                            args.len()
+                        ),
+                        span,
+                    );
+                } else if let Some(ref ty) = arg_infos[0].ty
+                    && !is_float_ty(ty)
+                {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "builtin `print_float` expects `Float`, found `{}`",
+                            format_type_expr(ty)
+                        ),
+                        args[0].span(),
+                    );
+                }
+                return (Some(TypeExpr::unit()), Mode::global_shared());
+            }
             _ => {}
         }
 
         // 2. Declared `fn`, `comptime fn`, or `extern fn`
         if let Some(sig) = self.fn_sigs.get(callee).cloned() {
+            let tp_set: BTreeSet<String> = sig.type_params.iter().cloned().collect();
+            let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
             if args.len() != sig.params.len() {
                 self.emit(
                     "E-Arity-Mismatch",
@@ -3202,24 +3512,39 @@ impl Checker {
             } else {
                 for (i, (param_ty, arg_info)) in sig.params.iter().zip(arg_infos.iter()).enumerate()
                 {
-                    if let Some(ref act_ty) = arg_info.ty
-                        && !self.types_compatible(param_ty, act_ty)
-                    {
-                        self.emit(
-                            "E-Type-Mismatch",
-                            format!(
-                                "call to `{callee}` arg {} expects `{}`, found `{}`",
-                                i + 1,
-                                format_type_expr(param_ty),
-                                format_type_expr(act_ty)
-                            ),
-                            args[i].span(),
-                        );
+                    if let Some(ref act_ty) = arg_info.ty {
+                        let ok = if tp_set.is_empty() {
+                            self.types_compatible(param_ty, act_ty)
+                        } else {
+                            self.unify_type_params(param_ty, act_ty, &tp_set, &mut subst)
+                        };
+                        if !ok {
+                            let expected_shown = if subst.is_empty() {
+                                param_ty.clone()
+                            } else {
+                                subst_type(param_ty, &subst)
+                            };
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "call to `{callee}` arg {} expects `{}`, found `{}`",
+                                    i + 1,
+                                    format_type_expr(&expected_shown),
+                                    format_type_expr(act_ty)
+                                ),
+                                args[i].span(),
+                            );
+                        }
                     }
                 }
             }
-            let ret_mode = sig.ret_ty.mode;
-            return (Some(sig.ret_ty), ret_mode);
+            let instantiated_ret = if subst.is_empty() {
+                sig.ret_ty
+            } else {
+                subst_type(&sig.ret_ty, &subst)
+            };
+            let ret_mode = instantiated_ret.mode;
+            return (Some(instantiated_ret), ret_mode);
         }
 
         // 3. Enum constructor `Enum::Variant(...)`
@@ -3227,6 +3552,8 @@ impl Checker {
             && let Some(edecl) = self.enums.get(enum_name).cloned()
         {
             if let Some(variant) = edecl.variants.iter().find(|v| v.name == variant_name) {
+                let tp_set: BTreeSet<String> = edecl.type_params.iter().cloned().collect();
+                let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
                 if args.len() != variant.fields.len() {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -3241,23 +3568,47 @@ impl Checker {
                     for (i, (fty, arg_info)) in
                         variant.fields.iter().zip(arg_infos.iter()).enumerate()
                     {
-                        if let Some(ref act_ty) = arg_info.ty
-                            && !self.types_compatible(fty, act_ty)
-                        {
-                            self.emit(
-                                "E-Type-Mismatch",
-                                format!(
-                                    "enum constructor `{callee}` field {} expects `{}`, found `{}`",
-                                    i + 1,
-                                    format_type_expr(fty),
-                                    format_type_expr(act_ty)
-                                ),
-                                args[i].span(),
-                            );
+                        if let Some(ref act_ty) = arg_info.ty {
+                            let ok = if tp_set.is_empty() {
+                                self.types_compatible(fty, act_ty)
+                            } else {
+                                self.unify_type_params(fty, act_ty, &tp_set, &mut subst)
+                            };
+                            if !ok {
+                                let expected_shown = if subst.is_empty() {
+                                    fty.clone()
+                                } else {
+                                    subst_type(fty, &subst)
+                                };
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "enum constructor `{callee}` field {} expects `{}`, found `{}`",
+                                        i + 1,
+                                        format_type_expr(&expected_shown),
+                                        format_type_expr(act_ty)
+                                    ),
+                                    args[i].span(),
+                                );
+                            }
                         }
                     }
                 }
-                return (Some(TypeExpr::named(enum_name)), Mode::global_shared());
+                let resolved_args: Vec<TypeExpr> = if !edecl.type_params.is_empty()
+                    && edecl.type_params.iter().all(|tp| subst.contains_key(tp))
+                {
+                    edecl
+                        .type_params
+                        .iter()
+                        .filter_map(|tp| subst.get(tp).cloned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return (
+                    Some(TypeExpr::named_with_args(enum_name, resolved_args)),
+                    Mode::global_shared(),
+                );
             } else {
                 self.emit(
                     "E-Unknown-Fn",
@@ -3336,16 +3687,102 @@ impl Checker {
 
     fn lookup_field_type(&self, base_ty: &TypeExpr, field: &str) -> Option<TypeExpr> {
         match &unwrap_refined(base_ty).kind {
-            TypeKind::Named { name, .. } => self
-                .structs
-                .get(name)
-                .and_then(|st| st.fields.iter().find(|f| f.name == field))
-                .map(|f| f.ty.clone()),
+            TypeKind::Named {
+                name, type_args, ..
+            } => self.structs.get(name).and_then(|st| {
+                let raw_ty = st.fields.iter().find(|f| f.name == field).map(|f| &f.ty)?;
+                if st.type_params.is_empty() || type_args.is_empty() {
+                    Some(raw_ty.clone())
+                } else {
+                    let subst: BTreeMap<String, TypeExpr> = st
+                        .type_params
+                        .iter()
+                        .zip(type_args.iter())
+                        .map(|(tp, arg)| (tp.clone(), arg.clone()))
+                        .collect();
+                    Some(subst_type(raw_ty, &subst))
+                }
+            }),
             TypeKind::Tuple(elems) => field
                 .parse::<usize>()
                 .ok()
                 .and_then(|idx| elems.get(idx).cloned()),
             _ => None,
+        }
+    }
+
+    fn unify_type_params(
+        &self,
+        pattern: &TypeExpr,
+        actual: &TypeExpr,
+        type_params: &BTreeSet<String>,
+        subst: &mut BTreeMap<String, TypeExpr>,
+    ) -> bool {
+        let p = unwrap_refined(pattern);
+        let a = unwrap_refined(actual);
+        if let TypeKind::Named {
+            name, type_args, ..
+        } = &p.kind
+            && type_args.is_empty()
+            && type_params.contains(name)
+        {
+            if let Some(prev) = subst.get(name).cloned() {
+                return self.types_compatible(&prev, a);
+            }
+            subst.insert(name.clone(), a.clone());
+            return true;
+        }
+        match (&p.kind, &a.kind) {
+            (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => {
+                t1.len() == t2.len()
+                    && t1
+                        .iter()
+                        .zip(t2.iter())
+                        .all(|(x, y)| self.unify_type_params(x, y, type_params, subst))
+            }
+            (
+                TypeKind::Named {
+                    name: n1,
+                    type_args: a1,
+                    ..
+                },
+                TypeKind::Named {
+                    name: n2,
+                    type_args: a2,
+                    ..
+                },
+            ) => {
+                if n1 != n2 {
+                    return false;
+                }
+                if !a1.is_empty() && a1.len() == a2.len() {
+                    a1.iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| self.unify_type_params(x, y, type_params, subst))
+                } else {
+                    true
+                }
+            }
+            (
+                TypeKind::Fn {
+                    params: p1,
+                    ret: r1,
+                    ..
+                },
+                TypeKind::Fn {
+                    params: p2,
+                    ret: r2,
+                    ..
+                },
+            ) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(x, y)| self.unify_type_params(x, y, type_params, subst))
+                    && self.unify_type_params(r1, r2, type_params, subst)
+            }
+            _ => self.types_compatible(p, a),
         }
     }
 
@@ -3355,9 +3792,28 @@ impl Checker {
         match (&e.kind, &a.kind) {
             (TypeKind::Unit, TypeKind::Unit) => true,
             (TypeKind::Bool, TypeKind::Bool) => true,
+            (TypeKind::Float, TypeKind::Float) => true,
             (TypeKind::String, TypeKind::String) => true,
             (TypeKind::View, TypeKind::View) => true,
-            (TypeKind::Int | TypeKind::Nat, TypeKind::Int | TypeKind::Nat) => true,
+            (
+                TypeKind::Int | TypeKind::Nat,
+                TypeKind::Int
+                | TypeKind::Nat
+                | TypeKind::U8
+                | TypeKind::U32
+                | TypeKind::U64
+                | TypeKind::I64
+                | TypeKind::Usize,
+            ) => true,
+            (
+                TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::I64 | TypeKind::Usize,
+                TypeKind::Int | TypeKind::Nat,
+            ) => true,
+            (TypeKind::U8, TypeKind::U8)
+            | (TypeKind::U32, TypeKind::U32)
+            | (TypeKind::U64, TypeKind::U64)
+            | (TypeKind::I64, TypeKind::I64)
+            | (TypeKind::Usize, TypeKind::Usize) => true,
             (TypeKind::Cap(c1), TypeKind::Cap(c2)) => c1 == c2,
             (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => {
                 t1.len() == t2.len()
@@ -3470,13 +3926,32 @@ impl Checker {
             }
             Pattern::Struct { name, fields, .. } => {
                 let sdecl = self.structs.get(name);
+                let subst: BTreeMap<String, TypeExpr> = sdecl
+                    .zip(scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
+                        TypeKind::Named { type_args, .. } => Some(type_args.as_slice()),
+                        _ => None,
+                    }))
+                    .map(|(st, args)| {
+                        st.type_params
+                            .iter()
+                            .zip(args.iter())
+                            .map(|(tp, a)| (tp.clone(), a.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 for (fname, p) in fields {
                     let sub_ty = sdecl
                         .and_then(|st| st.fields.iter().find(|f| f.name == *fname))
-                        .map(|f| &f.ty);
+                        .map(|f| {
+                            if subst.is_empty() {
+                                f.ty.clone()
+                            } else {
+                                subst_type(&f.ty, &subst)
+                            }
+                        });
                     self.bind_pattern_vars(
                         p,
-                        sub_ty,
+                        sub_ty.as_ref(),
                         env,
                         is_secret,
                         locality,
@@ -3505,14 +3980,33 @@ impl Checker {
                             .values()
                             .find(|ed| ed.variants.iter().any(|v| v.name == *variant))
                     });
+                let subst: BTreeMap<String, TypeExpr> = resolved_enum
+                    .zip(scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
+                        TypeKind::Named { type_args, .. } => Some(type_args.as_slice()),
+                        _ => None,
+                    }))
+                    .map(|(ed, args)| {
+                        ed.type_params
+                            .iter()
+                            .zip(args.iter())
+                            .map(|(tp, a)| (tp.clone(), a.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let field_tys: Option<&[TypeExpr]> = resolved_enum
                     .and_then(|ed| ed.variants.iter().find(|v| v.name == *variant))
                     .map(|v| v.fields.as_slice());
                 for (i, p) in fields.iter().enumerate() {
-                    let sub_ty = field_tys.and_then(|fs| fs.get(i));
+                    let sub_ty = field_tys.and_then(|fs| fs.get(i)).map(|fty| {
+                        if subst.is_empty() {
+                            fty.clone()
+                        } else {
+                            subst_type(fty, &subst)
+                        }
+                    });
                     self.bind_pattern_vars(
                         p,
-                        sub_ty,
+                        sub_ty.as_ref(),
                         env,
                         is_secret,
                         locality,
@@ -3531,10 +4025,18 @@ impl Checker {
 
     fn check_smt_assert(&mut self, expr: &Expr, smt_facts: &mut SmtFactEnv, span: Span) {
         let Some(goal_vcs) = lower_assert_vcs(expr) else {
-            // Non-linear or uninterpreted formula — handled by Tier 3 Lean without false positives.
+            // Non-linear, IEEE-754 Float, or uninterpreted formula — handled outside Tier-1 LIA (ADR-019).
             return;
         };
         if goal_vcs.is_empty() {
+            return;
+        }
+        // Keep IEEE-754 Float variables strictly out of exact integer LIA lowering (ADR-019).
+        let mentions_float_var = goal_vcs.iter().any(|(extra, goals)| {
+            extra.iter().any(|a| smt_facts.atom_mentions_float(a))
+                || goals.iter().any(|a| smt_facts.atom_mentions_float(a))
+        });
+        if mentions_float_var {
             return;
         }
         let base_assumptions = smt_facts.build_assumptions();
@@ -3829,6 +4331,7 @@ impl Checker {
             | Expr::Exists { .. } => {}
             Expr::Unit(_)
             | Expr::Int(_, _)
+            | Expr::Float(_, _)
             | Expr::Bool(_, _)
             | Expr::Str(_, _)
             | Expr::Var(_, _) => {}
@@ -4091,7 +4594,109 @@ fn unwrap_refined(ty: &TypeExpr) -> &TypeExpr {
 }
 
 fn is_int_family(ty: &TypeExpr) -> bool {
-    matches!(unwrap_refined(ty).kind, TypeKind::Int | TypeKind::Nat)
+    matches!(
+        unwrap_refined(ty).kind,
+        TypeKind::Int
+            | TypeKind::Nat
+            | TypeKind::U8
+            | TypeKind::U32
+            | TypeKind::U64
+            | TypeKind::I64
+            | TypeKind::Usize
+    )
+}
+
+fn is_float_ty(ty: &TypeExpr) -> bool {
+    matches!(unwrap_refined(ty).kind, TypeKind::Float)
+}
+
+fn is_fixed_int_ty(ty: &TypeExpr) -> bool {
+    matches!(
+        unwrap_refined(ty).kind,
+        TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::I64 | TypeKind::Usize
+    )
+}
+
+fn merge_int_result_ty(lhs: Option<&TypeExpr>, rhs: Option<&TypeExpr>) -> TypeExpr {
+    if let Some(lt) = lhs
+        && is_fixed_int_ty(lt)
+    {
+        return unwrap_refined(lt).clone();
+    }
+    if let Some(rt) = rhs
+        && is_fixed_int_ty(rt)
+    {
+        return unwrap_refined(rt).clone();
+    }
+    TypeExpr::int()
+}
+
+fn subst_type(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match &ty.kind {
+        TypeKind::Named {
+            name,
+            type_args,
+            value_indices,
+        } => {
+            if type_args.is_empty()
+                && value_indices.is_empty()
+                && let Some(replacement) = subst.get(name)
+            {
+                return TypeExpr {
+                    grade: ty.grade,
+                    mode: ty.mode,
+                    is_secret: ty.is_secret || replacement.is_secret,
+                    kind: replacement.kind.clone(),
+                };
+            }
+            TypeExpr {
+                grade: ty.grade,
+                mode: ty.mode,
+                is_secret: ty.is_secret,
+                kind: TypeKind::Named {
+                    name: name.clone(),
+                    type_args: type_args.iter().map(|t| subst_type(t, subst)).collect(),
+                    value_indices: value_indices.clone(),
+                },
+            }
+        }
+        TypeKind::Refined { var, base, pred } => TypeExpr {
+            grade: ty.grade,
+            mode: ty.mode,
+            is_secret: ty.is_secret,
+            kind: TypeKind::Refined {
+                var: var.clone(),
+                base: Box::new(subst_type(base, subst)),
+                pred: pred.clone(),
+            },
+        },
+        TypeKind::Tuple(elems) => TypeExpr {
+            grade: ty.grade,
+            mode: ty.mode,
+            is_secret: ty.is_secret,
+            kind: TypeKind::Tuple(elems.iter().map(|t| subst_type(t, subst)).collect()),
+        },
+        TypeKind::Fn {
+            closure_mode,
+            params,
+            ret,
+            effects,
+        } => TypeExpr {
+            grade: ty.grade,
+            mode: ty.mode,
+            is_secret: ty.is_secret,
+            kind: TypeKind::Fn {
+                closure_mode: *closure_mode,
+                params: params.iter().map(|t| subst_type(t, subst)).collect(),
+                ret: Box::new(subst_type(ret, subst)),
+                effects: effects.clone(),
+            },
+        },
+        _ => ty.clone(),
+    }
 }
 
 fn is_bool_ty(ty: &TypeExpr) -> bool {
@@ -4117,6 +4722,12 @@ fn format_type_expr(ty: &TypeExpr) -> String {
         TypeKind::Bool => "Bool".to_string(),
         TypeKind::Nat => "Nat".to_string(),
         TypeKind::Int => "Int".to_string(),
+        TypeKind::Float => "Float".to_string(),
+        TypeKind::U8 => "U8".to_string(),
+        TypeKind::U32 => "U32".to_string(),
+        TypeKind::U64 => "U64".to_string(),
+        TypeKind::I64 => "I64".to_string(),
+        TypeKind::Usize => "Usize".to_string(),
         TypeKind::String => "String".to_string(),
         TypeKind::View => "View".to_string(),
         TypeKind::Cap(eff) => format!("Cap<{eff}>"),
@@ -4151,12 +4762,16 @@ fn record_type_smt_facts(name: &str, ty: &TypeExpr, facts: &mut SmtFactEnv) {
     let mut cur = ty;
     loop {
         match &cur.kind {
-            TypeKind::Nat => {
+            TypeKind::Float => {
+                facts.float_vars.insert(name.to_string());
+                break;
+            }
+            TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize => {
                 facts.nat_vars.insert(name.to_string());
                 break;
             }
             TypeKind::Refined { var, base, pred } => {
-                if var == name {
+                if var == name && !is_float_ty(base) {
                     extract_linear_conjuncts(pred, &mut facts.atoms);
                 }
                 cur = base;
@@ -4506,7 +5121,11 @@ fn widen_smt_for_loop(
 fn contains_string_literal(expr: &Expr) -> Option<Span> {
     match expr {
         Expr::Str(_, span) => Some(*span),
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => None,
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Var(_, _) => None,
         Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
             contains_string_literal(lhs).or_else(|| contains_string_literal(rhs))
         }
@@ -4789,9 +5408,11 @@ fn classify_for_prop0(
             }
             acc
         }
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {
-            (TermKind::PureValue, Universe::Exec, false, false)
-        }
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _) => (TermKind::PureValue, Universe::Exec, false, false),
     }
 }
 
@@ -4894,7 +5515,11 @@ fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeS
             inner_bound.insert(cap_name.clone());
             collect_free_vars_block(body, &mut inner_bound, out);
         }
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {}
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _) => {}
     }
 }
 

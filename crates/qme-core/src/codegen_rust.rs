@@ -30,6 +30,7 @@ use crate::lang::checker::check_program;
 use crate::lang::comptime::fold_comptime_program;
 use crate::lang::eval::erase_fn_grade0;
 use crate::lang::parser::parse_program;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -263,6 +264,7 @@ fn count_grade0_in_expr(expr: &Expr) -> usize {
         Expr::ObsProbe { .. } | Expr::ObsDiagram { .. } | Expr::DefEq { .. } => 1,
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
@@ -309,10 +311,17 @@ enum LoweredTy {
     Unit,
     Bool,
     Int,
+    Float,
+    U8,
+    U32,
+    U64,
+    I64,
+    Usize,
     Str,
+    TypeParam(String),
     Array(Box<LoweredTy>),
-    Struct(String),
-    Enum(String),
+    Struct(String, Vec<LoweredTy>),
+    Enum(String, Vec<LoweredTy>),
     Tuple(Vec<LoweredTy>),
     Unknown,
 }
@@ -320,9 +329,22 @@ enum LoweredTy {
 impl LoweredTy {
     fn is_copy(&self) -> bool {
         match self {
-            Self::Unit | Self::Bool | Self::Int | Self::Unknown => true,
+            Self::Unit
+            | Self::Bool
+            | Self::Int
+            | Self::Float
+            | Self::U8
+            | Self::U32
+            | Self::U64
+            | Self::I64
+            | Self::Usize
+            | Self::Unknown => true,
             Self::Tuple(elems) => elems.iter().all(Self::is_copy),
-            Self::Str | Self::Array(_) | Self::Struct(_) | Self::Enum(_) => false,
+            Self::Str
+            | Self::TypeParam(_)
+            | Self::Array(_)
+            | Self::Struct(_, _)
+            | Self::Enum(_, _) => false,
         }
     }
 
@@ -330,14 +352,54 @@ impl LoweredTy {
         matches!(self, Self::Array(_))
     }
 
+    fn is_fixed_int(&self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U32 | Self::U64 | Self::I64 | Self::Usize
+        )
+    }
+
+    fn is_unsigned_int(&self) -> bool {
+        matches!(self, Self::U8 | Self::U32 | Self::U64 | Self::Usize)
+    }
+
+    fn is_any_int(&self) -> bool {
+        matches!(self, Self::Int) || self.is_fixed_int()
+    }
+
+    fn has_unknown(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Array(e) => e.has_unknown(),
+            Self::Struct(_, args) | Self::Enum(_, args) | Self::Tuple(args) => {
+                args.iter().any(Self::has_unknown)
+            }
+            _ => false,
+        }
+    }
+
     fn to_owned_rust(&self, int_ty: &str) -> String {
         match self {
             Self::Unit | Self::Unknown => "()".to_string(),
             Self::Bool => "bool".to_string(),
             Self::Int => int_ty.to_string(),
+            Self::Float => "f64".to_string(),
+            Self::U8 => "u8".to_string(),
+            Self::U32 => "u32".to_string(),
+            Self::U64 => "u64".to_string(),
+            Self::I64 => "i64".to_string(),
+            Self::Usize => "usize".to_string(),
             Self::Str => "String".to_string(),
+            Self::TypeParam(t) => escape_ident(t),
             Self::Array(elem) => format!("Vec<{}>", elem.to_owned_rust(int_ty)),
-            Self::Struct(name) | Self::Enum(name) => escape_ident(name),
+            Self::Struct(name, args) | Self::Enum(name, args) => {
+                if args.is_empty() {
+                    escape_ident(name)
+                } else {
+                    let arg_s: Vec<String> = args.iter().map(|a| a.to_owned_rust(int_ty)).collect();
+                    format!("{}<{}>", escape_ident(name), arg_s.join(", "))
+                }
+            }
             Self::Tuple(elems) => {
                 if elems.is_empty() {
                     "()".to_string()
@@ -356,8 +418,10 @@ impl LoweredTy {
         match self {
             Self::Str => "&str".to_string(),
             Self::Array(elem) => format!("&[{}]", elem.to_owned_rust(int_ty)),
-            Self::Struct(name) | Self::Enum(name) => format!("&{}", escape_ident(name)),
-            Self::Tuple(_) => format!("&{}", self.to_owned_rust(int_ty)),
+            Self::TypeParam(t) => format!("&{}", escape_ident(t)),
+            Self::Struct(_, _) | Self::Enum(_, _) | Self::Tuple(_) => {
+                format!("&{}", self.to_owned_rust(int_ty))
+            }
             other => other.to_owned_rust(int_ty),
         }
     }
@@ -372,6 +436,7 @@ enum ParamPassMode {
 
 #[derive(Debug, Clone)]
 struct FnSig {
+    type_params: Vec<String>,
     params: Vec<(String, LoweredTy, ParamPassMode)>,
     ret_ty: LoweredTy,
 }
@@ -417,6 +482,7 @@ fn add_expr_reads(expr: &Expr, out: &mut LiveSet) {
     match expr {
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::ObsProbe { .. }
@@ -669,6 +735,8 @@ struct RustEmitter<'a> {
     fn_sigs: BTreeMap<String, FnSig>,
     uses_carry_split: bool,
     uses_carry_split_signed: bool,
+    active_type_params: RefCell<BTreeSet<String>>,
+    active_ret_ty: RefCell<LoweredTy>,
 }
 
 impl<'a> RustEmitter<'a> {
@@ -708,6 +776,8 @@ impl<'a> RustEmitter<'a> {
             fn_sigs,
             uses_carry_split,
             uses_carry_split_signed,
+            active_type_params: RefCell::new(BTreeSet::new()),
+            active_ret_ty: RefCell::new(LoweredTy::Unit),
         }
     }
 
@@ -716,7 +786,17 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn lower_type(&self, ty: &TypeExpr) -> LoweredTy {
-        lower_type_expr(ty, &self.structs, &self.enums)
+        let tps = self.active_type_params.borrow();
+        lower_type_expr(ty, &self.structs, &self.enums, &tps)
+    }
+
+    fn coerce_int_str(&self, expr_s: String, actual: &LoweredTy, expected: &LoweredTy) -> String {
+        if actual != expected && actual.is_any_int() && expected.is_any_int() {
+            let target_rs = expected.to_owned_rust(self.int_ty());
+            format!("(({expr_s}) as {target_rs})")
+        } else {
+            expr_s
+        }
     }
 
     fn emit_module(&self) -> Result<String, String> {
@@ -756,19 +836,34 @@ impl<'a> RustEmitter<'a> {
 
     fn emit_struct(&self, st: &StructDecl, out: &mut String) {
         let it = self.int_ty();
-        out.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
-        let _ = writeln!(out, "pub struct {} {{", escape_ident(&st.name));
+        *self.active_type_params.borrow_mut() = st.type_params.iter().cloned().collect();
+        out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+        let gp = if st.type_params.is_empty() {
+            String::new()
+        } else {
+            let params: Vec<String> = st.type_params.iter().map(|t| escape_ident(t)).collect();
+            format!("<{}>", params.join(", "))
+        };
+        let _ = writeln!(out, "pub struct {}{gp} {{", escape_ident(&st.name));
         for f in &st.fields {
             let fty = self.lower_type(&f.ty).to_owned_rust(it);
             let _ = writeln!(out, "    pub {}: {fty},", escape_ident(&f.name));
         }
         out.push_str("}\n\n");
+        self.active_type_params.borrow_mut().clear();
     }
 
     fn emit_enum(&self, en: &EnumDecl, out: &mut String) {
         let it = self.int_ty();
-        out.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
-        let _ = writeln!(out, "pub enum {} {{", escape_ident(&en.name));
+        *self.active_type_params.borrow_mut() = en.type_params.iter().cloned().collect();
+        out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+        let gp = if en.type_params.is_empty() {
+            String::new()
+        } else {
+            let params: Vec<String> = en.type_params.iter().map(|t| escape_ident(t)).collect();
+            format!("<{}>", params.join(", "))
+        };
+        let _ = writeln!(out, "pub enum {}{gp} {{", escape_ident(&en.name));
         for v in &en.variants {
             let vname = escape_ident(&v.name);
             if v.fields.is_empty() {
@@ -790,6 +885,7 @@ impl<'a> RustEmitter<'a> {
             }
         }
         out.push_str("}\n\n");
+        self.active_type_params.borrow_mut().clear();
     }
 
     fn emit_fn(&self, func: &FnDecl, out: &mut String) -> Result<(), String> {
@@ -798,6 +894,8 @@ impl<'a> RustEmitter<'a> {
             .get(&func.name)
             .ok_or_else(|| format!("missing signature for function `{}`", func.name))?;
         let it = self.int_ty();
+        *self.active_type_params.borrow_mut() = func.type_params.iter().cloned().collect();
+        *self.active_ret_ty.borrow_mut() = sig.ret_ty.clone();
 
         // Copy-param elimination: if the first statement is `let mut local = param;` where `param`
         // is an Owned parameter never referenced again in the rest of the function body, emit the
@@ -885,6 +983,17 @@ impl<'a> RustEmitter<'a> {
             }
         }
 
+        let gp = if func.type_params.is_empty() {
+            String::new()
+        } else {
+            let bounds: Vec<String> = func
+                .type_params
+                .iter()
+                .map(|t| format!("{}: Clone + PartialEq", escape_ident(t)))
+                .collect();
+            format!("<{}>", bounds.join(", "))
+        };
+
         let ret_rust = sig.ret_ty.to_owned_rust(it);
         let ret_sig = if sig.ret_ty == LoweredTy::Unit {
             String::new()
@@ -894,7 +1003,7 @@ impl<'a> RustEmitter<'a> {
 
         let _ = writeln!(
             out,
-            "pub fn {}({}){ret_sig} {{",
+            "pub fn {}{gp}({}){ret_sig} {{",
             escape_ident(&func.name),
             params_str.join(", ")
         );
@@ -911,7 +1020,7 @@ impl<'a> RustEmitter<'a> {
 
         let mut tmp_counter = 0usize;
         let live_out = LiveSet::new();
-        self.emit_block_contents(
+        let res = self.emit_block_contents(
             &body_to_emit,
             &mut env,
             &live_out,
@@ -919,7 +1028,10 @@ impl<'a> RustEmitter<'a> {
             1,
             &mut tmp_counter,
             out,
-        )?;
+        );
+        self.active_type_params.borrow_mut().clear();
+        *self.active_ret_ty.borrow_mut() = LoweredTy::Unit;
+        res?;
         out.push_str("}\n\n");
         Ok(())
     }
@@ -980,7 +1092,10 @@ impl<'a> RustEmitter<'a> {
                 if let Some(rhs) = forward_rhs {
                     let pad = "    ".repeat(indent);
                     let empty = LiveSet::new();
+                    let val_ty = self.infer_expr_ty(rhs, &local_env);
                     let val_s = self.emit_expr_owned(rhs, &local_env, &empty, tmp_counter)?;
+                    let ret_ty = self.active_ret_ty.borrow().clone();
+                    let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
                     let _ = writeln!(out, "{pad}return {val_s};");
                     idx += 2;
                     continue;
@@ -1236,8 +1351,25 @@ impl<'a> RustEmitter<'a> {
                         },
                     );
                 } else {
+                    let val_ty = self.infer_expr_ty(value, env);
                     let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
-                    let ty_ann = if inferred_ty != LoweredTy::Unknown {
+                    let rhs_s = self.coerce_int_str(rhs_s, &val_ty, &inferred_ty);
+                    let omit_inferred_generic = ty.is_none()
+                        && match &inferred_ty {
+                            LoweredTy::Struct(n, a) => {
+                                a.is_empty()
+                                    && self
+                                        .structs
+                                        .get(n)
+                                        .is_some_and(|s| !s.type_params.is_empty())
+                            }
+                            LoweredTy::Enum(n, a) => {
+                                a.is_empty()
+                                    && self.enums.get(n).is_some_and(|e| !e.type_params.is_empty())
+                            }
+                            _ => false,
+                        };
+                    let ty_ann = if !inferred_ty.has_unknown() && !omit_inferred_generic {
                         format!(": {}", inferred_ty.to_owned_rust(it))
                     } else {
                         String::new()
@@ -1327,7 +1459,13 @@ impl<'a> RustEmitter<'a> {
 
                 let mut live_after_rhs = live_after.clone();
                 kill_var(&mut live_after_rhs, name);
+                let val_ty = self.infer_expr_ty(value, env);
                 let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
+                let rhs_s = if let Some(info) = env.get(name) {
+                    self.coerce_int_str(rhs_s, &val_ty, &info.ty)
+                } else {
+                    rhs_s
+                };
                 let _ = writeln!(out, "{pad}{} = {rhs_s};", escape_ident(name));
                 Ok(())
             }
@@ -1348,7 +1486,10 @@ impl<'a> RustEmitter<'a> {
             ),
             Stmt::Return { value, .. } => {
                 let empty = LiveSet::new();
+                let val_ty = self.infer_expr_ty(value, env);
                 let val_s = self.emit_expr_owned(value, env, &empty, tmp_counter)?;
+                let ret_ty = self.active_ret_ty.borrow().clone();
+                let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
                 let _ = writeln!(out, "{pad}return {val_s};");
                 Ok(())
             }
@@ -1396,7 +1537,15 @@ impl<'a> RustEmitter<'a> {
 
                 let mut live_after_start = body_live_out.clone();
                 add_expr_reads(end, &mut live_after_start);
+                let end_ty = self.infer_expr_ty(end, env);
                 let end_s = self.emit_expr(end, env, &body_live_out, tmp_counter)?;
+                let end_usize_s = if end_ty.is_unsigned_int() {
+                    format!("({end_s}) as usize")
+                } else if end_ty.is_fixed_int() {
+                    format!("(({end_s}) as {it}).max(0_{it}) as usize")
+                } else {
+                    format!("({end_s}).max(0_{it}) as usize")
+                };
                 let mut body_env = env.clone();
                 if var != "_" {
                     body_env.insert(
@@ -1430,7 +1579,7 @@ impl<'a> RustEmitter<'a> {
                     let len_tmp = next_tmp(tmp_counter, "len");
                     let _ = writeln!(
                         out,
-                        "{pad}{{ let {len_tmp} = ({end_s}).max(0_{it}) as usize; {}[..{len_tmp}].copy_from_slice(&{}[..{len_tmp}]); }}",
+                        "{pad}{{ let {len_tmp} = {end_usize_s}; {}[..{len_tmp}].copy_from_slice(&{}[..{len_tmp}]); }}",
                         escape_ident(dst),
                         escape_ident(src)
                     );
@@ -1447,7 +1596,7 @@ impl<'a> RustEmitter<'a> {
                     let idx_var = next_tmp(tmp_counter, "u");
                     let _ = writeln!(
                         out,
-                        "{pad}for {idx_var} in ({s_val}_usize)..(({end_s}).max(0_{it}) as usize) {{"
+                        "{pad}for {idx_var} in ({s_val}_usize)..({end_usize_s}) {{"
                     );
                     if var != "_" {
                         let inner_pad = "    ".repeat(indent + 1);
@@ -1592,7 +1741,17 @@ impl<'a> RustEmitter<'a> {
         live_after_val.insert(LivePlace::Whole(target.to_string()));
 
         let idx_s = self.emit_expr(index, env, &live_after_idx, tmp_counter)?;
+        let val_ty = self.infer_expr_ty(value, env);
         let val_s = self.emit_expr_owned(value, env, &live_after_val, tmp_counter)?;
+        let val_s = if let Some(VarInfo {
+            ty: LoweredTy::Array(elem_ty),
+            ..
+        }) = env.get(target)
+        {
+            self.coerce_int_str(val_s, &val_ty, elem_ty)
+        } else {
+            val_s
+        };
 
         // Avoid Rust borrow-checker conflicts when `index` or `value` reads `target`
         // (e.g., `out[i] = f(&out)`): binding SSA locals compiles to identical assembly.
@@ -1749,6 +1908,7 @@ impl<'a> RustEmitter<'a> {
                     Ok(format!("{n}_{it}"))
                 }
             }
+            Expr::Float(s, _) => Ok(format!("{s}_f64")),
             Expr::Bool(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
             Expr::Str(s, _) => Ok(format!("String::from({s:?})")),
             Expr::Var(name, _) => {
@@ -1769,12 +1929,31 @@ impl<'a> RustEmitter<'a> {
             Expr::Binary { op, lhs, rhs, .. } => {
                 let mut live_after_lhs = live_after.clone();
                 add_expr_reads(rhs, &mut live_after_lhs);
-                let l = self.emit_expr(lhs, env, &live_after_lhs, tmp_counter)?;
-                let r = self.emit_expr(rhs, env, live_after, tmp_counter)?;
+                let l_ty = self.infer_expr_ty(lhs, env);
+                let r_ty = self.infer_expr_ty(rhs, env);
+                let mut l = self.emit_expr(lhs, env, &live_after_lhs, tmp_counter)?;
+                let mut r = self.emit_expr(rhs, env, live_after, tmp_counter)?;
+                if !matches!(
+                    op,
+                    BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Shl | BinOp::Shr
+                ) {
+                    if l_ty.is_fixed_int() && r_ty == LoweredTy::Int {
+                        r = self.coerce_int_str(r, &r_ty, &l_ty);
+                    } else if r_ty.is_fixed_int() && l_ty == LoweredTy::Int {
+                        l = self.coerce_int_str(l, &l_ty, &r_ty);
+                    }
+                }
                 match op {
                     BinOp::Implies => Ok(format!("(!({l}) || ({r}))")),
                     BinOp::Eq | BinOp::Ne => {
                         let sym = if matches!(op, BinOp::Eq) { "==" } else { "!=" };
+                        let l_bor = matches!(lhs.as_ref(), Expr::Var(v, _) if env.get(v).is_some_and(|i| i.is_borrowed));
+                        let r_bor = matches!(rhs.as_ref(), Expr::Var(v, _) if env.get(v).is_some_and(|i| i.is_borrowed));
+                        if l_bor && !r_bor {
+                            r = format!("&({r})");
+                        } else if r_bor && !l_bor {
+                            l = format!("&({l})");
+                        }
                         Ok(format!("(({l}) {sym} ({r}))"))
                     }
                     _ => Ok(format!("(({l}) {op} ({r}))")),
@@ -1836,7 +2015,10 @@ impl<'a> RustEmitter<'a> {
                     for (_, rem) in &fields[i + 1..] {
                         add_expr_reads(rem, &mut live_i);
                     }
-                    let val_s = self.emit_expr_owned(fexpr, env, &live_i, tmp_counter)?;
+                    let val_ty = self.infer_expr_ty(fexpr, env);
+                    let mut val_s = self.emit_expr_owned(fexpr, env, &live_i, tmp_counter)?;
+                    let expected_fty = self.lookup_struct_field_ty(name, &[], fname);
+                    val_s = self.coerce_int_str(val_s, &val_ty, &expected_fty);
                     parts.push(format!("{}: {val_s}", escape_ident(fname)));
                 }
                 Ok(format!("{} {{ {} }}", escape_ident(name), parts.join(", ")))
@@ -1913,7 +2095,24 @@ impl<'a> RustEmitter<'a> {
         live_after: &LiveSet,
         tmp_counter: &mut usize,
     ) -> Result<String, String> {
+        let it = self.int_ty();
         // Zero-cost builtins
+        if callee == "sqrt_f64" && args.len() == 1 {
+            let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("({arg_s}).sqrt()"));
+        }
+        if callee == "abs_f64" && args.len() == 1 {
+            let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("({arg_s}).abs()"));
+        }
+        if callee == "int_to_float" && args.len() == 1 {
+            let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("(({arg_s}) as f64)"));
+        }
+        if callee == "float_to_int" && args.len() == 1 {
+            let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("(({arg_s}) as {it})"));
+        }
         if callee == "Array::fill" && args.len() == 2 {
             let mut live_after_len = live_after.clone();
             add_expr_reads(&args[1], &mut live_after_len);
@@ -1942,7 +2141,7 @@ impl<'a> RustEmitter<'a> {
         if callee == "declassify_ct" && args.len() == 1 {
             return self.emit_expr_owned(&args[0], env, live_after, tmp_counter);
         }
-        if matches!(callee, "print_str" | "print_int") && args.len() == 1 {
+        if matches!(callee, "print_str" | "print_int" | "print_float") && args.len() == 1 {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
             return Ok(format!("println!(\"{{}}\", {arg_s})"));
         }
@@ -1955,17 +2154,24 @@ impl<'a> RustEmitter<'a> {
                 for rem in &args[i + 1..] {
                     add_expr_reads(rem, &mut live_i);
                 }
-                let pass = sig
+                let (pty, pass) = sig
                     .params
                     .get(i)
-                    .map_or(ParamPassMode::Copy, |(_, _, m)| *m);
+                    .map_or((&LoweredTy::Unknown, ParamPassMode::Copy), |(_, t, m)| {
+                        (t, *m)
+                    });
+                let arg_ty = self.infer_expr_ty(arg, env);
                 let arg_s = match pass {
-                    ParamPassMode::Copy => self.emit_expr(arg, env, &live_i, tmp_counter)?,
+                    ParamPassMode::Copy => {
+                        let s = self.emit_expr(arg, env, &live_i, tmp_counter)?;
+                        self.coerce_int_str(s, &arg_ty, pty)
+                    }
                     ParamPassMode::Borrowed => {
                         self.emit_borrow_expr(arg, env, &live_i, tmp_counter)?
                     }
                     ParamPassMode::Owned { .. } => {
-                        self.emit_expr_owned(arg, env, &live_i, tmp_counter)?
+                        let s = self.emit_expr_owned(arg, env, &live_i, tmp_counter)?;
+                        self.coerce_int_str(s, &arg_ty, pty)
                     }
                 };
                 emitted_args.push(arg_s);
@@ -2303,7 +2509,7 @@ impl<'a> RustEmitter<'a> {
             } => {
                 let mut parts = Vec::new();
                 for (fname, fpat) in fields {
-                    let fty = self.lookup_struct_field_ty(name, fname);
+                    let fty = self.lookup_struct_field_ty(name, lowered_type_args(pat_ty), fname);
                     let ps = self.emit_direct_pattern(
                         fpat,
                         &fty,
@@ -2339,7 +2545,7 @@ impl<'a> RustEmitter<'a> {
                 let boxed = self
                     .boxed_enum_fields
                     .get(&(resolved.clone(), variant.clone()));
-                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, lowered_type_args(pat_ty), variant);
                 let mut parts = Vec::with_capacity(fields.len());
                 for (i, sub) in fields.iter().enumerate() {
                     let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
@@ -2493,7 +2699,7 @@ impl<'a> RustEmitter<'a> {
                         Pattern::Wildcard(_) | Pattern::Var(_, _) | Pattern::Unit(_)
                     ) {
                         let tv = next_tmp(tmp_counter, "sf");
-                        let fty = self.lookup_struct_field_ty(name, fname);
+                        let fty = self.lookup_struct_field_ty(name, lowered_type_args(pat_ty), fname);
                         let sub = self.emit_ref_pattern_check_inner(
                             &tv,
                             fpat,
@@ -2541,7 +2747,7 @@ impl<'a> RustEmitter<'a> {
                 let boxed = self
                     .boxed_enum_fields
                     .get(&(resolved.clone(), variant.clone()));
-                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, lowered_type_args(pat_ty), variant);
                 let mut vars = Vec::with_capacity(fields.len());
                 let mut checks = Vec::new();
                 for (i, sub) in fields.iter().enumerate() {
@@ -2668,7 +2874,7 @@ impl<'a> RustEmitter<'a> {
                 let mut inner = cont_expr.to_string();
                 for i in (0..fields.len()).rev() {
                     let (fname, fpat) = &fields[i];
-                    let fty = self.lookup_struct_field_ty(name, fname);
+                    let fty = self.lookup_struct_field_ty(name, lowered_type_args(pat_ty), fname);
                     inner = self.emit_ref_pattern_check_with_cont(
                         &vars[i],
                         fpat,
@@ -2712,7 +2918,7 @@ impl<'a> RustEmitter<'a> {
                 let boxed = self
                     .boxed_enum_fields
                     .get(&(resolved.clone(), variant.clone()));
-                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, lowered_type_args(pat_ty), variant);
                 let vars: Vec<String> = (0..fields.len())
                     .map(|_| next_tmp(tmp_counter, "ef"))
                     .collect();
@@ -2829,7 +3035,7 @@ impl<'a> RustEmitter<'a> {
                         Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)
                     ) {
                         let tv = next_tmp(tmp_counter, "ds");
-                        let fty = self.lookup_struct_field_ty(name, fname);
+                        let fty = self.lookup_struct_field_ty(name, lowered_type_args(pat_ty), fname);
                         binds.push(format!("{}: {tv}", escape_ident(fname)));
                         pending.push((tv, fpat, fty));
                     }
@@ -2874,7 +3080,7 @@ impl<'a> RustEmitter<'a> {
                 let boxed = self
                     .boxed_enum_fields
                     .get(&(resolved.clone(), variant.clone()));
-                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, lowered_type_args(pat_ty), variant);
 
                 let mut vars = Vec::with_capacity(fields.len());
                 let mut pending = Vec::new();
@@ -2929,20 +3135,62 @@ impl<'a> RustEmitter<'a> {
         self.variant_to_enum.get(variant).cloned()
     }
 
-    fn lookup_struct_field_ty(&self, struct_name: &str, field_name: &str) -> LoweredTy {
-        self.structs
-            .get(struct_name)
-            .and_then(|st| st.fields.iter().find(|f| f.name == field_name))
-            .map(|f| self.lower_type(&f.ty))
-            .unwrap_or(LoweredTy::Unknown)
+    fn lookup_struct_field_ty(
+        &self,
+        struct_name: &str,
+        type_args: &[LoweredTy],
+        field_name: &str,
+    ) -> LoweredTy {
+        let Some(st) = self.structs.get(struct_name) else {
+            return LoweredTy::Unknown;
+        };
+        let Some(field) = st.fields.iter().find(|f| f.name == field_name) else {
+            return LoweredTy::Unknown;
+        };
+        let tps: BTreeSet<String> = st.type_params.iter().cloned().collect();
+        let raw = lower_type_expr(&field.ty, &self.structs, &self.enums, &tps);
+        if st.type_params.is_empty() || type_args.is_empty() {
+            return raw;
+        }
+        let subst: BTreeMap<String, LoweredTy> = st
+            .type_params
+            .iter()
+            .zip(type_args.iter())
+            .map(|(tp, arg)| (tp.clone(), arg.clone()))
+            .collect();
+        subst_lowered_ty(&raw, &subst)
     }
 
-    fn lookup_enum_variant_field_tys(&self, enum_name: &str, variant: &str) -> Vec<LoweredTy> {
-        self.enums
-            .get(enum_name)
-            .and_then(|en| en.variants.iter().find(|v| v.name == variant))
-            .map(|v| v.fields.iter().map(|t| self.lower_type(t)).collect())
-            .unwrap_or_default()
+    fn lookup_enum_variant_field_tys(
+        &self,
+        enum_name: &str,
+        type_args: &[LoweredTy],
+        variant: &str,
+    ) -> Vec<LoweredTy> {
+        let Some(en) = self.enums.get(enum_name) else {
+            return Vec::new();
+        };
+        let Some(v) = en.variants.iter().find(|v| v.name == variant) else {
+            return Vec::new();
+        };
+        let tps: BTreeSet<String> = en.type_params.iter().cloned().collect();
+        let subst: BTreeMap<String, LoweredTy> = en
+            .type_params
+            .iter()
+            .zip(type_args.iter())
+            .map(|(tp, arg)| (tp.clone(), arg.clone()))
+            .collect();
+        v.fields
+            .iter()
+            .map(|t| {
+                let raw = lower_type_expr(t, &self.structs, &self.enums, &tps);
+                if subst.is_empty() {
+                    raw
+                } else {
+                    subst_lowered_ty(&raw, &subst)
+                }
+            })
+            .collect()
     }
 
     fn infer_expr_ty(&self, expr: &Expr, env: &BTreeMap<String, VarInfo>) -> LoweredTy {
@@ -2954,22 +3202,30 @@ impl<'a> RustEmitter<'a> {
             | Expr::Forall { .. }
             | Expr::Exists { .. } => LoweredTy::Unit,
             Expr::Int(_, _) => LoweredTy::Int,
+            Expr::Float(_, _) => LoweredTy::Float,
             Expr::Bool(_, _) => LoweredTy::Bool,
             Expr::Str(_, _) => LoweredTy::Str,
             Expr::Var(name, _) => {
                 if let Some(info) = env.get(name) {
                     info.ty.clone()
                 } else if let Some((en, _)) = name.rsplit_once("::") {
-                    LoweredTy::Enum(en.to_string())
+                    LoweredTy::Enum(en.to_string(), Vec::new())
                 } else {
                     LoweredTy::Unknown
                 }
             }
-            Expr::Unary { op, .. } => match op {
+            Expr::Unary { op, operand, .. } => match op {
                 UnOp::Not => LoweredTy::Bool,
-                UnOp::Neg => LoweredTy::Int,
+                UnOp::Neg => {
+                    let inner = self.infer_expr_ty(operand, env);
+                    if inner == LoweredTy::Float || inner.is_fixed_int() {
+                        inner
+                    } else {
+                        LoweredTy::Int
+                    }
+                }
             },
-            Expr::Binary { op, .. } => match op {
+            Expr::Binary { op, lhs, rhs, .. } => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -2979,9 +3235,27 @@ impl<'a> RustEmitter<'a> {
                 | BinOp::And
                 | BinOp::Or
                 | BinOp::Implies => LoweredTy::Bool,
-                _ => LoweredTy::Int,
+                _ => {
+                    let lt = self.infer_expr_ty(lhs, env);
+                    let rt = self.infer_expr_ty(rhs, env);
+                    if lt == LoweredTy::Float || rt == LoweredTy::Float {
+                        LoweredTy::Float
+                    } else if lt.is_fixed_int() {
+                        lt
+                    } else if rt.is_fixed_int() {
+                        rt
+                    } else {
+                        LoweredTy::Int
+                    }
+                }
             },
             Expr::Call { callee, args, .. } => {
+                if matches!(callee.as_str(), "sqrt_f64" | "abs_f64" | "int_to_float") {
+                    return LoweredTy::Float;
+                }
+                if callee == "float_to_int" {
+                    return LoweredTy::Int;
+                }
                 if callee == "Array::fill" && args.len() == 2 {
                     return LoweredTy::Array(Box::new(self.infer_expr_ty(&args[1], env)));
                 }
@@ -2994,14 +3268,42 @@ impl<'a> RustEmitter<'a> {
                 if callee == "declassify_ct" && args.len() == 1 {
                     return self.infer_expr_ty(&args[0], env);
                 }
-                if matches!(callee.as_str(), "print_str" | "print_int") {
+                if matches!(callee.as_str(), "print_str" | "print_int" | "print_float") {
                     return LoweredTy::Unit;
                 }
                 if let Some(sig) = self.fn_sigs.get(callee) {
-                    return sig.ret_ty.clone();
+                    if sig.type_params.is_empty() {
+                        return sig.ret_ty.clone();
+                    }
+                    let mut subst = BTreeMap::new();
+                    for ((_, pty, _), arg) in sig.params.iter().zip(args.iter()) {
+                        let aty = self.infer_expr_ty(arg, env);
+                        unify_lowered_ty(pty, &aty, &mut subst);
+                    }
+                    return subst_lowered_ty(&sig.ret_ty, &subst);
                 }
-                if let Some((en, _)) = callee.rsplit_once("::") {
-                    return LoweredTy::Enum(en.to_string());
+                if let Some((en, variant)) = callee.rsplit_once("::") {
+                    if let Some(edecl) = self.enums.get(en)
+                        && !edecl.type_params.is_empty()
+                        && let Some(v) = edecl.variants.iter().find(|v| v.name == variant)
+                    {
+                        let tps: BTreeSet<String> = edecl.type_params.iter().cloned().collect();
+                        let mut subst = BTreeMap::new();
+                        for (fty, arg) in v.fields.iter().zip(args.iter()) {
+                            let pat = lower_type_expr(fty, &self.structs, &self.enums, &tps);
+                            let aty = self.infer_expr_ty(arg, env);
+                            unify_lowered_ty(&pat, &aty, &mut subst);
+                        }
+                        if edecl.type_params.iter().all(|tp| subst.contains_key(tp)) {
+                            let resolved = edecl
+                                .type_params
+                                .iter()
+                                .filter_map(|tp| subst.get(tp).cloned())
+                                .collect();
+                            return LoweredTy::Enum(en.to_string(), resolved);
+                        }
+                    }
+                    return LoweredTy::Enum(en.to_string(), Vec::new());
                 }
                 LoweredTy::Unknown
             }
@@ -3026,7 +3328,9 @@ impl<'a> RustEmitter<'a> {
                     .ok()
                     .and_then(|i| elems.get(i).cloned())
                     .unwrap_or(LoweredTy::Unknown),
-                LoweredTy::Struct(sname) => self.lookup_struct_field_ty(&sname, field),
+                LoweredTy::Struct(sname, sargs) => {
+                    self.lookup_struct_field_ty(&sname, &sargs, field)
+                }
                 _ => LoweredTy::Unknown,
             },
             Expr::Tuple(elems, _) => {
@@ -3039,7 +3343,30 @@ impl<'a> RustEmitter<'a> {
                     .unwrap_or(LoweredTy::Int);
                 LoweredTy::Array(Box::new(elem_ty))
             }
-            Expr::StructLit { name, .. } => LoweredTy::Struct(name.clone()),
+            Expr::StructLit { name, fields, .. } => {
+                if let Some(st) = self.structs.get(name)
+                    && !st.type_params.is_empty()
+                {
+                    let tps: BTreeSet<String> = st.type_params.iter().cloned().collect();
+                    let mut subst = BTreeMap::new();
+                    for (fname, fexpr) in fields {
+                        if let Some(sf) = st.fields.iter().find(|f| f.name == *fname) {
+                            let pat = lower_type_expr(&sf.ty, &self.structs, &self.enums, &tps);
+                            let aty = self.infer_expr_ty(fexpr, env);
+                            unify_lowered_ty(&pat, &aty, &mut subst);
+                        }
+                    }
+                    if st.type_params.iter().all(|tp| subst.contains_key(tp)) {
+                        let resolved = st
+                            .type_params
+                            .iter()
+                            .filter_map(|tp| subst.get(tp).cloned())
+                            .collect();
+                        return LoweredTy::Struct(name.clone(), resolved);
+                    }
+                }
+                LoweredTy::Struct(name.clone(), Vec::new())
+            }
             Expr::Match { arms, .. } => arms
                 .iter()
                 .map(|a| self.infer_expr_ty(&a.body, env))
@@ -3055,6 +3382,65 @@ impl<'a> RustEmitter<'a> {
     }
 }
 
+fn lowered_type_args(ty: &LoweredTy) -> &[LoweredTy] {
+    match ty {
+        LoweredTy::Struct(_, args) | LoweredTy::Enum(_, args) => args.as_slice(),
+        _ => &[],
+    }
+}
+
+fn subst_lowered_ty(ty: &LoweredTy, subst: &BTreeMap<String, LoweredTy>) -> LoweredTy {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        LoweredTy::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        LoweredTy::Array(elem) => LoweredTy::Array(Box::new(subst_lowered_ty(elem, subst))),
+        LoweredTy::Struct(name, args) => LoweredTy::Struct(
+            name.clone(),
+            args.iter().map(|a| subst_lowered_ty(a, subst)).collect(),
+        ),
+        LoweredTy::Enum(name, args) => LoweredTy::Enum(
+            name.clone(),
+            args.iter().map(|a| subst_lowered_ty(a, subst)).collect(),
+        ),
+        LoweredTy::Tuple(elems) => {
+            LoweredTy::Tuple(elems.iter().map(|e| subst_lowered_ty(e, subst)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn unify_lowered_ty(
+    pattern: &LoweredTy,
+    actual: &LoweredTy,
+    subst: &mut BTreeMap<String, LoweredTy>,
+) {
+    if *actual == LoweredTy::Unknown {
+        return;
+    }
+    match (pattern, actual) {
+        (LoweredTy::TypeParam(tp), act) => {
+            subst.entry(tp.clone()).or_insert_with(|| act.clone());
+        }
+        (LoweredTy::Array(p), LoweredTy::Array(a)) => unify_lowered_ty(p, a, subst),
+        (LoweredTy::Tuple(p), LoweredTy::Tuple(a)) if p.len() == a.len() => {
+            for (x, y) in p.iter().zip(a.iter()) {
+                unify_lowered_ty(x, y, subst);
+            }
+        }
+        (LoweredTy::Struct(n1, a1), LoweredTy::Struct(n2, a2))
+        | (LoweredTy::Enum(n1, a1), LoweredTy::Enum(n2, a2))
+            if n1 == n2 && a1.len() == a2.len() =>
+        {
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                unify_lowered_ty(x, y, subst);
+            }
+        }
+        _ => {}
+    }
+}
+
 // ============================================================================
 // Interprocedural Analyses: Recursive Enum Boxing & Borrow/Owned Parameters
 // ============================================================================
@@ -3063,32 +3449,49 @@ fn lower_type_expr(
     ty: &TypeExpr,
     structs: &BTreeMap<String, &StructDecl>,
     enums: &BTreeMap<String, &EnumDecl>,
+    type_params: &BTreeSet<String>,
 ) -> LoweredTy {
     match &ty.kind {
         TypeKind::Unit | TypeKind::View | TypeKind::Cap(_) => LoweredTy::Unit,
         TypeKind::Bool => LoweredTy::Bool,
         TypeKind::Nat | TypeKind::Int => LoweredTy::Int,
+        TypeKind::Float => LoweredTy::Float,
+        TypeKind::U8 => LoweredTy::U8,
+        TypeKind::U32 => LoweredTy::U32,
+        TypeKind::U64 => LoweredTy::U64,
+        TypeKind::I64 => LoweredTy::I64,
+        TypeKind::Usize => LoweredTy::Usize,
         TypeKind::String => LoweredTy::Str,
-        TypeKind::Refined { base, .. } => lower_type_expr(base, structs, enums),
+        TypeKind::Refined { base, .. } => lower_type_expr(base, structs, enums, type_params),
         TypeKind::Tuple(elems) => LoweredTy::Tuple(
             elems
                 .iter()
-                .map(|e| lower_type_expr(e, structs, enums))
+                .map(|e| lower_type_expr(e, structs, enums, type_params))
                 .collect(),
         ),
         TypeKind::Named {
             name, type_args, ..
         } => {
-            if matches!(name.as_str(), "Array" | "Vec" | "Seq") {
+            if type_args.is_empty() && type_params.contains(name) {
+                LoweredTy::TypeParam(name.clone())
+            } else if matches!(name.as_str(), "Array" | "Vec" | "Seq") {
                 let elem = type_args
                     .first()
-                    .map(|t| lower_type_expr(t, structs, enums))
+                    .map(|t| lower_type_expr(t, structs, enums, type_params))
                     .unwrap_or(LoweredTy::Int);
                 LoweredTy::Array(Box::new(elem))
             } else if structs.contains_key(name) {
-                LoweredTy::Struct(name.clone())
+                let args = type_args
+                    .iter()
+                    .map(|t| lower_type_expr(t, structs, enums, type_params))
+                    .collect();
+                LoweredTy::Struct(name.clone(), args)
             } else if enums.contains_key(name) {
-                LoweredTy::Enum(name.clone())
+                let args = type_args
+                    .iter()
+                    .map(|t| lower_type_expr(t, structs, enums, type_params))
+                    .collect();
+                LoweredTy::Enum(name.clone(), args)
             } else {
                 LoweredTy::Int
             }
@@ -3181,10 +3584,11 @@ fn compute_fn_signatures(
     let mut mutated_directly: BTreeMap<(String, usize), bool> = BTreeMap::new();
 
     for f in fns {
+        let tps: BTreeSet<String> = f.type_params.iter().cloned().collect();
         let pts: Vec<(String, LoweredTy)> = f
             .params
             .iter()
-            .map(|p| (p.name.clone(), lower_type_expr(&p.ty, structs, enums)))
+            .map(|p| (p.name.clone(), lower_type_expr(&p.ty, structs, enums, &tps)))
             .collect();
         for (i, (pname, pty)) in pts.iter().enumerate() {
             if !pty.is_copy() {
@@ -3197,7 +3601,10 @@ fn compute_fn_signatures(
             }
         }
         param_tys.insert(f.name.clone(), pts);
-        ret_tys.insert(f.name.clone(), lower_type_expr(&f.ret_ty, structs, enums));
+        ret_tys.insert(
+            f.name.clone(),
+            lower_type_expr(&f.ret_ty, structs, enums, &tps),
+        );
     }
 
     // Fixed-point propagation: mark a non-Copy parameter `Owned` if it (or any non-Copy alias
@@ -3247,6 +3654,7 @@ fn compute_fn_signatures(
         sigs.insert(
             f.name.clone(),
             FnSig {
+                type_params: f.type_params.clone(),
                 params,
                 ret_ty: ret_tys[&f.name].clone(),
             },
@@ -3420,6 +3828,7 @@ fn expr_needs_owned(
     match expr {
         Expr::Unit(_)
         | Expr::Int(_, _)
+        | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::ObsProbe { .. }
@@ -3452,7 +3861,18 @@ fn expr_needs_owned(
             .iter()
             .any(|(_, v)| expr_needs_owned(v, tracked, owned, true)),
         Expr::Call { callee, args, .. } => {
-            if callee == "Array::clone" || matches!(callee.as_str(), "print_str" | "print_int") {
+            if callee == "Array::clone"
+                || matches!(
+                    callee.as_str(),
+                    "print_str"
+                        | "print_int"
+                        | "print_float"
+                        | "sqrt_f64"
+                        | "abs_f64"
+                        | "int_to_float"
+                        | "float_to_int"
+                )
+            {
                 return args
                     .iter()
                     .any(|a| expr_needs_owned(a, tracked, owned, false));

@@ -1,0 +1,182 @@
+// Core-QME CLBG Benchmark Kernel 3: N-Body 5-Body Solar System Integrator (`blood-benchmarks` / `clbg-kernels`)
+// Domain: IEEE-754 `Float` (`f64`) Symplectic SoA Physics Simulation
+//
+// Demonstrates:
+// - First-class IEEE-754 `Float` (`f64`) literals (decimal & scientific notation) and `sqrt_f64`
+// - Structure-of-Arrays (SoA) flat `unique Array<Float, 35>` buffer with zero inner allocations
+// - Zero-overhead Grade-0 `obs { #probe(...); }` observational probes (erased before MIR/codegen)
+// - Live-evaluable `demo_nbody_1000()` verifying exact CLBG energies `-0.169075164` -> `-0.169087605`
+// - Verified `TS` Semantic Zoom edge collapsing `unique` SoA mutation into `NBodySpec`
+
+spec NBodySpec {
+  predicate valid_steps(steps: Nat) := steps >= 0;
+
+  op run_nbody_spec(steps: Nat) -> Float
+    ensures valid_steps(steps);
+}
+
+// Flat SoA layout for 5 solar-system bodies (`35` `f64` slots):
+//   [0..5]   x
+//   [5..10]  y
+//   [10..15] z
+//   [15..20] vx
+//   [20..25] vy
+//   [25..30] vz
+//   [30..35] mass
+fn init_solar_system() -> unique Array<Float, 35> {
+  let pi: Float = 3.141592653589793;
+  let solar_mass: Float = 4.0 * pi * pi;
+  let days_per_year: Float = 365.24;
+
+  let mut s: unique Array<Float, 35> = Array::fill(35, 0.0);
+
+  // Body 0: Sun
+  s[30] = solar_mass;
+
+  // Body 1: Jupiter
+  s[1] = 4.84143144246472090e+00;
+  s[6] = -1.16032004402742839e+00;
+  s[11] = -1.03622044471123109e-01;
+  s[16] = 1.66007664274403694e-03 * days_per_year;
+  s[21] = 7.69901118419740425e-03 * days_per_year;
+  s[26] = -6.90460016972063023e-05 * days_per_year;
+  s[31] = 9.54791938424326609e-04 * solar_mass;
+
+  // Body 2: Saturn
+  s[2] = 8.34336671824457987e+00;
+  s[7] = 4.12479856412430479e+00;
+  s[12] = -4.03523417114321381e-01;
+  s[17] = -2.76742510726862411e-03 * days_per_year;
+  s[22] = 4.99852801234917238e-03 * days_per_year;
+  s[27] = 2.30417297573763929e-05 * days_per_year;
+  s[32] = 2.85885980666130812e-04 * solar_mass;
+
+  // Body 3: Uranus
+  s[3] = 1.28943695621391310e+01;
+  s[8] = -1.51111514016986312e+01;
+  s[13] = -2.23307578892655734e-01;
+  s[18] = 2.96460137564761618e-03 * days_per_year;
+  s[23] = 2.37847173959480950e-03 * days_per_year;
+  s[28] = -2.96589568540237556e-05 * days_per_year;
+  s[33] = 4.36624404335156298e-05 * solar_mass;
+
+  // Body 4: Neptune
+  s[4] = 1.53796971148509165e+01;
+  s[9] = -2.59193146099879641e+01;
+  s[14] = 1.79258772950371181e-01;
+  s[19] = 2.68067772490389322e-03 * days_per_year;
+  s[24] = 1.62824170038242295e-03 * days_per_year;
+  s[29] = -9.51592254519715870e-05 * days_per_year;
+  s[34] = 5.15138902046611451e-05 * solar_mass;
+
+  // Offset Sun momentum so total system momentum is zero
+  let mut px: Float = 0.0;
+  let mut py: Float = 0.0;
+  let mut pz: Float = 0.0;
+  for i in 0..5 {
+    let m: Float = s[30 + i];
+    px = px + s[15 + i] * m;
+    py = py + s[20 + i] * m;
+    pz = pz + s[25 + i] * m;
+  }
+  s[15] = -px / solar_mass;
+  s[20] = -py / solar_mass;
+  s[25] = -pz / solar_mass;
+
+  return s;
+}
+
+// Computes exact mechanical energy (kinetic + gravitational potential) across all 5 bodies.
+fn energy(s: Array<Float, 35>) -> Float {
+  let mut e: Float = 0.0;
+  for i in 0..5 {
+    let vx: Float = s[15 + i];
+    let vy: Float = s[20 + i];
+    let vz: Float = s[25 + i];
+    let mi: Float = s[30 + i];
+    e = e + 0.5 * mi * (vx * vx + vy * vy + vz * vz);
+    for j in (i + 1)..5 {
+      let dx: Float = s[i] - s[j];
+      let dy: Float = s[5 + i] - s[5 + j];
+      let dz: Float = s[10 + i] - s[10 + j];
+      let dist: Float = sqrt_f64(dx * dx + dy * dy + dz * dz);
+      e = e - (mi * s[30 + j]) / dist;
+    }
+  }
+  return e;
+}
+
+// Advances all 5 bodies in-place by one symplectic Euler step `dt` (zero allocations).
+fn advance(s: unique Array<Float, 35>, dt: Float) -> unique Array<Float, 35> {
+  let mut b: unique Array<Float, 35> = s;
+  for i in 0..5 {
+    let xi: Float = b[i];
+    let yi: Float = b[5 + i];
+    let zi: Float = b[10 + i];
+    let mut vxi: Float = b[15 + i];
+    let mut vyi: Float = b[20 + i];
+    let mut vzi: Float = b[25 + i];
+    let mi: Float = b[30 + i];
+    for j in (i + 1)..5 {
+      let dx: Float = xi - b[j];
+      let dy: Float = yi - b[5 + j];
+      let dz: Float = zi - b[10 + j];
+      let dsq: Float = dx * dx + dy * dy + dz * dz;
+      let dist: Float = sqrt_f64(dsq);
+      let mag: Float = dt / (dsq * dist);
+
+      let mj: Float = b[30 + j];
+      let fi: Float = mj * mag;
+      vxi = vxi - dx * fi;
+      vyi = vyi - dy * fi;
+      vzi = vzi - dz * fi;
+
+      let fj: Float = mi * mag;
+      b[15 + j] = b[15 + j] + dx * fj;
+      b[20 + j] = b[20 + j] + dy * fj;
+      b[25 + j] = b[25 + j] + dz * fj;
+    }
+    b[15 + i] = vxi;
+    b[20 + i] = vyi;
+    b[25 + i] = vzi;
+  }
+  for i in 0..5 {
+    b[i] = b[i] + dt * b[15 + i];
+    b[5 + i] = b[5 + i] + dt * b[20 + i];
+    b[10 + i] = b[10 + i] + dt * b[25 + i];
+  }
+  return b;
+}
+
+// Runs `steps` symplectic steps with `dt = 0.01` and returns the final system energy.
+fn run_nbody(steps: Nat) -> Float {
+  let mut state: unique Array<Float, 35> = init_solar_system();
+  let dt: Float = 0.01;
+  obs { #probe(steps, state); }
+  for _ in 0..steps {
+    state = advance(state, dt);
+  }
+  let final_e: Float = energy(state);
+  obs { #probe(final_e); }
+  return final_e;
+}
+
+// Zero-arg runnable demo: returns `(initial_energy, energy_after_1000_steps)`.
+// Exact CLBG 9-digit reference: `(-0.169075164, -0.169087605)`.
+fn demo_nbody_1000() -> (Float, Float) {
+  let mut state: unique Array<Float, 35> = init_solar_system();
+  let e0: Float = energy(state);
+  for _ in 0..1000 {
+    state = advance(state, 0.01);
+  }
+  let e1: Float = energy(state);
+  obs { #probe(e0, e1); }
+  return (e0, e1);
+}
+
+zoom NBodyZoom : run_nbody <=[TS] NBodySpec {
+  sequential_bounded: true;
+  invariant valid_steps(steps);
+  witness step_count := steps;
+  collapse mode state: unique -> pure;
+}

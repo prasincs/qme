@@ -262,6 +262,7 @@ impl DebugZoomCollector {
         match expr {
             Expr::Unit(_)
             | Expr::Int(_, _)
+            | Expr::Float(_, _)
             | Expr::Bool(_, _)
             | Expr::Str(_, _)
             | Expr::Var(_, _) => {}

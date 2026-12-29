@@ -31,6 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Verify Stage A & Stage B Frozen SHA-256 Manifest
         run: sha256sum -c specs/SHA256SUMS
@@ -51,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Run Gate 1 Soundness Fuzzing (proptest + bolero across 7 frozen properties)
         env:
@@ -74,11 +77,14 @@ jobs:
           cargo test --release -p qme-core --test m2_lang_features -- --nocapture
           cargo test --release -p qme-core --test m25_credibility_fixes -- --nocapture
           cargo test --release -p qme-core --test m3_channel_oracle -- --nocapture
+          cargo test --release -p qme-core --test m4_types_and_clbg -- --nocapture
           cargo test --release -p qme-core --test tree_perf_bench -- --nocapture
           cargo test --release -p qme-core --test native_codegen_bench -- --nocapture
-      - name: Run Gate 3 Systems, Incremental Salsa & Semantic Zoom Benchmarks
+          cargo test --release -p qme-salsa --test cross_module_compile_scale -- --nocapture
+      - name: Run Gate 3 Systems, Incremental Salsa, Semantic Zoom & Wasm32 Benchmarks
         run: |
           cargo run --release -p qme-harness -- gate3
+          cargo run --release -p qme-harness -- wasm-bench
 
   gate2-lean-doppio:
     name: Gate 2 Lean 4 v4.37.0 + Comparator + Pinned Doppio

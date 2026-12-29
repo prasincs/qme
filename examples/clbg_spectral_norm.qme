@@ -1,0 +1,89 @@
+// Core-QME CLBG Benchmark Kernel 4: Spectral-Norm Power Iteration (`blood-benchmarks` / `clbg-kernels`)
+// Domain: Dense Matrix-Vector Power Iteration over IEEE-754 `Float` (`f64`)
+//
+// Demonstrates:
+// - IEEE-754 `Float` arithmetic with explicit `int_to_float(x)` conversion & `sqrt_f64`
+// - Zero-allocation `unique Array<Float, n>` scratch buffer reuse across 10 power iterations
+// - Zero-overhead Grade-0 `obs { #probe(...); }` observational probes (erased before MIR/codegen)
+// - Live-evaluable `demo_spectral_norm_20()`, `spectral_norm(100) == 1.274219991`, and official CLBG `spectral_norm(5500) == 1.274224153`
+// - Verified `TS` Semantic Zoom edge collapsing `unique` scratch buffers into `SpectralNormSpec`
+
+spec SpectralNormSpec {
+  predicate valid_dim(n: Nat) := n >= 1;
+
+  op spectral_norm_spec(n: Nat) -> Float
+    ensures valid_dim(n);
+}
+
+// Evaluates element A[i, j] = 1 / ((i + j) * (i + j + 1) / 2 + i + 1).
+fn eval_a(i: Int, j: Int) -> Float {
+  let ij: Int = i + j;
+  let denom: Int = (ij * (ij + 1)) / 2 + i + 1;
+  return 1.0 / int_to_float(denom);
+}
+
+// Computes `out = A * u` in-place using a `unique` destination array.
+fn eval_a_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+  let mut dst: unique Array<Float, n> = out;
+  for i in 0..n {
+    let mut sum: Float = 0.0;
+    for j in 0..n {
+      sum = sum + eval_a(i, j) * u[j];
+    }
+    dst[i] = sum;
+  }
+  return dst;
+}
+
+// Computes `out = A^T * u` in-place using a `unique` destination array.
+fn eval_at_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+  let mut dst: unique Array<Float, n> = out;
+  for i in 0..n {
+    let mut sum: Float = 0.0;
+    for j in 0..n {
+      sum = sum + eval_a(j, i) * u[j];
+    }
+    dst[i] = sum;
+  }
+  return dst;
+}
+
+// Standard CLBG 10-iteration power method returning `sqrt((u . v) / (v . v))`.
+fn spectral_norm(n: Nat) -> Float {
+  let mut u: unique Array<Float, n> = Array::fill(n, 1.0);
+  let mut v: unique Array<Float, n> = Array::fill(n, 0.0);
+  let mut tmp: unique Array<Float, n> = Array::fill(n, 0.0);
+
+  for iter in 0..10 {
+    tmp = eval_a_times_u(n, u, tmp);
+    v = eval_at_times_u(n, tmp, v);
+    tmp = eval_a_times_u(n, v, tmp);
+    u = eval_at_times_u(n, tmp, u);
+    obs { #probe(iter, u, v); }
+  }
+
+  let mut vbv: Float = 0.0;
+  let mut vv: Float = 0.0;
+  for i in 0..n {
+    let vi: Float = v[i];
+    vbv = vbv + u[i] * vi;
+    vv = vv + vi * vi;
+  }
+  let res: Float = sqrt_f64(vbv / vv);
+  obs { #probe(vbv, vv, res); }
+  return res;
+}
+
+// Zero-arg runnable demo for fast interpreter + native parity verification.
+fn demo_spectral_norm_20() -> Float {
+  return spectral_norm(20);
+}
+
+zoom SpectralNormZoom : spectral_norm <=[TS] SpectralNormSpec {
+  sequential_bounded: true;
+  invariant valid_dim(n);
+  witness dim_bound := n;
+  collapse mode u: unique -> pure;
+  collapse mode v: unique -> pure;
+  collapse mode tmp: unique -> pure;
+}

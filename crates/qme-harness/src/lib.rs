@@ -11,3 +11,4 @@ pub mod governance;
 pub mod mcp;
 pub mod playground;
 pub mod preflight;
+pub mod wasm_bench;
