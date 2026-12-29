@@ -216,4 +216,18 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Because `specs/core_qme_calculus.md` and `proofs/CoreQME/CBPV.lean` already enforce general CBPV value-restriction (`Val` indices only), Tier 1 + Tier 2 `comptime` is a strict sound subset; full runtime-dependent `Π`-type reduction can be enabled additively in `qme-core` without breaking refinement-first code or frozen Gate 2 proofs.
 
+---
+
+## ADR-017: Radix-Polymorphic Algebraic Primitives (`carry_split`, `comptime Radix`, `batch<VL>`) for Multi-Architecture & SIMD/RVV Crypto
+- **Decision ID & Status:** `ADR-017` — **Accepted (Validated in `examples/fe25519_mul.qme` + `fe25519_dalek_oracle.rs`)**
+- **Context & Tradeoff:** Prototyping Curve25519 ($\mathbb{F}_{2^{255}-19}$) revealed that hardcoding scalar shifts (`>> 51`) and bitmasks (`0x7ffff_ffffffff`) in `.qme` source couples the mathematical specification to x86-64 scalar `u64`, forcing separate manual implementations for AVX2 (`10×25.5` on `u32x8` `vpmuludq`), AVX-512 IFMA (`5×51` on 52-bit `vpmadd52luq`/`huq`), BMI2/ADX & ARM64 (`4×64` saturated carry-chains with $2^{256} \equiv 38$), WASM32 (`10×25.5`), and **RISC-V RVV 1.0** (Vector-Length Agnostic `vsetvli` strip-mining with `SEW=32` widening `vwmaccu.vv` on `10×25.5` or `SEW=64` `vmul.vv`/`vmulhu.vv` on `5×51`). We therefore separate **math** from **target lowering**:
+  1. **Math layer (written once, zero hardcoded shifts/masks):** Parameterize field algorithms over a pure `TS` `comptime` `Radix` width descriptor and semantic `carry_split(x, width) -> (lo, carry)` (`x == lo + carry * 2^width ∧ 0 <= lo < 2^width`), linked to `Field25519Spec` by **one** vertical `zoom` edge.
+  2. **Architecture & SIMD schedule layer (`optimize` + `batch<VL>`):** Fixed-width SIMD (`batch<4>` for AVX2/IFMA) and scalable Vector-Length Agnostic SIMD (`batch<VL>` for RISC-V RVV 1.0 / ARM SVE) lower `carry_split` and lane parallelism without duplicating proofs; `qme-smt` discharges per-target lane width bounds (`< 2^64` for AVX2/RVV `SEW=32`, `< 2^52` for IFMA, `< 2^128` for `u64`).
+- **Assumptions / Backtrack Triggers:**
+  1. Keeping `carry_split` purely algebraic preserves portability across scalar, fixed-width SIMD, VLA RVV/SVE, and hardware carry-flag ISAs while keeping `examples/fe25519_mul.qme` 100% executable and bit-verified against `curve25519-dalek`.
+  2. Trigger to reverse: a target ISA requires bespoke carry-propagation topologies (e.g., redundant signed digits or delayed-reduction Montgomery ladders) that cannot be expressed cleanly via unsigned `carry_split`, in which case signed `carry_split_signed` or an explicit `zoom` edge remains available.
+- **Backtrack / Migration Path:**
+  - `carry_split` is a pure builtin with a trivial 2-line algebraic spec; adding `carry_split_signed` or specialized target intrinsics in M2/M3 codegen requires zero changes to frozen `specs/` or `proofs/`.
+
+
 

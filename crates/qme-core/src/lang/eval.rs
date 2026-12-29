@@ -431,7 +431,7 @@ fn eval_fn_with_args(
     for (param, val) in f.params.iter().zip(args) {
         env.insert(param.name.clone(), val);
     }
-    let mut fuel = 500_000usize;
+    let mut fuel = 5_000_000usize;
     match eval_block(&f.body, &mut env, fns, &mut fuel)? {
         Control::Return(v) | Control::Value(v) => Ok(v),
     }
@@ -684,6 +684,21 @@ fn eval_expr(
                 };
                 let init = eval_expr(&args[1], env, fns, fuel)?;
                 return Ok(EvalValue::Array(vec![init; len]));
+            }
+            if callee == "carry_split" && args.len() == 2 {
+                let x = match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Int(n) if n >= 0 => n,
+                    other => return Err(format!("carry_split expected non-negative Int, got {other}")),
+                };
+                let width = match eval_expr(&args[1], env, fns, fuel)? {
+                    EvalValue::Int(w) if (1..126).contains(&w) => w as u32,
+                    other => return Err(format!("carry_split expected width in 1..126, got {other}")),
+                };
+                let mask = (1i128 << width) - 1;
+                return Ok(EvalValue::Tuple(vec![
+                    EvalValue::Int(x & mask),
+                    EvalValue::Int(x >> width),
+                ]));
             }
             if let Some(target_fn) = fns.get(callee) {
                 if target_fn.params.len() != args.len() {

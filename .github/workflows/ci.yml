@@ -89,5 +89,6 @@ jobs:
           echo "ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa  $HOME/.cache/core-qme/bin/doppio" | sha256sum -c -
       - name: Run Gate 2 (lake build + AxiomAudit + leanexport + con-ron --compare + doppio)
         run: |
+          cargo build --release -p qme-hooks
           cargo run -p qme-harness -- gate2
           cargo test -p qme-harness --test integration_tests
