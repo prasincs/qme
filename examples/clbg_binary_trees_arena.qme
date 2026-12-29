@@ -1,0 +1,108 @@
+// Core-QME CLBG Benchmark Kernel 2: Binary-Trees Flat Arena (`blood-benchmarks` `clbg-binary-trees-arena`)
+// Domain: Flat-Arena Tree Construction & Checksum Traversal (Zero `Box` Heap Churn!)
+//
+// Demonstrates:
+// - Flat `unique Array<Int, cap>` node arena storing interleaved `(left, right)` child indices
+//   at `arena[2 * id]` and `arena[2 * id + 1]` (`-1` = leaf sentinel) — ZERO per-node heap allocations!
+// - Zero-copy read-only traversal `check_tree(arena, id)` lowered to `&[i64]` slice borrow
+// - Grade-0 `obs { #probe(...); }` observational probes (erased with `0 B` binary overhead)
+// - Live-evaluable `demo_binary_trees_6()` and Verified `TS` Semantic Zoom edge
+
+spec BinaryTreesArenaSpec {
+  predicate valid_depth(d: Nat) := d >= 4;
+
+  op stretch_and_check_spec(max_depth: Nat) -> Int
+    ensures valid_depth(max_depth) => (res > 0);
+}
+
+// Recursively constructs a complete binary tree of `depth` rooted at slot `id` inside `arena`.
+// Subtree node layout is contiguous in pre-order:
+//   - left subtree root  = `id + 1`
+//   - right subtree root = `id + (1 << depth)` (skips the `(1 << depth) - 1` left-subtree nodes)
+fn make_tree_into(
+  arena: unique Array<Int, cap>,
+  id: Int,
+  depth: Int,
+) -> unique Array<Int, cap> {
+  let mut a: unique Array<Int, cap> = arena;
+  let base: Int = 2 * id;
+  if depth == 0 {
+    a[base] = -1;
+    a[base + 1] = -1;
+    return a;
+  }
+  let left_id: Int = id + 1;
+  let right_id: Int = id + (1 << depth);
+  a[base] = left_id;
+  a[base + 1] = right_id;
+  a = make_tree_into(a, left_id, depth - 1);
+  a = make_tree_into(a, right_id, depth - 1);
+  return a;
+}
+
+// Read-only recursive tree checksum: counts total nodes reachable from `id`.
+// Never mutates `arena` -> native backend lowers `arena` to zero-copy `&[i64]`!
+fn check_tree(arena: unique Array<Int, cap>, id: Int) -> Int {
+  let left: Int = arena[2 * id];
+  if left < 0 {
+    return 1;
+  }
+  let right: Int = arena[2 * id + 1];
+  return 1 + check_tree(arena, left) + check_tree(arena, right);
+}
+
+// Allocates a single flat `unique` arena for one tree of `depth`, builds it, and checks it.
+fn build_and_check_tree(depth: Int) -> Int {
+  let nodes: Int = (1 << (depth + 1)) - 1;
+  let mut arena: unique Array<Int, cap> = Array::fill(2 * nodes, -1);
+  arena = make_tree_into(arena, 0, depth);
+  return check_tree(arena, 0);
+}
+
+// Classic CLBG `binary-trees` protocol using flat arenas:
+// 1. Build & check stretch tree at `max_depth + 1`
+// 2. Build long-lived tree at `max_depth` (kept live across the depth sweep)
+// 3. Sweep `d = 4, 6, ..., max_depth` with `1 << (max_depth - d + 4)` trees each
+// 4. Check long-lived tree and return combined exact checksum
+fn stretch_and_check(max_depth: Nat) -> Int {
+  let min_depth: Int = 4;
+  let mut effective_max: Int = max_depth;
+  if effective_max < min_depth + 2 {
+    effective_max = min_depth + 2;
+  }
+
+  let stretch_depth: Int = effective_max + 1;
+  let stretch_check: Int = build_and_check_tree(stretch_depth);
+
+  let long_nodes: Int = (1 << (effective_max + 1)) - 1;
+  let mut long_arena: unique Array<Int, cap> = Array::fill(2 * long_nodes, -1);
+  long_arena = make_tree_into(long_arena, 0, effective_max);
+
+  let mut checksum: Int = 0;
+  let mut d: Int = min_depth;
+  while d <= effective_max {
+    let iterations: Int = 1 << (effective_max - d + min_depth);
+    let mut depth_check: Int = 0;
+    for _i in 0..iterations {
+      depth_check = depth_check + build_and_check_tree(d);
+    }
+    checksum = checksum + depth_check;
+    obs { #probe(d, iterations, depth_check); }
+    d = d + 2;
+  }
+
+  let long_check: Int = check_tree(long_arena, 0);
+  return stretch_check + checksum + long_check;
+}
+
+// Zero-arg runnable demo: exact checksum for `max_depth = 6` -> 255 + 1984 + 2032 + 127 = 4398.
+fn demo_binary_trees_6() -> Int {
+  return stretch_and_check(6);
+}
+
+zoom BinaryTreesArenaZoom : stretch_and_check <=[TS] BinaryTreesArenaSpec {
+  sequential_bounded: true;
+  invariant valid_depth(max_depth) && checksum >= 0;
+  witness tree_node_sum := stretch_check + checksum + long_check;
+  collapse mode long_arena: unique -> pure;
+}

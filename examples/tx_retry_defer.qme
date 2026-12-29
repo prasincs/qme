@@ -9,6 +9,14 @@
 effect Yield : LinearOneShot   { op yield() -> () }
 effect Abort : AbortiveOneShot { op fail(code: Int) -> () }
 
+extern fn tx_abort(tx: 1 once unique TxHandle) -> ();
+extern fn conn_release(conn: 1 once unique ConnHandle) -> ();
+extern fn tx_try_commit(
+  tx: 1 once unique TxHandle,
+  conn: 1 once unique ConnHandle,
+  amount: Int,
+) -> Bool;
+
 spec AtomicTxSpec {
   op commit_transfer(amount: Int) -> Bool
     ensures amount > 0 => (tx_committed || tx_rolled_back);
@@ -29,28 +37,29 @@ fn commit_with_backoff(
   conn: 1 once unique ConnHandle,
   amount: Int,
   max_retries: Nat,
-  y: Cap<Yield>,
   a: Cap<Abort>,
-) -> Bool ! (Yield + Abort) {
-  defer tx => rollback_tx(tx) {
-    defer conn => close_conn(conn) {
-      if amount <= 0 {
-        let _ = perform a.fail(400);
-      }
+) -> Bool ! Abort {
+  provide y : Cap<Yield> {
+    defer tx => rollback_tx(tx) {
+      defer conn => close_conn(conn) {
+        if amount <= 0 {
+          let _ = perform a.fail(400);
+        }
 
-      for attempt in 0..max_retries {
-        obs { #probe(attempt, amount); }
-        let _ = perform y.yield();
+        for attempt in 0..max_retries {
+          obs { #probe(attempt, amount); }
+          let _ = perform y.yield();
+        }
       }
     }
-  }
+  };
 
   let ok: Bool = tx_try_commit(tx, conn, amount);
   return ok;
 }
 
 zoom TxCommitEdge : commit_with_backoff <=[LIVE] AtomicTxSpec {
-  invariant tx_balanced && conn_closed_on_exit;
+  invariant (amount > 0 => (tx_committed || tx_rolled_back)) && (ok == res);
   witness commit_witness := fair_tx_journal(tx, conn);
   collapse mode tx: once unique -> pure via lexical_defer;
   collapse mode conn: once unique -> pure via lexical_defer;

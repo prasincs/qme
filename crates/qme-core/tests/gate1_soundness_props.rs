@@ -1654,7 +1654,11 @@ fn expr_contains_grade0(expr: &Expr) -> bool {
         | Expr::DefEq { .. }
         | Expr::Forall { .. }
         | Expr::Exists { .. } => true,
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => false,
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _) => false,
         Expr::Binary { lhs, rhs, .. } => expr_contains_grade0(lhs) || expr_contains_grade0(rhs),
         Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
             expr_contains_grade0(operand)

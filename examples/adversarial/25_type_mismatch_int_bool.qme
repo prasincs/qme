@@ -1,0 +1,7 @@
+// expect-error: E-Type-Mismatch
+// M2.5 Credibility Fix: real base type checking rejects `let x: Int = true;` and mismatched ops.
+
+fn bad_int_bool() -> Int {
+  let x: Int = true;
+  return x;
+}

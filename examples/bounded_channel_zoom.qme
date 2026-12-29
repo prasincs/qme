@@ -8,12 +8,24 @@
 effect Yield  : LinearOneShot   { op yield() -> () }
 effect Cancel : AbortiveOneShot { op abort() -> () }
 
+spec ChannelL1 {
+  invariant ring_l1.head < cap && ring_l1.len <= cap && cap > 0;
+  op push_ring(ring_l1: unique RingBuf, val: Int, cap: Nat) -> (unique RingBuf, Bool)
+    ensures ring_l1.len <= cap;
+}
+
+spec ChannelL2 {
+  invariant itree_l2.buf.len() <= cap && cap > 0;
+  op step_itree(tx: 1 once Sender, rx: 1 once Receiver, sched: FairSched) -> Bool
+    ensures itree_l2.closed == false => itree_l2.buf.len() <= cap;
+}
+
 spec AsyncChannelL3 {
-  invariant buf.len() <= cap;
+  invariant spec_l3.buf.len() <= cap && fair_log_fulfilled;
   op close_tx(tx: 1 once Sender) -> ()
-    ensures closed == true && buf == old(buf);
+    ensures spec_l3.closed == true && spec_l3.buf == old(spec_l3.buf);
   op close_rx(rx: 1 once Receiver) -> Seq<T>
-    ensures closed == true && buf == Seq::empty() && res == old(buf);
+    ensures spec_l3.closed == true && spec_l3.buf == Seq::empty() && res == old(spec_l3.buf);
 }
 
 fn push_slot(buf: unique RingBuf, val: Int, cap: Nat) -> (unique RingBuf, Bool) {
@@ -23,25 +35,23 @@ fn push_slot(buf: unique RingBuf, val: Int, cap: Nat) -> (unique RingBuf, Bool) 
   return (buf2, true);
 }
 
-zoom E01 : L0 <=[TS] L1 {
+zoom E01 : push_slot <=[TS] ChannelL1 {
   sequential_bounded: true;
-  invariant ring_l0.head == ring_l1.head && ring_l0.len == ring_l1.len && cap > 0;
-  witness slot_idx := (head + len) % cap;
-  preserve mode ring_buf: unique -> unique;
-  preserve mode tx: once -> once;
-  preserve mode rx: once -> once;
+  invariant buf.head == ring_l1.head && buf.len == ring_l1.len && cap > 0;
+  witness slot_idx := (buf.head + buf.len) % cap;
+  preserve mode buf: unique -> unique;
 }
 
-zoom E12 : L1 <=[LIVE] L2 {
+zoom E12 : ChannelL1 <=[LIVE] ChannelL2 {
   invariant to_seq(ring_l1.arr, ring_l1.head, ring_l1.len) == itree_l2.buf && itree_l2.buf.len() <= cap;
-  witness buf_seq := slice_ring(arr, head, len);
-  collapse mode ring_buf: unique -> pure;
+  witness buf_seq := slice_ring(ring_l1, cap);
+  collapse mode ring_l1: unique -> pure;
   preserve mode tx: once -> once;
   preserve mode rx: once -> once;
   preserve effect Yield;
 }
 
-zoom E23 : L2 <=[LIVE] L3 {
+zoom E23 : ChannelL2 <=[LIVE] AsyncChannelL3 {
   invariant itree_l2.buf == spec_l3.buf && itree_l2.closed == spec_l3.closed && fair_log_fulfilled;
   witness ghost_log := lion_accept_fulfill_trace(sched);
   preserve mode tx: once -> once;

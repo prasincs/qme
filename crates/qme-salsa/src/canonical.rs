@@ -10,10 +10,10 @@ use crate::DefinitionHash;
 use crate::infotree::{DefKind, ObsProbeKind, ObsProbeMarker};
 use qme_core::cbpv::Universe;
 use qme_core::lang::ast::{
-    Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param,
-    Pattern, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl, StructField,
-    TupleBinding, TypeExpr, TypeKind, WitnessDecl, ZoomChainDecl, ZoomDecl, ZoomEffectRule,
-    ZoomModeRule,
+    Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl, Item, MatchArm,
+    Param, Pattern, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl,
+    StructField, TupleBinding, TypeExpr, TypeKind, WitnessDecl, ZoomChainDecl, ZoomDecl,
+    ZoomEffectRule, ZoomModeRule,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -27,6 +27,7 @@ pub fn item_name(item: &Item) -> &str {
         Item::Spec(d) => &d.name,
         Item::Struct(d) => &d.name,
         Item::Enum(d) => &d.name,
+        Item::ExternFn(d) => &d.name,
         Item::Fn(d) => &d.name,
         Item::Zoom(d) => &d.name,
         Item::ZoomChain(d) => &d.name,
@@ -40,6 +41,7 @@ pub fn item_kind(item: &Item) -> DefKind {
         Item::Spec(_) => DefKind::Spec,
         Item::Struct(_) => DefKind::Struct,
         Item::Enum(_) => DefKind::Enum,
+        Item::ExternFn(_) => DefKind::ExternFn,
         Item::Fn(_) => DefKind::Fn,
         Item::Zoom(_) => DefKind::Zoom,
         Item::ZoomChain(_) => DefKind::ZoomChain,
@@ -53,6 +55,7 @@ pub fn item_span(item: &Item) -> Span {
         Item::Spec(d) => d.span,
         Item::Struct(d) => d.span,
         Item::Enum(d) => d.span,
+        Item::ExternFn(d) => d.span,
         Item::Fn(d) => d.span,
         Item::Zoom(d) => d.span,
         Item::ZoomChain(d) => d.span,
@@ -144,6 +147,13 @@ pub fn strip_spans_item(item: &Item) -> Item {
                 .collect(),
             span: ZERO_SPAN,
         }),
+        Item::ExternFn(d) => Item::ExternFn(ExternFnDecl {
+            name: d.name.clone(),
+            params: d.params.iter().map(strip_spans_param).collect(),
+            ret_ty: strip_spans_type(&d.ret_ty),
+            effects: d.effects.clone(),
+            span: ZERO_SPAN,
+        }),
         Item::Fn(d) => Item::Fn(FnDecl {
             is_comptime: d.is_comptime,
             name: d.name.clone(),
@@ -221,6 +231,7 @@ fn strip_spans_type(ty: &TypeExpr) -> TypeExpr {
         TypeKind::Bool => TypeKind::Bool,
         TypeKind::Nat => TypeKind::Nat,
         TypeKind::Int => TypeKind::Int,
+        TypeKind::String => TypeKind::String,
         TypeKind::View => TypeKind::View,
         TypeKind::Cap(eff) => TypeKind::Cap(eff.clone()),
         TypeKind::Named {
@@ -479,6 +490,7 @@ fn strip_spans_expr(expr: &Expr) -> Expr {
         Expr::Unit(_) => Expr::Unit(ZERO_SPAN),
         Expr::Int(v, _) => Expr::Int(*v, ZERO_SPAN),
         Expr::Bool(b, _) => Expr::Bool(*b, ZERO_SPAN),
+        Expr::Str(s, _) => Expr::Str(s.clone(), ZERO_SPAN),
         Expr::Var(s, _) => Expr::Var(s.clone(), ZERO_SPAN),
         Expr::Binary { op, lhs, rhs, .. } => Expr::Binary {
             op: *op,
@@ -660,6 +672,15 @@ pub fn extract_direct_deps(item: &Item) -> Vec<String> {
                 }
             }
         }
+        Item::ExternFn(d) => {
+            for eff in &d.effects {
+                deps.insert(eff.clone());
+            }
+            for p in &d.params {
+                collect_deps_type(&p.ty, &mut deps);
+            }
+            collect_deps_type(&d.ret_ty, &mut deps);
+        }
         Item::Fn(d) => {
             for eff in &d.effects {
                 deps.insert(eff.clone());
@@ -696,7 +717,12 @@ pub fn extract_direct_deps(item: &Item) -> Vec<String> {
 
 fn collect_deps_type(ty: &TypeExpr, out: &mut BTreeSet<String>) {
     match &ty.kind {
-        TypeKind::Unit | TypeKind::Bool | TypeKind::Nat | TypeKind::Int | TypeKind::View => {}
+        TypeKind::Unit
+        | TypeKind::Bool
+        | TypeKind::Nat
+        | TypeKind::Int
+        | TypeKind::String
+        | TypeKind::View => {}
         TypeKind::Cap(eff) => {
             out.insert(eff.clone());
         }
@@ -842,7 +868,7 @@ fn collect_deps_block(block: &Block, out: &mut BTreeSet<String>) {
 
 fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) => {}
+        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {}
         Expr::Var(name, _) => {
             if let Some((prefix, _)) = name.split_once("::") {
                 out.insert(prefix.to_string());
@@ -1006,7 +1032,11 @@ fn collect_obs_block(block: &Block, out: &mut Vec<ObsProbeMarker>) {
 
 fn collect_obs_expr(expr: &Expr, out: &mut Vec<ObsProbeMarker>) {
     match expr {
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => {}
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _) => {}
         Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
             collect_obs_expr(lhs, out);
             collect_obs_expr(rhs, out);

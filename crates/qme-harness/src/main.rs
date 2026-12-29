@@ -2,6 +2,7 @@
 //!
 //! Subcommands:
 //! - `check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]`
+//! - `compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]`
 //! - `repl`
 //! - `suite [<dir>]`
 //! - `demo [--html <path>]`
@@ -12,13 +13,16 @@
 
 #![forbid(unsafe_code)]
 
+use qme_core::codegen_rust::IntWidth;
 use qme_harness::acp::{run_acp_stdio_bridge, run_acp_subprocess_probe};
 use qme_harness::demo::run_demo;
 use qme_harness::gate1::run_gate1;
 use qme_harness::gate2::run_gate2;
 use qme_harness::governance::run_governance_checks;
 use qme_harness::mcp::run_mcp_stdio_server;
-use qme_harness::playground::{CheckOptions, run_check_file, run_repl, run_suite};
+use qme_harness::playground::{
+    CheckOptions, CompileOptions, run_check_file, run_compile_file, run_repl, run_suite,
+};
 use qme_harness::preflight::{GateKind, run_gate_preflight};
 use std::env;
 use std::path::PathBuf;
@@ -41,6 +45,8 @@ fn print_help() {
     println!("Usage:");
     println!("  qme-harness check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & statically check a `.qme` file");
+    println!("  qme-harness compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]");
+    println!("                                      Emit Grade-0-erased Rust and/or compile native `-O3` binary");
     println!("  qme-harness repl                    Start interactive `.qme` playground REPL");
     println!("  qme-harness suite [<dir>]           Run `.qme` examples & adversarial soundness suite");
     println!("  qme-harness demo [--html <path>]    Run live qme-hooks + Core-QME demos & emit HTML/SVG snapshot");
@@ -104,6 +110,72 @@ fn main() -> ExitCode {
                 Ok(false) => ExitCode::FAILURE,
                 Err(err) => {
                     eprintln!("qme-harness check error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "compile" => {
+            let Some(file_arg) = args.get(1) else {
+                eprintln!("qme-harness error: `compile` requires a `.qme` file path");
+                return ExitCode::FAILURE;
+            };
+            let file_path = PathBuf::from(file_arg);
+            let mut opts = CompileOptions::default();
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--emit-rust" => {
+                        let Some(out) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--emit-rust` requires an output `.rs` path");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.emit_rust = Some(PathBuf::from(out));
+                        i += 2;
+                    }
+                    "--out" => {
+                        let Some(out) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--out` requires an output binary path");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.out_bin = Some(PathBuf::from(out));
+                        i += 2;
+                    }
+                    "--int-width" => {
+                        let Some(width) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--int-width` requires `i64` or `i128`");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.int_width = match width.as_str() {
+                            "i64" => IntWidth::I64,
+                            "i128" => IntWidth::I128,
+                            other => {
+                                eprintln!(
+                                    "qme-harness error: unsupported `--int-width` value `{other}` (expected `i64` or `i128`)"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        i += 2;
+                    }
+                    "--entry" => {
+                        let Some(fn_name) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--entry` requires a function name");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.entry = Some(fn_name.clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("qme-harness error: unknown flag `{other}` for `compile`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            match run_compile_file(&file_path, &opts) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(err) => {
+                    eprintln!("qme-harness compile error: {err}");
                     ExitCode::FAILURE
                 }
             }

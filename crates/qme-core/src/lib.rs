@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cbpv;
+pub mod codegen_rust;
 pub mod effects;
 pub mod lang;
 pub mod modes;

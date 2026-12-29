@@ -1,0 +1,20 @@
+// expect-error: E-Zoom-OnceCollapse
+// M2.5 Credibility Fix: typing `via lexical_defer` in a `zoom` block without an actual
+// verified `defer` statement on that binding in the source function MUST be rejected!
+
+extern fn consume_handle(h: 1 once Handle) -> ();
+
+spec HandleSpec {
+  op run_handle() -> ();
+}
+
+fn no_actual_defer(h: 1 once Handle) -> () {
+  consume_handle(h);
+  return ();
+}
+
+zoom FakeLexicalDefer : no_actual_defer <=[LIVE] HandleSpec {
+  invariant res == res;
+  witness discharged := h;
+  collapse mode h: once -> pure via lexical_defer;
+}

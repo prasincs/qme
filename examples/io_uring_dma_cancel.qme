@@ -9,6 +9,13 @@
 effect Yield : LinearOneShot   { op yield() -> () }
 effect Abort : AbortiveOneShot { op cancel(code: Int) -> () }
 
+extern fn cqe_drain_and_free(ticket: 1 once unique DmaTicket) -> ();
+extern fn submit_sqe(buf: 1 unique IdleBuf) -> 1 once unique DmaTicket;
+extern fn await_cqe(
+  ticket: 1 once unique DmaTicket,
+  y: Cap<Yield>,
+) -> 1 unique CompletedBuf ! Yield;
+
 spec DmaReadSpec {
   op dma_read(len: Nat) -> Bool
     ensures len >= 0 => (buf_reclaimed && !dma_uaf);
@@ -26,27 +33,28 @@ fn cancel_and_drain_cqe(
 fn dma_read_cancel_safe(
   buf: 1 unique IdleBuf,
   should_abort: Bool,
-  y: Cap<Yield>,
   a: Cap<Abort>,
-) -> 1 unique CompletedBuf ! (Yield + Abort) {
+) -> 1 unique CompletedBuf ! Abort {
   let ticket: 1 once unique DmaTicket = submit_sqe(buf);
 
-  // `defer` covers ONLY the in-flight abortable suspension window.
-  // Normal completion consumption happens strictly AFTER exiting this scope (Live Crack A safe).
-  defer ticket => cancel_and_drain_cqe(ticket, y) {
-    obs { #probe(should_abort); }
-    let _ = perform y.yield();
-    if should_abort {
-      let _ = perform a.cancel(125);
+  let done: 1 unique CompletedBuf = provide y : Cap<Yield> {
+    // `defer` covers ONLY the in-flight abortable suspension window.
+    // Normal completion consumption happens strictly AFTER exiting this scope (Live Crack A safe).
+    defer ticket => cancel_and_drain_cqe(ticket, y) {
+      obs { #probe(should_abort); }
+      let _ = perform y.yield();
+      if should_abort {
+        let _ = perform a.cancel(125);
+      }
     }
-  }
 
-  let done: 1 unique CompletedBuf = await_cqe(ticket, y);
+    await_cqe(ticket, y)
+  };
   return done;
 }
 
 zoom IoUringDmaZoom : dma_read_cancel_safe <=[LIVE] DmaReadSpec {
-  invariant sqe_cqe_paired && zero_dma_uaf;
+  invariant buf_reclaimed && !dma_uaf && done == res;
   witness dma_ticket_state := ring_inflight_ledger(ticket);
   collapse mode ticket: once unique -> pure via lexical_defer;
   collapse effect Yield via context_local;

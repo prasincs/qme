@@ -25,6 +25,7 @@ pub enum DefKind {
     Spec,
     Struct,
     Enum,
+    ExternFn,
     Fn,
     Zoom,
     ZoomChain,
@@ -37,6 +38,7 @@ impl DefKind {
             Self::Spec => "spec",
             Self::Struct => "struct",
             Self::Enum => "enum",
+            Self::ExternFn => "extern_fn",
             Self::Fn => "fn",
             Self::Zoom => "zoom",
             Self::ZoomChain => "zoom_chain",
@@ -196,6 +198,7 @@ pub struct DefCheckSummary {
     pub verified_edge: Option<VerifiedZoomEdge>,
     pub verified_chain: Option<VerifiedZoomChain>,
     pub debug_zoom: Option<InferredDebugZoom>,
+    pub smt_discharged: usize,
 }
 
 impl DefCheckSummary {

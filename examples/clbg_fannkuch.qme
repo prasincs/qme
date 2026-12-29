@@ -1,0 +1,111 @@
+// Core-QME CLBG Benchmark Kernel 1: Fannkuch-Redux (`blood-benchmarks` / `bvr41`)
+// Domain: Permutation Generation & In-Place Prefix-Reversal Counting
+//
+// Demonstrates:
+// - `unique Array<Int, n>` with direct in-place `arr[i] = v` index assignments (zero clones!)
+// - Zero-overhead Grade-0 `obs { #probe(...); }` observational probes (erased before MIR/codegen)
+// - Live-evaluable `demo_fannkuch_7()` matching exact CLBG reference `(checksum = 228, max_flips = 16)`
+// - Verified `TS` Semantic Zoom edge collapsing `unique` in-place buffer reuse into `FannkuchSpec`
+
+spec FannkuchSpec {
+  predicate valid_n(n: Nat) := n >= 1;
+
+  op fannkuch_spec(n: Nat) -> (Int, Int)
+    ensures valid_n(n) => (res.1 >= 0);
+}
+
+// Classic CLBG `fannkuch-redux(n)` returning `(checksum, max_flips)`.
+// Uses strictly in-place `unique` permutation & Lehmer-count arrays with zero inner allocations.
+fn fannkuch_redux(n: Nat) -> (Int, Int) {
+  let mut perm: unique Array<Int, n> = Array::fill(n, 0);
+  let mut perm1: unique Array<Int, n> = Array::fill(n, 0);
+  let mut count: unique Array<Int, n> = Array::fill(n, 0);
+
+  for i in 0..n {
+    perm1[i] = i;
+  }
+
+  let mut max_flips: Int = 0;
+  let mut checksum: Int = 0;
+  let mut perm_count: Int = 0;
+  let mut r: Int = n;
+
+  while true {
+    while r != 1 {
+      count[r - 1] = r;
+      r = r - 1;
+    }
+
+    let first: Int = perm1[0];
+    if first != 0 {
+      for i in 0..n {
+        perm[i] = perm1[i];
+      }
+
+      let mut flips: Int = 0;
+      let mut k: Int = perm[0];
+      while k != 0 {
+        let mut lo: Int = 0;
+        let mut hi: Int = k;
+        while lo < hi {
+          let tmp: Int = perm[lo];
+          perm[lo] = perm[hi];
+          perm[hi] = tmp;
+          lo = lo + 1;
+          hi = hi - 1;
+        }
+        flips = flips + 1;
+        k = perm[0];
+      }
+
+      if flips > max_flips {
+        max_flips = flips;
+      }
+      if perm_count % 2 == 0 {
+        checksum = checksum + flips;
+      } else {
+        checksum = checksum - flips;
+      }
+    }
+
+    perm_count = perm_count + 1;
+    obs { #probe(perm_count, max_flips, checksum); }
+
+    let mut rotating: Bool = true;
+    while rotating {
+      if r == n {
+        return (checksum, max_flips);
+      }
+      let perm0: Int = perm1[0];
+      let mut i: Int = 0;
+      while i < r {
+        let j: Int = i + 1;
+        perm1[i] = perm1[j];
+        i = j;
+      }
+      perm1[r] = perm0;
+      count[r] = count[r] - 1;
+      if count[r] > 0 {
+        rotating = false;
+      } else {
+        r = r + 1;
+      }
+    }
+  }
+
+  return (checksum, max_flips);
+}
+
+// Zero-arg runnable demo: exact CLBG reference for n = 7 -> (228, 16).
+fn demo_fannkuch_7() -> (Int, Int) {
+  return fannkuch_redux(7);
+}
+
+zoom FannkuchZoom : fannkuch_redux <=[TS] FannkuchSpec {
+  sequential_bounded: true;
+  invariant valid_n(n) && max_flips >= 0;
+  witness flip_bound := max_flips;
+  collapse mode perm: unique -> pure;
+  collapse mode perm1: unique -> pure;
+  collapse mode count: unique -> pure;
+}

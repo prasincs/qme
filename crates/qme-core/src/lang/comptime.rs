@@ -198,6 +198,7 @@ fn expr_has_effect_ops(expr: &Expr) -> bool {
         Expr::Unit(_)
         | Expr::Int(_, _)
         | Expr::Bool(_, _)
+        | Expr::Str(_, _)
         | Expr::Var(_, _)
         | Expr::ObsProbe { .. }
         | Expr::ObsDiagram { .. } => false,
@@ -336,6 +337,7 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Unit(_)
         | Expr::Int(_, _)
         | Expr::Bool(_, _)
+        | Expr::Str(_, _)
         | Expr::Var(_, _)
         | Expr::ObsProbe { .. }
         | Expr::ObsDiagram { .. } => {}
@@ -354,6 +356,7 @@ impl ComptimeFolder {
         let empty = BTreeMap::new();
         match item {
             Item::Effect(e) => Item::Effect(e.clone()),
+            Item::ExternFn(e) => Item::ExternFn(e.clone()),
             Item::ZoomChain(zc) => Item::ZoomChain(zc.clone()),
             Item::Struct(st) => Item::Struct(StructDecl {
                 name: st.name.clone(),
@@ -744,7 +747,11 @@ impl ComptimeFolder {
 
     fn fold_expr(&mut self, expr: &Expr, const_env: &BTreeMap<String, EvalValue>) -> Expr {
         match expr {
-            Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => expr.clone(),
+            Expr::Unit(_)
+            | Expr::Int(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _)
+            | Expr::Var(_, _) => expr.clone(),
             Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
                 op: *op,
                 lhs: Box::new(self.fold_expr(lhs, const_env)),
@@ -978,7 +985,7 @@ impl ComptimeFolder {
 
     fn is_const_expr(&self, expr: &Expr, const_env: &BTreeMap<String, EvalValue>) -> bool {
         match expr {
-            Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) => true,
+            Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => true,
             Expr::Var(name, _) => const_env.contains_key(name) || name.contains("::"),
             Expr::Unary { operand, .. } => self.is_const_expr(operand, const_env),
             Expr::Binary { lhs, rhs, .. } => {
@@ -1011,6 +1018,7 @@ pub fn eval_value_to_expr(val: &EvalValue, span: Span) -> Expr {
         EvalValue::Unit => Expr::Unit(span),
         EvalValue::Int(n) => Expr::Int(*n, span),
         EvalValue::Bool(b) => Expr::Bool(*b, span),
+        EvalValue::Str(s) => Expr::Str(s.clone(), span),
         EvalValue::Tuple(elems) => Expr::Tuple(
             elems.iter().map(|e| eval_value_to_expr(e, span)).collect(),
             span,

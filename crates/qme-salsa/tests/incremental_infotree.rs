@@ -480,6 +480,12 @@ fn effects_zoom_chains_modes_and_mutual_recursion_cycle_safety() {
             op yield_step() -> ()
         }
 
+        extern fn close_tx(tx: 1 once Sender) -> ();
+
+        spec L0 { invariant a == a; }
+        spec L1 { invariant b == b; }
+        spec L2 { invariant c == c; }
+
         fn send_once(tx: 1 once Sender, y: Cap<Yield>) -> () ! Yield {
             let _ = perform y.yield_step();
             obs { #diagram[channel](tx); }

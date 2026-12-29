@@ -174,7 +174,7 @@ fn demo_pdqsort_inplace() -> (Bool, unique Array<Int, 16>) {
 
 zoom PdqSortZoom : quicksort_range <=[TS] SortedPermutationSpec {
   sequential_bounded: true;
-  invariant is_permutation(arr, out) && is_sorted_slice(out, lo, hi);
+  invariant is_permutation(arr, res) && is_sorted_slice(res, lo, hi);
   witness slice_span := hi - lo;
   collapse mode arr: unique -> pure;
 }

@@ -1,18 +1,26 @@
-//! M0.5 `.qme` Parser/Typecheck CLI Playground, Interactive REPL, & Adversarial Suite Runner.
+//! M0.5 / M2.5 `.qme` Parser/Typecheck/Compile CLI Playground, Interactive REPL, & Adversarial Suite Runner.
 //!
 //! Subcommands:
 //! - `qme-harness check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]`
+//! - `qme-harness compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]`
 //! - `qme-harness repl`
 //! - `qme-harness suite [<dir>]`
 
+use qme_core::codegen_rust::{
+    IntWidth, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+};
 use qme_core::lang::{
-    CheckReport, Item, build_fn_tables, check_program, check_source, erase_fn_grade0,
-    eval_zero_arg_in_program, parse_program, pretty_print_fn,
+    CheckReport, FnDecl, Item, TypeKind, build_fn_tables, check_program, check_source,
+    erase_fn_grade0, eval_zero_arg_in_program, parse_program, pretty_print_fn,
 };
 use qme_viz::render_qme_report_html;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static COMPILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options for `qme-harness check`.
 #[derive(Debug, Default)]
@@ -21,6 +29,26 @@ pub struct CheckOptions {
     pub run_eval: bool,
     pub show_zoom: bool,
     pub viz_html: Option<PathBuf>,
+}
+
+/// Options for `qme-harness compile`.
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub emit_rust: Option<PathBuf>,
+    pub out_bin: Option<PathBuf>,
+    pub int_width: IntWidth,
+    pub entry: Option<String>,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            emit_rust: None,
+            out_bin: None,
+            int_width: IntWidth::I64,
+            entry: None,
+        }
+    }
 }
 
 /// Checks a `.qme` file, prints diagnostics / optional Grade-0 erasure, pure eval,
@@ -361,6 +389,274 @@ pub fn run_repl() -> Result<(), String> {
     Ok(())
 }
 
+/// Compiles a `.qme` file via Core-QME's Grade-0-erased native Rust backend.
+///
+/// - When `opts.emit_rust` is set, writes the Grade-0-erased Rust module and prints
+///   `erased_obs_stmts`, `folded_comptime_calls`, and `sha256_hex`.
+/// - When `opts.out_bin` is set, invokes `rustc -C opt-level=3 -C target-cpu=native`
+///   wrapping `--entry` (or auto-selecting the first zero-arg `demo_*` / `main` fn)
+///   and reports the compiled binary path and ELF `.text` byte size.
+pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, String> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    let title = path.display().to_string();
+    let codegen_opts = RustCodegenOptions {
+        int_width: opts.int_width,
+        fold_comptime: true,
+        emit_forbid_unsafe: true,
+    };
+    let width_label = match opts.int_width {
+        IntWidth::I64 => "i64",
+        IntWidth::I128 => "i128",
+    };
+
+    println!("=== Core-QME Compile: {title} ===");
+
+    let mut printed_telemetry = false;
+
+    if let Some(rust_out) = &opts.emit_rust {
+        let emitted = emit_rust_from_source(&source, &codegen_opts)?;
+        ensure_parent_dir(rust_out)?;
+        fs::write(rust_out, &emitted.rust_source)
+            .map_err(|e| format!("failed to write `{}`: {e}", rust_out.display()))?;
+        println!(
+            "[RUST] Wrote Grade-0-erased Rust ({} bytes) to {}",
+            emitted.rust_source.len(),
+            rust_out.display()
+        );
+        println!(
+            "  int_width={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+            width_label,
+            emitted.erased_obs_stmts,
+            emitted.folded_comptime_calls,
+            emitted.sha256_hex
+        );
+        printed_telemetry = true;
+    }
+
+    if let Some(bin_out) = &opts.out_bin {
+        let parsed = parse_program(&source)
+            .map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
+        let entry = select_entry_fn(&parsed, opts.entry.as_deref(), path)?;
+        let has_qme_main = parsed
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Fn(f) if !f.ret_ty.is_view() && f.name == "main"));
+        let ret_is_unit = matches!(entry.ret_ty.kind, TypeKind::Unit);
+
+        let bin_emitted = if !has_qme_main {
+            let main_body = if ret_is_unit {
+                format!("{}();", entry.name)
+            } else {
+                format!("println!(\"{{:?}}\", {}());", entry.name)
+            };
+            emit_rust_binary_source(&source, &main_body, &codegen_opts)?
+        } else if entry.name == "main" && ret_is_unit {
+            emit_rust_from_source(&source, &codegen_opts)?
+        } else {
+            let mut emitted = emit_rust_from_source(&source, &codegen_opts)?;
+            emitted.rust_source =
+                wrap_rust_module_with_main(&emitted.rust_source, &entry.name, ret_is_unit);
+            emitted
+        };
+
+        if !printed_telemetry {
+            println!(
+                "  int_width={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+                width_label,
+                bin_emitted.erased_obs_stmts,
+                bin_emitted.folded_comptime_calls,
+                bin_emitted.sha256_hex
+            );
+            printed_telemetry = true;
+        }
+
+        ensure_parent_dir(bin_out)?;
+
+        let seq = COMPILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("qme_bin");
+        let tmp_rs = std::env::temp_dir().join(format!("qme_compile_{stem}_{pid}_{seq}.rs"));
+        fs::write(&tmp_rs, &bin_emitted.rust_source)
+            .map_err(|e| format!("failed to write temp Rust `{}`: {e}", tmp_rs.display()))?;
+
+        let output = Command::new("rustc")
+            .arg("-C")
+            .arg("opt-level=3")
+            .arg("-C")
+            .arg("target-cpu=native")
+            .arg("--edition=2024")
+            .arg("-o")
+            .arg(bin_out)
+            .arg(&tmp_rs)
+            .output();
+        let _ = fs::remove_file(&tmp_rs);
+
+        let output = output.map_err(|e| format!("failed to spawn `rustc`: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "rustc failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+
+        let text_bytes_label = match read_elf_text_size_bytes(bin_out) {
+            Ok(bytes) => format!("{bytes} bytes"),
+            Err(reason) => format!("unavailable ({reason})"),
+        };
+        println!(
+            "[BIN]  Compiled native binary to {} (entry={}(), .text={})",
+            bin_out.display(),
+            entry.name,
+            text_bytes_label
+        );
+    }
+
+    if !printed_telemetry {
+        let emitted = emit_rust_from_source(&source, &codegen_opts)?;
+        println!(
+            "[OK]   Checked & lowered Grade-0-erased Rust ({} bytes; pass `--emit-rust <out.rs>` or `--out <bin>` to write artifacts)",
+            emitted.rust_source.len()
+        );
+        println!(
+            "  int_width={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+            width_label,
+            emitted.erased_obs_stmts,
+            emitted.folded_comptime_calls,
+            emitted.sha256_hex
+        );
+    }
+
+    Ok(true)
+}
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn select_entry_fn<'a>(
+    program: &'a qme_core::lang::Program,
+    requested: Option<&str>,
+    path: &Path,
+) -> Result<&'a FnDecl, String> {
+    let fns: Vec<&FnDecl> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) if !f.ret_ty.is_view() => Some(f),
+            _ => None,
+        })
+        .collect();
+
+    if let Some(name) = requested {
+        let Some(found) = fns.iter().copied().find(|f| f.name == name) else {
+            return Err(format!(
+                "entry function `{name}` not found in `{}`",
+                path.display()
+            ));
+        };
+        if !found.params.is_empty() {
+            return Err(format!(
+                "entry function `{name}` takes {} parameter(s); `--out` requires a zero-argument entry function",
+                found.params.len()
+            ));
+        }
+        return Ok(found);
+    }
+
+    if let Some(demo) = fns
+        .iter()
+        .copied()
+        .find(|f| f.params.is_empty() && f.name.starts_with("demo_"))
+    {
+        return Ok(demo);
+    }
+    if let Some(main_fn) = fns
+        .iter()
+        .copied()
+        .find(|f| f.params.is_empty() && f.name == "main")
+    {
+        return Ok(main_fn);
+    }
+    if let Some(first_zero_arg) = fns.iter().copied().find(|f| f.params.is_empty()) {
+        return Ok(first_zero_arg);
+    }
+
+    Err(format!(
+        "no zero-argument `demo_*`, `main`, or entry function found in `{}`; specify `--entry <fn_name>`",
+        path.display()
+    ))
+}
+
+/// Wraps an emitted Rust module inside `mod __qme_entry` when the `.qme` source itself
+/// defines a `fn main` (e.g. `fn main() -> Int`) so the generated Rust binary has a single
+/// valid `fn main()` entrypoint.
+fn wrap_rust_module_with_main(rust_source: &str, entry_name: &str, ret_is_unit: bool) -> String {
+    let mut crate_attrs = String::new();
+    let mut body = String::new();
+    let mut in_header = true;
+    for line in rust_source.lines() {
+        let trimmed = line.trim();
+        if in_header && (trimmed.starts_with("#![") || trimmed.is_empty()) {
+            crate_attrs.push_str(line);
+            crate_attrs.push('\n');
+        } else {
+            in_header = false;
+            body.push_str("    ");
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+
+    let call = if ret_is_unit {
+        format!("__qme_entry::{entry_name}();")
+    } else {
+        format!("println!(\"{{:?}}\", __qme_entry::{entry_name}());")
+    };
+    format!("{crate_attrs}mod __qme_entry {{\n{body}}}\n\nfn main() {{\n    {call}\n}}\n")
+}
+
+/// Reads the `.text` section size in bytes from an ELF binary using `readelf -W -S`.
+fn read_elf_text_size_bytes(bin_path: &Path) -> Result<u64, String> {
+    let out = Command::new("readelf")
+        .arg("-W")
+        .arg("-S")
+        .arg(bin_path)
+        .output()
+        .map_err(|e| format!("failed to spawn `readelf`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "readelf exited with {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(pos) = line.find(" .text ") {
+            let after = &line[pos + " .text ".len()..];
+            let cols: Vec<&str> = after.split_whitespace().collect();
+            if cols.len() >= 4
+                && let Ok(sz) = u64::from_str_radix(cols[3], 16)
+            {
+                return Ok(sz);
+            }
+        }
+    }
+    Err("`.text` section not found in ELF section headers".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +674,44 @@ mod tests {
             ok,
             "expected all examples/ and examples/adversarial/ `.qme` tests to pass"
         );
+    }
+
+    #[test]
+    fn compile_clbg_fannkuch_emits_rust_and_native_binary() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let qme_path = repo_root.join("examples/clbg_fannkuch.qme");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "qme_harness_compile_test_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let rs_out = tmp_dir.join("clbg_fannkuch.rs");
+        let bin_out = tmp_dir.join("clbg_fannkuch_bin");
+
+        let opts = CompileOptions {
+            emit_rust: Some(rs_out.clone()),
+            out_bin: Some(bin_out.clone()),
+            int_width: IntWidth::I64,
+            entry: None,
+        };
+        let ok = run_compile_file(&qme_path, &opts).expect("compile clbg_fannkuch.qme");
+        assert!(ok);
+        assert!(rs_out.is_file(), "emitted Rust file should exist");
+        assert!(bin_out.is_file(), "compiled binary should exist");
+
+        let run_out = Command::new(&bin_out)
+            .output()
+            .expect("run compiled binary");
+        assert!(run_out.status.success(), "compiled binary should succeed");
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "(228, 16)"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

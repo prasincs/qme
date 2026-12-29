@@ -34,6 +34,7 @@ pub enum Item {
     Spec(SpecDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    ExternFn(ExternFnDecl),
     Fn(FnDecl),
     Zoom(ZoomDecl),
     ZoomChain(ZoomChainDecl),
@@ -116,6 +117,16 @@ pub struct SpecOp {
     pub span: Span,
 }
 
+/// `extern fn name(params) -> RetTy ! (Eff1 + Eff2);`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternFnDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub effects: Vec<String>,
+    pub span: Span,
+}
+
 /// `[comptime] fn name(params) -> RetTy ! (Eff1 + Eff2) { body }`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FnDecl {
@@ -159,6 +170,73 @@ impl TypeExpr {
         }
     }
 
+    pub fn int() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Int,
+        }
+    }
+
+    pub fn nat() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Nat,
+        }
+    }
+
+    pub fn bool_ty() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Bool,
+        }
+    }
+
+    pub fn string() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::String,
+        }
+    }
+
+    pub fn view() -> Self {
+        Self {
+            grade: Grade::Zero,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::View,
+        }
+    }
+
+    pub fn tuple(elems: Vec<TypeExpr>) -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Tuple(elems),
+        }
+    }
+
+    pub fn array(elem: Option<TypeExpr>) -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Named {
+                name: "Array".to_string(),
+                type_args: elem.into_iter().collect(),
+                value_indices: Vec::new(),
+            },
+        }
+    }
+
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             grade: Grade::Omega,
@@ -190,6 +268,7 @@ pub enum TypeKind {
     Bool,
     Nat,
     Int,
+    String,
     View,
     Cap(String),
     Named {
@@ -559,6 +638,7 @@ pub enum Expr {
     Unit(Span),
     Int(i128, Span),
     Bool(bool, Span),
+    Str(String, Span),
     Var(String, Span),
     Binary {
         op: BinOp,
@@ -679,6 +759,7 @@ impl Expr {
             Self::Unit(s)
             | Self::Int(_, s)
             | Self::Bool(_, s)
+            | Self::Str(_, s)
             | Self::Var(_, s)
             | Self::Binary { span: s, .. }
             | Self::Unary { span: s, .. }
@@ -724,6 +805,7 @@ impl fmt::Display for Expr {
             Self::Unit(_) => write!(f, "()"),
             Self::Int(n, _) => write!(f, "{n}"),
             Self::Bool(b, _) => write!(f, "{b}"),
+            Self::Str(s, _) => write!(f, "{s:?}"),
             Self::Var(v, _) => write!(f, "{v}"),
             Self::Binary { op, lhs, rhs, .. } => write!(f, "({lhs} {op} {rhs})"),
             Self::Unary { op, operand, .. } => write!(f, "{op}{operand}"),

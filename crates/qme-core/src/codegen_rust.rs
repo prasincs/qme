@@ -1,0 +1,4112 @@
+//! Zero-Overhead Grade-0-Erased Native Rust Backend for Core-QME.
+//!
+//! Lowers statically checked `.qme` programs into safe (`#![forbid(unsafe_code)]`),
+//! idiomatic Rust source suitable for ahead-of-time compilation with
+//! `rustc -C opt-level=3 -C target-cpu=native`:
+//!
+//! - **Grade-0 Erasure (`0 B` overhead):** Drops all `obs { ... }`, `proof { ... }`,
+//!   `spec`, `zoom`, `zoom_chain`, `effect`, and grade-0 bindings prior to emission,
+//!   ensuring byte-for-byte identical Rust source and `.text` machine code with or
+//!   without observational probes.
+//! - **Read-Only vs. Owned Parameter Analysis:** Fixed-point interprocedural analysis
+//!   lowers non-mutated, non-escaping `Array` / `Struct` / `Enum` parameters to zero-copy
+//!   borrows (`&[T]`, `&Struct`, `&Enum`).
+//! - **Backward Place-Level Liveness:** Moves owned values directly at call sites and
+//!   assignments when dead afterward, emitting `.clone()` only when a binding or field
+//!   is live past the move.
+//! - **Perceus `unique` In-Place Mutation:** Lowers `h = h.set_inplace(i, v)` and
+//!   `h[i] = v` directly into in-place slice/vector index writes with zero allocations.
+//! - **Recursive ADT Boxing & Stable Two-Phase Pattern Matching:** Automatically detects
+//!   direct recursive `enum` cycles, wraps recursive payload fields in `Box<Enum>`, and
+//!   compiles arbitrary nested patterns over boxed enums into zero-clone stable Rust.
+
+#![forbid(unsafe_code)]
+
+use crate::lang::ast::{
+    BinOp, Block, EnumDecl, Expr, FnDecl, Item, MatchArm, Pattern, Program, Stmt, StructDecl,
+    TypeExpr, TypeKind, UnOp,
+};
+use crate::lang::checker::check_program;
+use crate::lang::comptime::fold_comptime_program;
+use crate::lang::eval::erase_fn_grade0;
+use crate::lang::parser::parse_program;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+/// Target machine integer width for Core-QME `Int` and `Nat` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntWidth {
+    I64,
+    I128,
+}
+
+impl IntWidth {
+    fn rust_type(self) -> &'static str {
+        match self {
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+        }
+    }
+}
+
+/// Configuration options for the Core-QME native Rust backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustCodegenOptions {
+    pub int_width: IntWidth,
+    pub fold_comptime: bool,
+    pub emit_forbid_unsafe: bool,
+}
+
+impl Default for RustCodegenOptions {
+    fn default() -> Self {
+        Self {
+            int_width: IntWidth::I64,
+            fold_comptime: true,
+            emit_forbid_unsafe: true,
+        }
+    }
+}
+
+/// Output artifact produced by the Core-QME native Rust backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedRust {
+    pub rust_source: String,
+    pub erased_obs_stmts: usize,
+    pub folded_comptime_calls: usize,
+    pub sha256_hex: String,
+}
+
+/// Parses, statically checks (fail-closed), erases Grade-0 constructs, optionally folds
+/// `comptime fn` calls, and emits safe native Rust source from `.qme` source text.
+pub fn emit_rust_from_source(src: &str, opts: &RustCodegenOptions) -> Result<EmittedRust, String> {
+    let program = parse_program(src).map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
+    let report = check_program(&program);
+    if !report.is_ok() {
+        let diag_lines: Vec<String> = report.diagnostics.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "static check failed ({} diagnostic(s)):\n{}",
+            diag_lines.len(),
+            diag_lines.join("\n")
+        ));
+    }
+    emit_rust_program(&program, opts)
+}
+
+/// Erases Grade-0 constructs, optionally folds `comptime fn` calls, and emits safe native
+/// Rust source from an already-parsed (and checked) [`Program`].
+pub fn emit_rust_program(program: &Program, opts: &RustCodegenOptions) -> Result<EmittedRust, String> {
+    // Step 1: Count Grade-0 / Obs_0 constructs before erasure.
+    let erased_obs_stmts = count_grade0_in_program(program);
+
+    // Step 2: Optional pure `TS` comptime folding BEFORE erasing `proof { decreases ...; }`
+    // hints so `fold_comptime_program` can verify `TS` termination on `while` loops in
+    // `comptime fn`s (e.g. `ntt_kyber.qme::mod_pow`).
+    let (folded_program, folded_comptime_calls) = if opts.fold_comptime {
+        let fold_report = fold_comptime_program(program);
+        if !fold_report.is_ok() {
+            let diag_lines: Vec<String> = fold_report
+                .diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            return Err(format!(
+                "comptime folding failed ({} diagnostic(s)):\n{}",
+                diag_lines.len(),
+                diag_lines.join("\n")
+            ));
+        }
+        (fold_report.program, fold_report.folded_calls.len())
+    } else {
+        (program.clone(), 0)
+    };
+
+    // Step 3: Erase all Grade-0 constructs (`obs`, `proof`, grade-0 bindings) and drop
+    // `spec`/`zoom`/`zoom_chain`/`effect` items BEFORE Rust codegen so observational probes
+    // produce byte-for-byte identical Rust source and `.text` machine code (`0 B` overhead).
+    let mut erased_items = Vec::new();
+    for item in &folded_program.items {
+        match item {
+            Item::Struct(st) => erased_items.push(Item::Struct(st.clone())),
+            Item::Enum(en) => erased_items.push(Item::Enum(en.clone())),
+            Item::Fn(func) => {
+                if !func.ret_ty.is_view() {
+                    erased_items.push(Item::Fn(erase_fn_grade0(func)));
+                }
+            }
+            Item::Spec(_)
+            | Item::Zoom(_)
+            | Item::ZoomChain(_)
+            | Item::Effect(_)
+            | Item::ExternFn(_) => {}
+        }
+    }
+    let final_program = Program {
+        items: erased_items,
+        expected_errors: Vec::new(),
+    };
+
+    // Step 4: Emit deterministic, zero-overhead Rust source.
+    let emitter = RustEmitter::new(&final_program, opts);
+    let rust_source = emitter.emit_module()?;
+    let sha256_hex = sha256_hex(rust_source.as_bytes());
+
+    Ok(EmittedRust {
+        rust_source,
+        erased_obs_stmts,
+        folded_comptime_calls,
+        sha256_hex,
+    })
+}
+
+/// Emits a complete standalone Rust binary source file by appending a `fn main()` harness
+/// around the emitted Core-QME module.
+pub fn emit_rust_binary_source(
+    src: &str,
+    main_body_rust: &str,
+    opts: &RustCodegenOptions,
+) -> Result<EmittedRust, String> {
+    let mut emitted = emit_rust_from_source(src, opts)?;
+    emitted.rust_source.push_str("\nfn main() {\n");
+    for line in main_body_rust.lines() {
+        if line.is_empty() {
+            emitted.rust_source.push('\n');
+        } else {
+            emitted.rust_source.push_str("    ");
+            emitted.rust_source.push_str(line);
+            emitted.rust_source.push('\n');
+        }
+    }
+    emitted.rust_source.push_str("}\n");
+    emitted.sha256_hex = sha256_hex(emitted.rust_source.as_bytes());
+    Ok(emitted)
+}
+
+// ============================================================================
+// Grade-0 Statement & Expression Counter (for EmittedRust telemetry)
+// ============================================================================
+
+fn count_grade0_in_program(program: &Program) -> usize {
+    let mut count = 0usize;
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            count += count_grade0_in_block(&f.body);
+        }
+    }
+    count
+}
+
+fn count_grade0_in_block(block: &Block) -> usize {
+    let mut count = 0usize;
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {
+                count += 1;
+            }
+            Stmt::Let {
+                grade, ty, value, ..
+            }
+            | Stmt::LetTuple {
+                grade, ty, value, ..
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(TypeExpr::is_view) {
+                    count += 1;
+                } else {
+                    count += count_grade0_in_expr(value);
+                }
+            }
+            Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+                count += count_grade0_in_expr(value);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                count += count_grade0_in_expr(index) + count_grade0_in_expr(value);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                count += count_grade0_in_expr(cleanup) + count_grade0_in_block(body);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                count += count_grade0_in_expr(start)
+                    + count_grade0_in_expr(end)
+                    + count_grade0_in_block(body);
+            }
+            Stmt::While { cond, body, .. } => {
+                count += count_grade0_in_expr(cond) + count_grade0_in_block(body);
+            }
+            Stmt::Loop { body, .. } => {
+                count += count_grade0_in_block(body);
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                count += count_grade0_in_expr(cond) + count_grade0_in_block(then_block);
+                if let Some(eb) = else_block {
+                    count += count_grade0_in_block(eb);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                count += count_grade0_in_expr(expr);
+            }
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        count += count_grade0_in_expr(tail);
+    }
+    count
+}
+
+fn count_grade0_in_expr(expr: &Expr) -> usize {
+    match expr {
+        Expr::ObsProbe { .. } | Expr::ObsDiagram { .. } | Expr::DefEq { .. } => 1,
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => 0,
+        Expr::Binary { lhs, rhs, .. } => count_grade0_in_expr(lhs) + count_grade0_in_expr(rhs),
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. } => count_grade0_in_expr(operand),
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => args.iter().map(count_grade0_in_expr).sum(),
+        Expr::MethodCall { receiver, args, .. } => {
+            count_grade0_in_expr(receiver) + args.iter().map(count_grade0_in_expr).sum::<usize>()
+        }
+        Expr::Index { base, index, .. } => count_grade0_in_expr(base) + count_grade0_in_expr(index),
+        Expr::StructLit { fields, .. } => fields.iter().map(|(_, v)| count_grade0_in_expr(v)).sum(),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            count_grade0_in_expr(scrutinee)
+                + arms
+                    .iter()
+                    .map(|a| {
+                        a.guard.as_ref().map_or(0, count_grade0_in_expr)
+                            + count_grade0_in_expr(&a.body)
+                    })
+                    .sum::<usize>()
+        }
+        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+            count_grade0_in_block(body)
+        }
+    }
+}
+
+// ============================================================================
+// Lowered Type System & Metadata
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoweredTy {
+    Unit,
+    Bool,
+    Int,
+    Str,
+    Array(Box<LoweredTy>),
+    Struct(String),
+    Enum(String),
+    Tuple(Vec<LoweredTy>),
+    Unknown,
+}
+
+impl LoweredTy {
+    fn is_copy(&self) -> bool {
+        match self {
+            Self::Unit | Self::Bool | Self::Int | Self::Unknown => true,
+            Self::Tuple(elems) => elems.iter().all(Self::is_copy),
+            Self::Str | Self::Array(_) | Self::Struct(_) | Self::Enum(_) => false,
+        }
+    }
+
+    fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+
+    fn to_owned_rust(&self, int_ty: &str) -> String {
+        match self {
+            Self::Unit | Self::Unknown => "()".to_string(),
+            Self::Bool => "bool".to_string(),
+            Self::Int => int_ty.to_string(),
+            Self::Str => "String".to_string(),
+            Self::Array(elem) => format!("Vec<{}>", elem.to_owned_rust(int_ty)),
+            Self::Struct(name) | Self::Enum(name) => escape_ident(name),
+            Self::Tuple(elems) => {
+                if elems.is_empty() {
+                    "()".to_string()
+                } else if elems.len() == 1 {
+                    format!("({},)", elems[0].to_owned_rust(int_ty))
+                } else {
+                    let parts: Vec<String> =
+                        elems.iter().map(|e| e.to_owned_rust(int_ty)).collect();
+                    format!("({})", parts.join(", "))
+                }
+            }
+        }
+    }
+
+    fn to_borrowed_rust(&self, int_ty: &str) -> String {
+        match self {
+            Self::Str => "&str".to_string(),
+            Self::Array(elem) => format!("&[{}]", elem.to_owned_rust(int_ty)),
+            Self::Struct(name) | Self::Enum(name) => format!("&{}", escape_ident(name)),
+            Self::Tuple(_) => format!("&{}", self.to_owned_rust(int_ty)),
+            other => other.to_owned_rust(int_ty),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamPassMode {
+    Copy,
+    Borrowed,
+    Owned { mutable: bool },
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<(String, LoweredTy, ParamPassMode)>,
+    ret_ty: LoweredTy,
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    ty: LoweredTy,
+    is_borrowed: bool,
+}
+
+// ============================================================================
+// Backward Place-Level Liveness Analysis (Zero Unnecessary Clones!)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LivePlace {
+    Whole(String),
+    Field(String, String),
+}
+
+type LiveSet = BTreeSet<LivePlace>;
+
+fn is_var_live(live: &LiveSet, name: &str) -> bool {
+    live.iter().any(|p| match p {
+        LivePlace::Whole(v) | LivePlace::Field(v, _) => v == name,
+    })
+}
+
+fn is_field_live(live: &LiveSet, name: &str, field: &str) -> bool {
+    live.iter().any(|p| match p {
+        LivePlace::Whole(v) => v == name,
+        LivePlace::Field(v, f) => v == name && f == field,
+    })
+}
+
+fn kill_var(live: &mut LiveSet, name: &str) {
+    live.retain(|p| match p {
+        LivePlace::Whole(v) | LivePlace::Field(v, _) => v != name,
+    });
+}
+
+fn add_expr_reads(expr: &Expr, out: &mut LiveSet) {
+    match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. }
+        | Expr::DefEq { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => {}
+        Expr::Var(name, _) => {
+            if !name.contains("::") {
+                out.insert(LivePlace::Whole(name.clone()));
+            }
+        }
+        Expr::Field { base, field, .. } => {
+            if let Expr::Var(v, _) = base.as_ref() {
+                if !v.contains("::") {
+                    out.insert(LivePlace::Field(v.clone(), field.clone()));
+                }
+            } else {
+                add_expr_reads(base, out);
+            }
+        }
+        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
+            add_expr_reads(operand, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            add_expr_reads(lhs, out);
+            add_expr_reads(rhs, out);
+        }
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                add_expr_reads(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            add_expr_reads(receiver, out);
+            for a in args {
+                add_expr_reads(a, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            add_expr_reads(base, out);
+            add_expr_reads(index, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                add_expr_reads(v, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            add_expr_reads(scrutinee, out);
+            for arm in arms {
+                let mut bound = BTreeSet::new();
+                collect_pattern_vars(&arm.pattern, &mut bound);
+                let mut arm_reads = LiveSet::new();
+                if let Some(g) = &arm.guard {
+                    add_expr_reads(g, &mut arm_reads);
+                }
+                add_expr_reads(&arm.body, &mut arm_reads);
+                for b in &bound {
+                    kill_var(&mut arm_reads, b);
+                }
+                out.extend(arm_reads);
+            }
+        }
+        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+            let block_in = liveness_block(body, &LiveSet::new());
+            out.extend(block_in);
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut inner = LiveSet::new();
+            add_expr_reads(body, &mut inner);
+            for p in params {
+                kill_var(&mut inner, &p.name);
+            }
+            out.extend(inner);
+        }
+    }
+}
+
+fn liveness_block(block: &Block, live_out: &LiveSet) -> LiveSet {
+    let mut live = live_out.clone();
+    if let Some(tail) = &block.tail_expr {
+        add_expr_reads(tail, &mut live);
+    }
+    for stmt in block.stmts.iter().rev() {
+        live = liveness_stmt(stmt, &live);
+    }
+    live
+}
+
+fn liveness_stmt(stmt: &Stmt, live_after: &LiveSet) -> LiveSet {
+    match stmt {
+        Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => live_after.clone(),
+        Stmt::Return { value, .. } => {
+            // `return` diverges: nothing after it in the block executes.
+            let mut out = LiveSet::new();
+            add_expr_reads(value, &mut out);
+            out
+        }
+        Stmt::Let { name, value, .. } | Stmt::Assign { name, value, .. } => {
+            let mut out = live_after.clone();
+            kill_var(&mut out, name);
+            add_expr_reads(value, &mut out);
+            out
+        }
+        Stmt::LetTuple {
+            bindings, value, ..
+        } => {
+            let mut out = live_after.clone();
+            for b in bindings {
+                if b.name != "_" {
+                    kill_var(&mut out, &b.name);
+                }
+            }
+            add_expr_reads(value, &mut out);
+            out
+        }
+        Stmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            let mut out = live_after.clone();
+            out.insert(LivePlace::Whole(target.clone()));
+            add_expr_reads(index, &mut out);
+            add_expr_reads(value, &mut out);
+            out
+        }
+        Stmt::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            let mut out = liveness_block(then_block, live_after);
+            if let Some(eb) = else_block {
+                out.extend(liveness_block(eb, live_after));
+            } else {
+                out.extend(live_after.iter().cloned());
+            }
+            add_expr_reads(cond, &mut out);
+            out
+        }
+        Stmt::For {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            let mut body_in = LiveSet::new();
+            for _ in 0..4 {
+                let mut exit = live_after.clone();
+                exit.extend(body_in.iter().cloned());
+                let mut next = liveness_block(body, &exit);
+                kill_var(&mut next, var);
+                if next == body_in {
+                    break;
+                }
+                body_in = next;
+            }
+            let mut out = live_after.clone();
+            out.extend(body_in);
+            add_expr_reads(start, &mut out);
+            add_expr_reads(end, &mut out);
+            out
+        }
+        Stmt::While { cond, body, .. } => {
+            let mut head = live_after.clone();
+            add_expr_reads(cond, &mut head);
+            for _ in 0..4 {
+                let body_in = liveness_block(body, &head);
+                let mut next = live_after.clone();
+                add_expr_reads(cond, &mut next);
+                next.extend(body_in);
+                if next == head {
+                    break;
+                }
+                head = next;
+            }
+            head
+        }
+        Stmt::Loop { body, .. } => {
+            let mut body_in = LiveSet::new();
+            for _ in 0..4 {
+                let next = liveness_block(body, &body_in);
+                if next == body_in {
+                    break;
+                }
+                body_in = next;
+            }
+            body_in
+        }
+        Stmt::Defer { cleanup, body, .. } => {
+            let mut after_body = live_after.clone();
+            add_expr_reads(cleanup, &mut after_body);
+            liveness_block(body, &after_body)
+        }
+        Stmt::Expr { expr, .. } => {
+            let mut out = live_after.clone();
+            add_expr_reads(expr, &mut out);
+            out
+        }
+    }
+}
+
+fn collect_pattern_vars(pat: &Pattern, out: &mut BTreeSet<String>) {
+    match pat {
+        Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _) => {}
+        Pattern::Var(name, _) => {
+            if name != "_" {
+                out.insert(name.clone());
+            }
+        }
+        Pattern::Tuple(pats, _) => {
+            for p in pats {
+                collect_pattern_vars(p, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                collect_pattern_vars(p, out);
+            }
+        }
+        Pattern::Enum { fields, .. } => {
+            for p in fields {
+                collect_pattern_vars(p, out);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Core Rust Emitter
+// ============================================================================
+
+struct RustEmitter<'a> {
+    program: &'a Program,
+    opts: &'a RustCodegenOptions,
+    structs: BTreeMap<String, &'a StructDecl>,
+    enums: BTreeMap<String, &'a EnumDecl>,
+    variant_to_enum: BTreeMap<String, String>,
+    boxed_enum_fields: BTreeMap<(String, String), Vec<bool>>,
+    fn_sigs: BTreeMap<String, FnSig>,
+    uses_carry_split: bool,
+    uses_carry_split_signed: bool,
+}
+
+impl<'a> RustEmitter<'a> {
+    fn new(program: &'a Program, opts: &'a RustCodegenOptions) -> Self {
+        let mut structs = BTreeMap::new();
+        let mut enums = BTreeMap::new();
+        let mut variant_to_enum = BTreeMap::new();
+        let mut fns = Vec::new();
+
+        for item in &program.items {
+            match item {
+                Item::Struct(st) => {
+                    structs.insert(st.name.clone(), st);
+                }
+                Item::Enum(en) => {
+                    for v in &en.variants {
+                        variant_to_enum.insert(v.name.clone(), en.name.clone());
+                    }
+                    enums.insert(en.name.clone(), en);
+                }
+                Item::Fn(f) => fns.push(f),
+                _ => {}
+            }
+        }
+
+        let boxed_enum_fields = compute_boxed_enum_fields(&structs, &enums);
+        let fn_sigs = compute_fn_signatures(&fns, &structs, &enums);
+        let (uses_carry_split, uses_carry_split_signed) = scan_builtin_helpers(&fns);
+
+        Self {
+            program,
+            opts,
+            structs,
+            enums,
+            variant_to_enum,
+            boxed_enum_fields,
+            fn_sigs,
+            uses_carry_split,
+            uses_carry_split_signed,
+        }
+    }
+
+    fn int_ty(&self) -> &'static str {
+        self.opts.int_width.rust_type()
+    }
+
+    fn lower_type(&self, ty: &TypeExpr) -> LoweredTy {
+        lower_type_expr(ty, &self.structs, &self.enums)
+    }
+
+    fn emit_module(&self) -> Result<String, String> {
+        let mut out = String::new();
+        if self.opts.emit_forbid_unsafe {
+            out.push_str("#![forbid(unsafe_code)]\n");
+        }
+        out.push_str("#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, clippy::all)]\n\n");
+
+        if self.uses_carry_split {
+            let it = self.int_ty();
+            let _ = writeln!(
+                out,
+                "#[inline(always)]\nfn __qme_carry_split(x: {it}, w: {it}) -> ({it}, {it}) {{\n    let wu = w as u32;\n    let mask = (1_{it}).wrapping_shl(wu).wrapping_sub(1_{it});\n    (x & mask, x >> wu)\n}}\n"
+            );
+        }
+
+        if self.uses_carry_split_signed {
+            let it = self.int_ty();
+            let _ = writeln!(
+                out,
+                "#[inline(always)]\nfn __qme_carry_split_signed(x: {it}, w: {it}) -> ({it}, {it}) {{\n    let wu = w as u32;\n    let modulus = (1_{it}).wrapping_shl(wu);\n    let half = (1_{it}).wrapping_shl(wu - 1);\n    let mut lo = x.rem_euclid(modulus);\n    let mut hi = x.div_euclid(modulus);\n    if lo > half {{\n        lo -= modulus;\n        hi += 1_{it};\n    }}\n    (lo, hi)\n}}\n"
+            );
+        }
+
+        for item in &self.program.items {
+            match item {
+                Item::Struct(st) => self.emit_struct(st, &mut out),
+                Item::Enum(en) => self.emit_enum(en, &mut out),
+                Item::Fn(func) => self.emit_fn(func, &mut out)?,
+                _ => {}
+            }
+        }
+
+        Ok(out)
+    }
+
+    fn emit_struct(&self, st: &StructDecl, out: &mut String) {
+        let it = self.int_ty();
+        out.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
+        let _ = writeln!(out, "pub struct {} {{", escape_ident(&st.name));
+        for f in &st.fields {
+            let fty = self.lower_type(&f.ty).to_owned_rust(it);
+            let _ = writeln!(out, "    pub {}: {fty},", escape_ident(&f.name));
+        }
+        out.push_str("}\n\n");
+    }
+
+    fn emit_enum(&self, en: &EnumDecl, out: &mut String) {
+        let it = self.int_ty();
+        out.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
+        let _ = writeln!(out, "pub enum {} {{", escape_ident(&en.name));
+        for v in &en.variants {
+            let vname = escape_ident(&v.name);
+            if v.fields.is_empty() {
+                let _ = writeln!(out, "    {vname},");
+            } else {
+                let boxed = self
+                    .boxed_enum_fields
+                    .get(&(en.name.clone(), v.name.clone()));
+                let mut fparts = Vec::with_capacity(v.fields.len());
+                for (i, fty) in v.fields.iter().enumerate() {
+                    let base = self.lower_type(fty).to_owned_rust(it);
+                    if boxed.and_then(|b| b.get(i).copied()).unwrap_or(false) {
+                        fparts.push(format!("Box<{base}>"));
+                    } else {
+                        fparts.push(base);
+                    }
+                }
+                let _ = writeln!(out, "    {vname}({}),", fparts.join(", "));
+            }
+        }
+        out.push_str("}\n\n");
+    }
+
+    fn emit_fn(&self, func: &FnDecl, out: &mut String) -> Result<(), String> {
+        let sig = self
+            .fn_sigs
+            .get(&func.name)
+            .ok_or_else(|| format!("missing signature for function `{}`", func.name))?;
+        let it = self.int_ty();
+
+        // Copy-param elimination: if the first statement is `let mut local = param;` where `param`
+        // is an Owned parameter never referenced again in the rest of the function body, emit the
+        // parameter directly as `mut local: T` to avoid a redundant 24-byte `Vec` stack-slot move.
+        let mut renamed_owned_param: Option<(usize, String)> = None;
+        if let Some(Stmt::Let {
+            name: local,
+            mutable: true,
+            value: Expr::Var(param_ref, _),
+            ..
+        }) = func.body.stmts.first()
+            && let Some(pidx) = sig
+                .params
+                .iter()
+                .position(|(pn, _, pm)| pn == param_ref && matches!(pm, ParamPassMode::Owned { .. }))
+        {
+            let collides_other_param = sig
+                .params
+                .iter()
+                .enumerate()
+                .any(|(i, (pn, _, _))| i != pidx && pn == local);
+            if !collides_other_param {
+                let tail_block = Block {
+                    stmts: func.body.stmts[1..].to_vec(),
+                    tail_expr: func.body.tail_expr.clone(),
+                    span: func.body.span,
+                };
+                let rest_live = liveness_block(&tail_block, &LiveSet::new());
+                if !is_var_live(&rest_live, param_ref) {
+                    renamed_owned_param = Some((pidx, local.clone()));
+                }
+            }
+        }
+
+        let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        let mut params_str = Vec::with_capacity(sig.params.len());
+        for (i, (pname, pty, pass)) in sig.params.iter().enumerate() {
+            if let Some((ridx, ref local_name)) = renamed_owned_param
+                && i == ridx
+            {
+                let ident = escape_ident(local_name);
+                params_str.push(format!("mut {ident}: {}", pty.to_owned_rust(it)));
+                env.insert(
+                    local_name.clone(),
+                    VarInfo {
+                        ty: pty.clone(),
+                        is_borrowed: false,
+                    },
+                );
+                continue;
+            }
+            let ident = escape_ident(pname);
+            match pass {
+                ParamPassMode::Copy => {
+                    params_str.push(format!("{ident}: {}", pty.to_owned_rust(it)));
+                    env.insert(
+                        pname.clone(),
+                        VarInfo {
+                            ty: pty.clone(),
+                            is_borrowed: false,
+                        },
+                    );
+                }
+                ParamPassMode::Borrowed => {
+                    params_str.push(format!("{ident}: {}", pty.to_borrowed_rust(it)));
+                    env.insert(
+                        pname.clone(),
+                        VarInfo {
+                            ty: pty.clone(),
+                            is_borrowed: true,
+                        },
+                    );
+                }
+                ParamPassMode::Owned { mutable } => {
+                    let m = if *mutable { "mut " } else { "" };
+                    params_str.push(format!("{m}{ident}: {}", pty.to_owned_rust(it)));
+                    env.insert(
+                        pname.clone(),
+                        VarInfo {
+                            ty: pty.clone(),
+                            is_borrowed: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        let ret_rust = sig.ret_ty.to_owned_rust(it);
+        let ret_sig = if sig.ret_ty == LoweredTy::Unit {
+            String::new()
+        } else {
+            format!(" -> {ret_rust}")
+        };
+
+        let _ = writeln!(
+            out,
+            "pub fn {}({}){ret_sig} {{",
+            escape_ident(&func.name),
+            params_str.join(", ")
+        );
+
+        let body_to_emit = if renamed_owned_param.is_some() {
+            Block {
+                stmts: func.body.stmts[1..].to_vec(),
+                tail_expr: func.body.tail_expr.clone(),
+                span: func.body.span,
+            }
+        } else {
+            func.body.clone()
+        };
+
+        let mut tmp_counter = 0usize;
+        let live_out = LiveSet::new();
+        self.emit_block_contents(
+            &body_to_emit,
+            &mut env,
+            &live_out,
+            true,
+            1,
+            &mut tmp_counter,
+            out,
+        )?;
+        out.push_str("}\n\n");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_block_contents(
+        &self,
+        block: &Block,
+        env: &mut BTreeMap<String, VarInfo>,
+        live_out: &LiveSet,
+        tail_wants_owned: bool,
+        indent: usize,
+        tmp_counter: &mut usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let mut live_after_stmts: Vec<LiveSet> = vec![LiveSet::new(); block.stmts.len()];
+        let mut cur_live = live_out.clone();
+        if let Some(tail) = &block.tail_expr {
+            add_expr_reads(tail, &mut cur_live);
+        }
+        for i in (0..block.stmts.len()).rev() {
+            live_after_stmts[i] = cur_live.clone();
+            cur_live = liveness_stmt(&block.stmts[i], &cur_live);
+        }
+
+        let mut local_env = env.clone();
+        let mut idx = 0usize;
+        while idx < block.stmts.len() {
+            // Tail-call forwarding peephole:
+            //   `x = expr; return x;`  ==>  `return expr;`
+            //   `let x = expr; return x;` ==> `return expr;`
+            // Eliminates redundant `Drop`-flag moves on `Vec<T>` and unlocks LLVM sibling
+            // tail-call optimization (e.g. `quicksort_range`, `make_tree_into`).
+            if idx + 1 < block.stmts.len()
+                && let Stmt::Return {
+                    value: Expr::Var(ret_var, _),
+                    ..
+                } = &block.stmts[idx + 1]
+            {
+                let forward_rhs = match &block.stmts[idx] {
+                    Stmt::Assign { name, value, .. } if name == ret_var => {
+                        let is_self_set = matches!(
+                            value,
+                            Expr::MethodCall { receiver, method, args, .. }
+                            if method == "set_inplace"
+                                && args.len() == 2
+                                && matches!(receiver.as_ref(), Expr::Var(rv, _) if rv == name)
+                        );
+                        if is_self_set { None } else { Some(value) }
+                    }
+                    Stmt::Let { name, value, .. }
+                        if name == ret_var && !is_borrow_expr(value, &local_env) =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                };
+                if let Some(rhs) = forward_rhs {
+                    let pad = "    ".repeat(indent);
+                    let empty = LiveSet::new();
+                    let val_s = self.emit_expr_owned(rhs, &local_env, &empty, tmp_counter)?;
+                    let _ = writeln!(out, "{pad}return {val_s};");
+                    idx += 2;
+                    continue;
+                }
+            }
+
+            // Structured exit-flag loop peephole:
+            //   `let mut done = false; while !done { ...; if cond { done = true; } else { ... } }`
+            //   `let mut running = true; while running { ...; if cond { running = false; } else { ... } }`
+            // Lowers directly to `loop { ...; if cond { break; } else { ... } }` with zero flag register.
+            if idx + 1 < block.stmts.len()
+                && let Stmt::Let {
+                    name: flag,
+                    mutable: true,
+                    value: Expr::Bool(init_val, _),
+                    ..
+                } = &block.stmts[idx]
+                && let Stmt::While { cond, body, .. } = &block.stmts[idx + 1]
+                && !is_var_live(&live_after_stmts[idx + 1], flag)
+                && is_matching_exit_flag_cond(cond, flag, *init_val)
+                && can_lower_exit_flag_body(body, flag, !*init_val)
+            {
+                let pad = "    ".repeat(indent);
+                let mut loop_head = live_after_stmts[idx + 1].clone();
+                for _ in 0..4 {
+                    let body_in = liveness_block(body, &loop_head);
+                    let mut next = live_after_stmts[idx + 1].clone();
+                    next.extend(body_in);
+                    if next == loop_head {
+                        break;
+                    }
+                    loop_head = next;
+                }
+                let _ = writeln!(out, "{pad}loop {{");
+                self.emit_exit_flag_loop_body(
+                    body,
+                    flag,
+                    !*init_val,
+                    &mut local_env,
+                    &loop_head,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                let _ = writeln!(out, "{pad}}}");
+                idx += 2;
+                continue;
+            }
+
+            // 3-statement in-place swap idiom peephole:
+            //   `let tmp = a[i]; a[i] = a[j]; a[j] = tmp;`  ==>  `a.swap((i) as usize, (j) as usize);`
+            // Eliminates redundant bounds checks on repeated index accesses in tight reversal/sort loops.
+            if idx + 2 < block.stmts.len()
+                && let Some((arr, i_expr, j_expr, tmp_name)) = match_swap_idiom(
+                    &block.stmts[idx],
+                    &block.stmts[idx + 1],
+                    &block.stmts[idx + 2],
+                )
+                && !is_var_live(&live_after_stmts[idx + 2], tmp_name)
+            {
+                let pad = "    ".repeat(indent);
+                let mut live_i = live_after_stmts[idx + 2].clone();
+                add_expr_reads(j_expr, &mut live_i);
+                let i_s = self.emit_expr(i_expr, &local_env, &live_i, tmp_counter)?;
+                let j_s =
+                    self.emit_expr(j_expr, &local_env, &live_after_stmts[idx + 2], tmp_counter)?;
+                let _ = writeln!(
+                    out,
+                    "{pad}{}.swap(({i_s}) as usize, ({j_s}) as usize);",
+                    escape_ident(arr)
+                );
+                idx += 3;
+                continue;
+            }
+
+            self.emit_stmt(
+                &block.stmts[idx],
+                &mut local_env,
+                &live_after_stmts[idx],
+                indent,
+                tmp_counter,
+                out,
+            )?;
+            idx += 1;
+        }
+
+        if let Some(tail) = &block.tail_expr {
+            let pad = "    ".repeat(indent);
+            let expr_s = if tail_wants_owned {
+                self.emit_expr_owned(tail, &local_env, live_out, tmp_counter)?
+            } else {
+                self.emit_expr(tail, &local_env, live_out, tmp_counter)?
+            };
+            let _ = writeln!(out, "{pad}{expr_s}");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_exit_flag_loop_body(
+        &self,
+        block: &Block,
+        flag: &str,
+        exit_val: bool,
+        env: &mut BTreeMap<String, VarInfo>,
+        live_out: &LiveSet,
+        indent: usize,
+        tmp_counter: &mut usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let mut live_after_stmts: Vec<LiveSet> = vec![LiveSet::new(); block.stmts.len()];
+        let mut cur_live = live_out.clone();
+        for i in (0..block.stmts.len()).rev() {
+            live_after_stmts[i] = cur_live.clone();
+            cur_live = liveness_stmt(&block.stmts[i], &cur_live);
+        }
+
+        let mut local_env = env.clone();
+        let last_idx = block.stmts.len().saturating_sub(1);
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            if i == last_idx {
+                self.emit_exit_flag_tail_stmt(
+                    stmt,
+                    flag,
+                    exit_val,
+                    &mut local_env,
+                    &live_after_stmts[i],
+                    indent,
+                    tmp_counter,
+                    out,
+                )?;
+            } else {
+                self.emit_stmt(
+                    stmt,
+                    &mut local_env,
+                    &live_after_stmts[i],
+                    indent,
+                    tmp_counter,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_exit_flag_tail_stmt(
+        &self,
+        stmt: &Stmt,
+        flag: &str,
+        exit_val: bool,
+        env: &mut BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        indent: usize,
+        tmp_counter: &mut usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let pad = "    ".repeat(indent);
+        match stmt {
+            Stmt::Assign {
+                name,
+                value: Expr::Bool(v, _),
+                ..
+            } if name == flag && *v == exit_val => {
+                let _ = writeln!(out, "{pad}break;");
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let mut live_after_cond = liveness_block(then_block, live_after);
+                if let Some(eb) = else_block {
+                    live_after_cond.extend(liveness_block(eb, live_after));
+                } else {
+                    live_after_cond.extend(live_after.iter().cloned());
+                }
+                let cond_s = self.emit_expr(cond, env, &live_after_cond, tmp_counter)?;
+                let _ = writeln!(out, "{pad}if {cond_s} {{");
+                self.emit_exit_flag_loop_body(
+                    then_block,
+                    flag,
+                    exit_val,
+                    env,
+                    live_after,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                if let Some(eb) = else_block {
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    self.emit_exit_flag_loop_body(
+                        eb,
+                        flag,
+                        exit_val,
+                        env,
+                        live_after,
+                        indent + 1,
+                        tmp_counter,
+                        out,
+                    )?;
+                }
+                let _ = writeln!(out, "{pad}}}");
+                Ok(())
+            }
+            other => self.emit_stmt(other, env, live_after, indent, tmp_counter, out),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_stmt(
+        &self,
+        stmt: &Stmt,
+        env: &mut BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        indent: usize,
+        tmp_counter: &mut usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let pad = "    ".repeat(indent);
+        let it = self.int_ty();
+        match stmt {
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => Ok(()),
+            Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+                ..
+            } => {
+                let mut live_after_rhs = live_after.clone();
+                kill_var(&mut live_after_rhs, name);
+
+                let is_borrow_init = is_borrow_expr(value, env);
+                let inferred_ty = ty
+                    .as_ref()
+                    .map(|t| self.lower_type(t))
+                    .unwrap_or_else(|| self.infer_expr_ty(value, env));
+
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let ident = escape_ident(name);
+
+                if is_borrow_init && !*mutable {
+                    let rhs_s = self.emit_borrow_expr(value, env, &live_after_rhs, tmp_counter)?;
+                    let _ = writeln!(out, "{pad}let {ident} = {rhs_s};");
+                    env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: inferred_ty,
+                            is_borrowed: true,
+                        },
+                    );
+                } else {
+                    let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
+                    let ty_ann = if inferred_ty != LoweredTy::Unknown {
+                        format!(": {}", inferred_ty.to_owned_rust(it))
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(out, "{pad}let {mut_kw}{ident}{ty_ann} = {rhs_s};");
+                    env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: inferred_ty,
+                            is_borrowed: false,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Stmt::LetTuple {
+                bindings,
+                ty,
+                value,
+                ..
+            } => {
+                let mut live_after_rhs = live_after.clone();
+                for b in bindings {
+                    if b.name != "_" {
+                        kill_var(&mut live_after_rhs, &b.name);
+                    }
+                }
+                let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
+                let tuple_ty = ty
+                    .as_ref()
+                    .map(|t| self.lower_type(t))
+                    .unwrap_or_else(|| self.infer_expr_ty(value, env));
+                let elem_tys = match &tuple_ty {
+                    LoweredTy::Tuple(ts) => ts.clone(),
+                    _ => vec![LoweredTy::Unknown; bindings.len()],
+                };
+                let parts: Vec<String> = bindings
+                    .iter()
+                    .map(|b| {
+                        if b.name == "_" {
+                            "_".to_string()
+                        } else if b.mutable {
+                            format!("mut {}", escape_ident(&b.name))
+                        } else {
+                            escape_ident(&b.name)
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "{pad}let ({}) = {rhs_s};", parts.join(", "));
+                for (b, ety) in bindings.iter().zip(elem_tys) {
+                    if b.name != "_" {
+                        env.insert(
+                            b.name.clone(),
+                            VarInfo {
+                                ty: ety,
+                                is_borrowed: false,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Assign { name, value, .. } => {
+                // Fast-path Perceus `unique` in-place mutation:
+                //   `h = h.set_inplace(idx, val);` -> `h[(idx) as usize] = val;`
+                if let Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } = value
+                    && method == "set_inplace"
+                    && args.len() == 2
+                    && matches!(receiver.as_ref(), Expr::Var(rv, _) if rv == name)
+                {
+                    return self.emit_index_assign_stmt(
+                        name,
+                        &args[0],
+                        &args[1],
+                        env,
+                        live_after,
+                        indent,
+                        tmp_counter,
+                        out,
+                    );
+                }
+
+                let mut live_after_rhs = live_after.clone();
+                kill_var(&mut live_after_rhs, name);
+                let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
+                let _ = writeln!(out, "{pad}{} = {rhs_s};", escape_ident(name));
+                Ok(())
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => self.emit_index_assign_stmt(
+                target,
+                index,
+                value,
+                env,
+                live_after,
+                indent,
+                tmp_counter,
+                out,
+            ),
+            Stmt::Return { value, .. } => {
+                let empty = LiveSet::new();
+                let val_s = self.emit_expr_owned(value, env, &empty, tmp_counter)?;
+                let _ = writeln!(out, "{pad}return {val_s};");
+                Ok(())
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                let mut live_after_body = live_after.clone();
+                add_expr_reads(cleanup, &mut live_after_body);
+                let _ = writeln!(out, "{pad}{{");
+                self.emit_block_contents(
+                    body,
+                    env,
+                    &live_after_body,
+                    false,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                let cleanup_s = self.emit_expr(cleanup, env, live_after, tmp_counter)?;
+                let inner_pad = "    ".repeat(indent + 1);
+                let _ = writeln!(out, "{inner_pad}{cleanup_s};");
+                let _ = writeln!(out, "{pad}}}");
+                Ok(())
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                // Compute loop-carried liveness for the body.
+                let mut body_in = LiveSet::new();
+                for _ in 0..4 {
+                    let mut exit = live_after.clone();
+                    exit.extend(body_in.iter().cloned());
+                    let mut next = liveness_block(body, &exit);
+                    kill_var(&mut next, var);
+                    if next == body_in {
+                        break;
+                    }
+                    body_in = next;
+                }
+                let mut body_live_out = live_after.clone();
+                body_live_out.extend(body_in);
+
+                let mut live_after_start = body_live_out.clone();
+                add_expr_reads(end, &mut live_after_start);
+                let end_s = self.emit_expr(end, env, &body_live_out, tmp_counter)?;
+                let mut body_env = env.clone();
+                if var != "_" {
+                    body_env.insert(
+                        var.clone(),
+                        VarInfo {
+                            ty: LoweredTy::Int,
+                            is_borrowed: false,
+                        },
+                    );
+                }
+
+                // Slice-copy idiom recognition:
+                //   `for i in 0..n { dst[i] = src[i]; }` ==> `dst[..n].copy_from_slice(&src[..n]);`
+                // Emits a single bounds check + vectorized memcpy (`vmovdqu`) in safe Rust.
+                if !*inclusive
+                    && matches!(start, Expr::Int(0, _))
+                    && body.tail_expr.is_none()
+                    && body.stmts.len() == 1
+                    && let Stmt::IndexAssign {
+                        target: dst,
+                        index: Expr::Var(i1, _),
+                        value: Expr::Index { base, index, .. },
+                        ..
+                    } = &body.stmts[0]
+                    && let (Expr::Var(src, _), Expr::Var(i2, _)) = (base.as_ref(), index.as_ref())
+                    && i1 == var
+                    && i2 == var
+                    && dst != src
+                    && env.get(src).is_some_and(|v| v.ty.is_array())
+                {
+                    let len_tmp = next_tmp(tmp_counter, "len");
+                    let _ = writeln!(
+                        out,
+                        "{pad}{{ let {len_tmp} = ({end_s}).max(0_{it}) as usize; {}[..{len_tmp}].copy_from_slice(&{}[..{len_tmp}]); }}",
+                        escape_ident(dst),
+                        escape_ident(src)
+                    );
+                    return Ok(());
+                }
+
+                // Native `usize` induction variable for non-negative exclusive ranges `s..end`:
+                // eliminates `i128` 2-register loop arithmetic and lets LLVM elide slice bounds checks
+                // and auto-vectorize loops like `for i in 0..n { a[i] = b[i]; }`.
+                if !*inclusive
+                    && let Expr::Int(s_val, _) = start
+                    && *s_val >= 0
+                {
+                    let idx_var = next_tmp(tmp_counter, "u");
+                    let _ = writeln!(
+                        out,
+                        "{pad}for {idx_var} in ({s_val}_usize)..(({end_s}).max(0_{it}) as usize) {{"
+                    );
+                    if var != "_" {
+                        let inner_pad = "    ".repeat(indent + 1);
+                        let vident = escape_ident(var);
+                        let _ = writeln!(out, "{inner_pad}let {vident}: {it} = {idx_var} as {it};");
+                    }
+                    self.emit_block_contents(
+                        body,
+                        &mut body_env,
+                        &body_live_out,
+                        false,
+                        indent + 1,
+                        tmp_counter,
+                        out,
+                    )?;
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let start_s = self.emit_expr(start, env, &live_after_start, tmp_counter)?;
+                    let dots = if *inclusive { "..=" } else { ".." };
+                    let vident = if var == "_" {
+                        "_".to_string()
+                    } else {
+                        escape_ident(var)
+                    };
+                    let _ = writeln!(out, "{pad}for {vident} in ({start_s}){dots}({end_s}) {{");
+                    self.emit_block_contents(
+                        body,
+                        &mut body_env,
+                        &body_live_out,
+                        false,
+                        indent + 1,
+                        tmp_counter,
+                        out,
+                    )?;
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                Ok(())
+            }
+            Stmt::While { cond, body, .. } => {
+                let mut head = live_after.clone();
+                add_expr_reads(cond, &mut head);
+                for _ in 0..4 {
+                    let body_in = liveness_block(body, &head);
+                    let mut next = live_after.clone();
+                    add_expr_reads(cond, &mut next);
+                    next.extend(body_in);
+                    if next == head {
+                        break;
+                    }
+                    head = next;
+                }
+                if matches!(cond, Expr::Bool(true, _)) {
+                    let _ = writeln!(out, "{pad}loop {{");
+                } else {
+                    let cond_s = self.emit_expr(cond, env, &head, tmp_counter)?;
+                    let _ = writeln!(out, "{pad}while {cond_s} {{");
+                }
+                self.emit_block_contents(body, env, &head, false, indent + 1, tmp_counter, out)?;
+                let _ = writeln!(out, "{pad}}}");
+                Ok(())
+            }
+            Stmt::Loop { body, .. } => {
+                let mut body_in = LiveSet::new();
+                for _ in 0..4 {
+                    let next = liveness_block(body, &body_in);
+                    if next == body_in {
+                        break;
+                    }
+                    body_in = next;
+                }
+                let _ = writeln!(out, "{pad}loop {{");
+                self.emit_block_contents(body, env, &body_in, false, indent + 1, tmp_counter, out)?;
+                let _ = writeln!(out, "{pad}}}");
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let mut live_after_cond = liveness_block(then_block, live_after);
+                if let Some(eb) = else_block {
+                    live_after_cond.extend(liveness_block(eb, live_after));
+                } else {
+                    live_after_cond.extend(live_after.iter().cloned());
+                }
+                let cond_s = self.emit_expr(cond, env, &live_after_cond, tmp_counter)?;
+                let _ = writeln!(out, "{pad}if {cond_s} {{");
+                self.emit_block_contents(
+                    then_block,
+                    env,
+                    live_after,
+                    false,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                if let Some(eb) = else_block {
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    self.emit_block_contents(
+                        eb,
+                        env,
+                        live_after,
+                        false,
+                        indent + 1,
+                        tmp_counter,
+                        out,
+                    )?;
+                }
+                let _ = writeln!(out, "{pad}}}");
+                Ok(())
+            }
+            Stmt::Expr { expr, .. } => {
+                let s = self.emit_expr(expr, env, live_after, tmp_counter)?;
+                let _ = writeln!(out, "{pad}{s};");
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_index_assign_stmt(
+        &self,
+        target: &str,
+        index: &Expr,
+        value: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        indent: usize,
+        tmp_counter: &mut usize,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let pad = "    ".repeat(indent);
+        let tident = escape_ident(target);
+
+        let mut live_after_idx = live_after.clone();
+        live_after_idx.insert(LivePlace::Whole(target.to_string()));
+        add_expr_reads(value, &mut live_after_idx);
+
+        let mut live_after_val = live_after.clone();
+        live_after_val.insert(LivePlace::Whole(target.to_string()));
+
+        let idx_s = self.emit_expr(index, env, &live_after_idx, tmp_counter)?;
+        let val_s = self.emit_expr_owned(value, env, &live_after_val, tmp_counter)?;
+
+        // Avoid Rust borrow-checker conflicts when `index` or `value` reads `target`
+        // (e.g., `out[i] = f(&out)`): binding SSA locals compiles to identical assembly.
+        let mut rhs_reads = LiveSet::new();
+        add_expr_reads(index, &mut rhs_reads);
+        add_expr_reads(value, &mut rhs_reads);
+        if is_var_live(&rhs_reads, target) {
+            let idx_tmp = next_tmp(tmp_counter, "idx");
+            let val_tmp = next_tmp(tmp_counter, "val");
+            let _ = writeln!(
+                out,
+                "{pad}{{ let {idx_tmp} = ({idx_s}) as usize; let {val_tmp} = {val_s}; {tident}[{idx_tmp}] = {val_tmp}; }}"
+            );
+        } else {
+            let _ = writeln!(out, "{pad}{tident}[({idx_s}) as usize] = {val_s};");
+        }
+        Ok(())
+    }
+
+    fn emit_expr_owned(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        match expr {
+            Expr::Var(name, _) => {
+                if name.contains("::") {
+                    return Ok(escape_path(name));
+                }
+                let ident = escape_ident(name);
+                if let Some(info) = env.get(name) {
+                    if info.ty.is_copy() {
+                        return Ok(ident);
+                    }
+                    if info.is_borrowed {
+                        if info.ty.is_array() {
+                            return Ok(format!("({ident}).to_vec()"));
+                        }
+                        if info.ty == LoweredTy::Str {
+                            return Ok(format!("({ident}).to_string()"));
+                        }
+                        return Ok(format!("({ident}).clone()"));
+                    }
+                    if is_var_live(live_after, name) {
+                        return Ok(format!("({ident}).clone()"));
+                    }
+                    return Ok(ident);
+                }
+                Ok(ident)
+            }
+            Expr::Field { base, field, .. } => {
+                let fty = self.infer_expr_ty(expr, env);
+                let base_s = self.emit_expr(base, env, live_after, tmp_counter)?;
+                let access = format!("{base_s}.{}", escape_field(field));
+                if fty.is_copy() {
+                    return Ok(access);
+                }
+                if let Expr::Var(v, _) = base.as_ref() {
+                    let base_borrowed = env.get(v).is_some_and(|i| i.is_borrowed);
+                    if base_borrowed || is_field_live(live_after, v, field) {
+                        return Ok(format!("({access}).clone()"));
+                    }
+                    return Ok(access);
+                }
+                Ok(access)
+            }
+            Expr::Index { base, index, .. } => {
+                let elem_ty = self.infer_expr_ty(expr, env);
+                let mut live_after_base = live_after.clone();
+                add_expr_reads(index, &mut live_after_base);
+                let base_s = self.emit_expr(base, env, &live_after_base, tmp_counter)?;
+                let idx_s = self.emit_expr(index, env, live_after, tmp_counter)?;
+                if elem_ty.is_copy() {
+                    Ok(format!("{base_s}[({idx_s}) as usize]"))
+                } else {
+                    Ok(format!("({base_s}[({idx_s}) as usize]).clone()"))
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } if method == "get" && args.len() == 1 => {
+                let elem_ty = self.infer_expr_ty(expr, env);
+                let mut live_after_recv = live_after.clone();
+                add_expr_reads(&args[0], &mut live_after_recv);
+                let recv_s = self.emit_expr(receiver, env, &live_after_recv, tmp_counter)?;
+                let idx_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+                if elem_ty.is_copy() {
+                    Ok(format!("{recv_s}[({idx_s}) as usize]"))
+                } else {
+                    Ok(format!("({recv_s}[({idx_s}) as usize]).clone()"))
+                }
+            }
+            _ => self.emit_expr(expr, env, live_after, tmp_counter),
+        }
+    }
+
+    fn emit_borrow_expr(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        // Zero-copy shortcut: `Array::clone(x)` passed to a borrowed `&[T]` parameter needs no clone!
+        if let Expr::Call { callee, args, .. } = expr
+            && callee == "Array::clone"
+            && args.len() == 1
+        {
+            return self.emit_borrow_expr(&args[0], env, live_after, tmp_counter);
+        }
+        // `x.borrow(r)` -> borrow of `x` directly.
+        if let Expr::MethodCall {
+            receiver, method, ..
+        } = expr
+            && method == "borrow"
+        {
+            return self.emit_borrow_expr(receiver, env, live_after, tmp_counter);
+        }
+        if let Expr::Var(name, _) = expr {
+            let ident = escape_ident(name);
+            if env.get(name).is_some_and(|i| i.is_borrowed) {
+                return Ok(ident);
+            }
+            return Ok(format!("&{ident}"));
+        }
+        let s = self.emit_expr(expr, env, live_after, tmp_counter)?;
+        Ok(format!("&({s})"))
+    }
+
+    fn emit_expr(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        match expr {
+            Expr::Unit(_)
+            | Expr::ObsProbe { .. }
+            | Expr::ObsDiagram { .. }
+            | Expr::DefEq { .. }
+            | Expr::Forall { .. }
+            | Expr::Exists { .. } => Ok("()".to_string()),
+            Expr::Int(n, _) => {
+                if *n < 0 {
+                    Ok(format!("({n}_{it})"))
+                } else {
+                    Ok(format!("{n}_{it}"))
+                }
+            }
+            Expr::Bool(b, _) => Ok(if *b { "true" } else { "false" }.to_string()),
+            Expr::Str(s, _) => Ok(format!("String::from({s:?})")),
+            Expr::Var(name, _) => {
+                if name.contains("::") {
+                    Ok(escape_path(name))
+                } else {
+                    Ok(escape_ident(name))
+                }
+            }
+            Expr::Unary { op, operand, .. } => {
+                let inner = self.emit_expr(operand, env, live_after, tmp_counter)?;
+                let sym = match op {
+                    UnOp::Not => "!",
+                    UnOp::Neg => "-",
+                };
+                Ok(format!("({sym}({inner}))"))
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let mut live_after_lhs = live_after.clone();
+                add_expr_reads(rhs, &mut live_after_lhs);
+                let l = self.emit_expr(lhs, env, &live_after_lhs, tmp_counter)?;
+                let r = self.emit_expr(rhs, env, live_after, tmp_counter)?;
+                match op {
+                    BinOp::Implies => Ok(format!("(!({l}) || ({r}))")),
+                    BinOp::Eq | BinOp::Ne => {
+                        let sym = if matches!(op, BinOp::Eq) { "==" } else { "!=" };
+                        Ok(format!("(({l}) {sym} ({r}))"))
+                    }
+                    _ => Ok(format!("(({l}) {op} ({r}))")),
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                self.emit_call(callee, args, env, live_after, tmp_counter)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => self.emit_method_call(receiver, method, args, env, live_after, tmp_counter),
+            Expr::Field { base, field, .. } => {
+                let base_s = self.emit_expr(base, env, live_after, tmp_counter)?;
+                Ok(format!("{base_s}.{}", escape_field(field)))
+            }
+            Expr::Index { base, index, .. } => {
+                let mut live_after_base = live_after.clone();
+                add_expr_reads(index, &mut live_after_base);
+                let base_s = self.emit_expr(base, env, &live_after_base, tmp_counter)?;
+                let idx_s = self.emit_expr(index, env, live_after, tmp_counter)?;
+                Ok(format!("{base_s}[({idx_s}) as usize]"))
+            }
+            Expr::Tuple(elems, _) => {
+                if elems.is_empty() {
+                    return Ok("()".to_string());
+                }
+                let mut parts = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let mut live_i = live_after.clone();
+                    for rem in &elems[i + 1..] {
+                        add_expr_reads(rem, &mut live_i);
+                    }
+                    parts.push(self.emit_expr_owned(e, env, &live_i, tmp_counter)?);
+                }
+                if parts.len() == 1 {
+                    Ok(format!("({},)", parts[0]))
+                } else {
+                    Ok(format!("({})", parts.join(", ")))
+                }
+            }
+            Expr::ArrayLit(elems, _) => {
+                let mut parts = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let mut live_i = live_after.clone();
+                    for rem in &elems[i + 1..] {
+                        add_expr_reads(rem, &mut live_i);
+                    }
+                    parts.push(self.emit_expr_owned(e, env, &live_i, tmp_counter)?);
+                }
+                Ok(format!("vec![{}]", parts.join(", ")))
+            }
+            Expr::StructLit { name, fields, .. } => {
+                let mut parts = Vec::with_capacity(fields.len());
+                for (i, (fname, fexpr)) in fields.iter().enumerate() {
+                    let mut live_i = live_after.clone();
+                    for (_, rem) in &fields[i + 1..] {
+                        add_expr_reads(rem, &mut live_i);
+                    }
+                    let val_s = self.emit_expr_owned(fexpr, env, &live_i, tmp_counter)?;
+                    parts.push(format!("{}: {val_s}", escape_ident(fname)));
+                }
+                Ok(format!("{} {{ {} }}", escape_ident(name), parts.join(", ")))
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.emit_match(scrutinee, arms, env, live_after, tmp_counter),
+            Expr::Region { body, .. } | Expr::Block(body) => {
+                let mut buf = String::from("{\n");
+                let mut inner_env = env.clone();
+                self.emit_block_contents(
+                    body,
+                    &mut inner_env,
+                    live_after,
+                    true,
+                    2,
+                    tmp_counter,
+                    &mut buf,
+                )?;
+                buf.push_str("    }");
+                Ok(buf)
+            }
+            Expr::Provide { body, .. } => {
+                let mut buf = String::from("{\n");
+                let mut inner_env = env.clone();
+                self.emit_block_contents(
+                    body,
+                    &mut inner_env,
+                    live_after,
+                    true,
+                    2,
+                    tmp_counter,
+                    &mut buf,
+                )?;
+                buf.push_str("    }");
+                Ok(buf)
+            }
+            Expr::Perform { cap, op, .. } => Err(format!(
+                "effect operation `perform {cap}.{op}` is not supported in pure native Rust codegen"
+            )),
+            Expr::Closure { params, body, .. } => {
+                let mut pparts = Vec::with_capacity(params.len());
+                let mut inner_env = env.clone();
+                for p in params {
+                    let pty = self.lower_type(&p.ty);
+                    pparts.push(format!(
+                        "{}: {}",
+                        escape_ident(&p.name),
+                        pty.to_owned_rust(it)
+                    ));
+                    inner_env.insert(
+                        p.name.clone(),
+                        VarInfo {
+                            ty: pty,
+                            is_borrowed: false,
+                        },
+                    );
+                }
+                let body_s = self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                Ok(format!("|{}| {body_s}", pparts.join(", ")))
+            }
+            Expr::Thunk { body, .. } => {
+                let body_s = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                Ok(format!("|| {body_s}"))
+            }
+        }
+    }
+
+    fn emit_call(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        // Zero-cost builtins
+        if callee == "Array::fill" && args.len() == 2 {
+            let mut live_after_len = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_len);
+            let len_s = self.emit_expr(&args[0], env, &live_after_len, tmp_counter)?;
+            let init_s = self.emit_expr_owned(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!("vec![{init_s}; ({len_s}) as usize]"));
+        }
+        if callee == "Array::clone" && args.len() == 1 {
+            let inner = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("({inner}).to_vec()"));
+        }
+        if callee == "carry_split" && args.len() == 2 {
+            let mut live_after_x = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_x);
+            let x_s = self.emit_expr(&args[0], env, &live_after_x, tmp_counter)?;
+            let w_s = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!("__qme_carry_split({x_s}, {w_s})"));
+        }
+        if callee == "carry_split_signed" && args.len() == 2 {
+            let mut live_after_x = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_x);
+            let x_s = self.emit_expr(&args[0], env, &live_after_x, tmp_counter)?;
+            let w_s = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!("__qme_carry_split_signed({x_s}, {w_s})"));
+        }
+        if callee == "declassify_ct" && args.len() == 1 {
+            return self.emit_expr_owned(&args[0], env, live_after, tmp_counter);
+        }
+        if matches!(callee, "print_str" | "print_int") && args.len() == 1 {
+            let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("println!(\"{{}}\", {arg_s})"));
+        }
+
+        // User-defined function call with borrow/move/clone dispatch per parameter mode.
+        if let Some(sig) = self.fn_sigs.get(callee) {
+            let mut emitted_args = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let mut live_i = live_after.clone();
+                for rem in &args[i + 1..] {
+                    add_expr_reads(rem, &mut live_i);
+                }
+                let pass = sig
+                    .params
+                    .get(i)
+                    .map_or(ParamPassMode::Copy, |(_, _, m)| *m);
+                let arg_s = match pass {
+                    ParamPassMode::Copy => self.emit_expr(arg, env, &live_i, tmp_counter)?,
+                    ParamPassMode::Borrowed => {
+                        self.emit_borrow_expr(arg, env, &live_i, tmp_counter)?
+                    }
+                    ParamPassMode::Owned { .. } => {
+                        self.emit_expr_owned(arg, env, &live_i, tmp_counter)?
+                    }
+                };
+                emitted_args.push(arg_s);
+            }
+            return Ok(format!(
+                "{}({})",
+                escape_ident(callee),
+                emitted_args.join(", ")
+            ));
+        }
+
+        // Enum variant constructor `EnumName::Variant(args...)` with automatic `Box::new` on recursive fields.
+        if let Some((enum_name, variant)) = callee.rsplit_once("::") {
+            let boxed = self
+                .boxed_enum_fields
+                .get(&(enum_name.to_string(), variant.to_string()));
+            let mut emitted_args = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let mut live_i = live_after.clone();
+                for rem in &args[i + 1..] {
+                    add_expr_reads(rem, &mut live_i);
+                }
+                let arg_s = self.emit_expr_owned(arg, env, &live_i, tmp_counter)?;
+                if boxed.and_then(|b| b.get(i).copied()).unwrap_or(false) {
+                    emitted_args.push(format!("Box::new({arg_s})"));
+                } else {
+                    emitted_args.push(arg_s);
+                }
+            }
+            return Ok(format!(
+                "{}({})",
+                escape_path(callee),
+                emitted_args.join(", ")
+            ));
+        }
+
+        Err(format!(
+            "unknown callee `{callee}` during native Rust codegen"
+        ))
+    }
+
+    fn emit_method_call(
+        &self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        match method {
+            "len" if args.is_empty() => {
+                let recv_s = self.emit_expr(receiver, env, live_after, tmp_counter)?;
+                Ok(format!("(({recv_s}).len() as {it})"))
+            }
+            "get" if args.len() == 1 => {
+                let mut live_after_recv = live_after.clone();
+                add_expr_reads(&args[0], &mut live_after_recv);
+                let recv_s = self.emit_expr(receiver, env, &live_after_recv, tmp_counter)?;
+                let idx_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+                Ok(format!("{recv_s}[({idx_s}) as usize]"))
+            }
+            "borrow" => self.emit_borrow_expr(receiver, env, live_after, tmp_counter),
+            "set_inplace" if args.len() == 2 => {
+                // Evaluate index & value before moving receiver so `a.set_inplace(a[0], a[1])` is safe.
+                let mut live_after_idx = live_after.clone();
+                add_expr_reads(&args[1], &mut live_after_idx);
+                add_expr_reads(receiver, &mut live_after_idx);
+
+                let mut live_after_val = live_after.clone();
+                add_expr_reads(receiver, &mut live_after_val);
+
+                let idx_s = self.emit_expr(&args[0], env, &live_after_idx, tmp_counter)?;
+                let val_s = self.emit_expr_owned(&args[1], env, &live_after_val, tmp_counter)?;
+                let recv_s = self.emit_expr_owned(receiver, env, live_after, tmp_counter)?;
+
+                let t = next_tmp(tmp_counter, "arr");
+                let ti = next_tmp(tmp_counter, "idx");
+                let tv = next_tmp(tmp_counter, "val");
+                Ok(format!(
+                    "{{ let {ti} = ({idx_s}) as usize; let {tv} = {val_s}; let mut {t} = {recv_s}; {t}[{ti}] = {tv}; {t} }}"
+                ))
+            }
+            other => Err(format!(
+                "unsupported method `.{other}` during native Rust codegen"
+            )),
+        }
+    }
+
+    fn emit_match(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let scrut_ty = self.infer_expr_ty(scrutinee, env);
+        let needs_two_phase = arms
+            .iter()
+            .any(|arm| self.pattern_needs_two_phase(&arm.pattern, arm.guard.is_some()));
+
+        let scrut_is_borrowed_var = match scrutinee {
+            Expr::Var(v, _) => env.get(v).is_some_and(|i| i.is_borrowed),
+            _ => false,
+        };
+
+        let mut live_after_scrut = live_after.clone();
+        for arm in arms {
+            let mut bound = BTreeSet::new();
+            collect_pattern_vars(&arm.pattern, &mut bound);
+            let mut arm_reads = LiveSet::new();
+            if let Some(g) = &arm.guard {
+                add_expr_reads(g, &mut arm_reads);
+            }
+            add_expr_reads(&arm.body, &mut arm_reads);
+            for b in &bound {
+                kill_var(&mut arm_reads, b);
+            }
+            live_after_scrut.extend(arm_reads);
+        }
+
+        if !needs_two_phase {
+            // Fast direct Rust `match` (used by `rb_insert_inner`, `rb_insert`, `rb_contains`, `rb_size`, etc.).
+            let scrut_s = if scrut_is_borrowed_var {
+                self.emit_expr(scrutinee, env, &live_after_scrut, tmp_counter)?
+            } else {
+                self.emit_expr_owned(scrutinee, env, &live_after_scrut, tmp_counter)?
+            };
+            let mut out = format!("match {scrut_s} {{\n");
+            for arm in arms {
+                let mut post_bindings = Vec::new();
+                let mut arm_env = env.clone();
+                let pat_s = self.emit_direct_pattern(
+                    &arm.pattern,
+                    &scrut_ty,
+                    scrut_is_borrowed_var,
+                    &mut post_bindings,
+                    &mut arm_env,
+                    tmp_counter,
+                );
+                let guard_s = if let Some(g) = &arm.guard {
+                    let gs = self.emit_expr(g, &arm_env, live_after, tmp_counter)?;
+                    format!(" if {gs}")
+                } else {
+                    String::new()
+                };
+                let body_s = self.emit_expr_owned(&arm.body, &arm_env, live_after, tmp_counter)?;
+                if post_bindings.is_empty() {
+                    let _ = writeln!(out, "        {pat_s}{guard_s} => {body_s},");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        {pat_s}{guard_s} => {{ {} {body_s} }},",
+                        post_bindings.join(" ")
+                    );
+                }
+            }
+            out.push_str("    }");
+            return Ok(out);
+        }
+
+        // General zero-clone two-phase lowering for nested patterns inside `Box<Enum>` (e.g., Okasaki `balance`):
+        // Phase 1 checks arm patterns by immutable reference (`&__qme_scrut`) without moving or cloning.
+        // Phase 2 destructures the winning arm by move (or borrow if scrutinee is borrowed).
+        let scrut_tmp = next_tmp(tmp_counter, "scrut");
+        let arm_tmp = next_tmp(tmp_counter, "arm");
+        let scrut_s = if scrut_is_borrowed_var {
+            self.emit_expr(scrutinee, env, &live_after_scrut, tmp_counter)?
+        } else {
+            self.emit_expr_owned(scrutinee, env, &live_after_scrut, tmp_counter)?
+        };
+        let scrut_ref = if scrut_is_borrowed_var {
+            scrut_tmp.clone()
+        } else {
+            format!("&{scrut_tmp}")
+        };
+
+        let mut out = String::from("{\n");
+        let _ = writeln!(out, "        let {scrut_tmp} = {scrut_s};");
+        let _ = write!(out, "        let {arm_tmp}: usize = ");
+        for (idx, arm) in arms.iter().enumerate() {
+            let mut guard_env = env.clone();
+            let check_s = self.emit_ref_pattern_check(
+                &scrut_ref,
+                &arm.pattern,
+                &scrut_ty,
+                arm.guard.as_ref(),
+                &mut guard_env,
+                tmp_counter,
+            )?;
+            if idx > 0 {
+                out.push_str(" else ");
+            }
+            let _ = write!(out, "if {check_s} {{ {idx} }}");
+        }
+        out.push_str(" else { unreachable!(\"non-exhaustive match\") };\n");
+
+        let _ = writeln!(out, "        match {arm_tmp} {{");
+        for (idx, arm) in arms.iter().enumerate() {
+            let mut destruct_stmts = Vec::new();
+            let mut arm_env = env.clone();
+            self.emit_phase2_destructure(
+                &scrut_tmp,
+                &arm.pattern,
+                &scrut_ty,
+                scrut_is_borrowed_var,
+                &mut destruct_stmts,
+                &mut arm_env,
+                tmp_counter,
+            );
+            let body_s = self.emit_expr_owned(&arm.body, &arm_env, live_after, tmp_counter)?;
+            let _ = writeln!(
+                out,
+                "            {idx} => {{ {} {body_s} }}",
+                destruct_stmts.join(" ")
+            );
+        }
+        out.push_str("            _ => unreachable!(\"non-exhaustive match\"),\n");
+        out.push_str("        }\n    }");
+        Ok(out)
+    }
+
+    fn pattern_needs_two_phase(&self, pat: &Pattern, has_guard: bool) -> bool {
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _) | Pattern::Var(_, _) => {
+                false
+            }
+            Pattern::Tuple(pats, _) => pats
+                .iter()
+                .any(|p| self.pattern_needs_two_phase(p, has_guard)),
+            Pattern::Struct { fields, .. } => fields
+                .iter()
+                .any(|(_, p)| self.pattern_needs_two_phase(p, has_guard)),
+            Pattern::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                let resolved = self.resolve_enum_name(enum_name.as_deref(), variant);
+                let boxed = resolved
+                    .and_then(|en| self.boxed_enum_fields.get(&(en, variant.clone())));
+                for (i, sub) in fields.iter().enumerate() {
+                    let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
+                    if is_boxed {
+                        // A non-trivial subpattern inside `Box<T>` (or a boxed var referenced in a guard)
+                        // requires two-phase lowering on stable Rust.
+                        match sub {
+                            Pattern::Wildcard(_) => {}
+                            Pattern::Var(_, _) if !has_guard => {}
+                            _ => return true,
+                        }
+                    } else if self.pattern_needs_two_phase(sub, has_guard) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_direct_pattern(
+        &self,
+        pat: &Pattern,
+        pat_ty: &LoweredTy,
+        is_borrowed: bool,
+        post_bindings: &mut Vec<String>,
+        arm_env: &mut BTreeMap<String, VarInfo>,
+        tmp_counter: &mut usize,
+    ) -> String {
+        let it = self.int_ty();
+        match pat {
+            Pattern::Wildcard(_) => "_".to_string(),
+            Pattern::Unit(_) => "()".to_string(),
+            Pattern::Int(n, _) => format!("{n}_{it}"),
+            Pattern::Bool(b, _) => if *b { "true" } else { "false" }.to_string(),
+            Pattern::Var(name, _) => {
+                if name == "_" {
+                    return "_".to_string();
+                }
+                let ident = escape_ident(name);
+                if is_borrowed && pat_ty.is_copy() {
+                    let tmp = next_tmp(tmp_counter, "refv");
+                    post_bindings.push(format!("let {ident} = *{tmp};"));
+                    arm_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: false,
+                        },
+                    );
+                    tmp
+                } else {
+                    arm_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: is_borrowed && !pat_ty.is_copy(),
+                        },
+                    );
+                    ident
+                }
+            }
+            Pattern::Tuple(pats, _) => {
+                let elem_tys = match pat_ty {
+                    LoweredTy::Tuple(ts) => ts.clone(),
+                    _ => vec![LoweredTy::Unknown; pats.len()],
+                };
+                let parts: Vec<String> = pats
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let ety = elem_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                        self.emit_direct_pattern(
+                            p,
+                            &ety,
+                            is_borrowed,
+                            post_bindings,
+                            arm_env,
+                            tmp_counter,
+                        )
+                    })
+                    .collect();
+                if parts.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
+            }
+            Pattern::Struct {
+                name, fields, rest, ..
+            } => {
+                let mut parts = Vec::new();
+                for (fname, fpat) in fields {
+                    let fty = self.lookup_struct_field_ty(name, fname);
+                    let ps = self.emit_direct_pattern(
+                        fpat,
+                        &fty,
+                        is_borrowed,
+                        post_bindings,
+                        arm_env,
+                        tmp_counter,
+                    );
+                    parts.push(format!("{}: {ps}", escape_ident(fname)));
+                }
+                if *rest {
+                    parts.push("..".to_string());
+                }
+                format!("{} {{ {} }}", escape_ident(name), parts.join(", "))
+            }
+            Pattern::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                let resolved = self
+                    .resolve_enum_name(enum_name.as_deref(), variant)
+                    .unwrap_or_default();
+                let path = if resolved.is_empty() {
+                    escape_ident(variant)
+                } else {
+                    format!("{}::{}", escape_ident(&resolved), escape_ident(variant))
+                };
+                if fields.is_empty() {
+                    return path;
+                }
+                let boxed = self
+                    .boxed_enum_fields
+                    .get(&(resolved.clone(), variant.clone()));
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let mut parts = Vec::with_capacity(fields.len());
+                for (i, sub) in fields.iter().enumerate() {
+                    let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
+                    let fty = field_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                    if is_boxed {
+                        match sub {
+                            Pattern::Wildcard(_) => parts.push("_".to_string()),
+                            Pattern::Var(v, _) if v != "_" => {
+                                let tmp = next_tmp(tmp_counter, "box");
+                                let ident = escape_ident(v);
+                                if is_borrowed {
+                                    post_bindings.push(format!("let {ident} = {tmp}.as_ref();"));
+                                    arm_env.insert(
+                                        v.clone(),
+                                        VarInfo {
+                                            ty: fty,
+                                            is_borrowed: true,
+                                        },
+                                    );
+                                } else {
+                                    post_bindings.push(format!("let {ident} = *{tmp};"));
+                                    arm_env.insert(
+                                        v.clone(),
+                                        VarInfo {
+                                            ty: fty,
+                                            is_borrowed: false,
+                                        },
+                                    );
+                                }
+                                parts.push(tmp);
+                            }
+                            _ => parts.push("_".to_string()),
+                        }
+                    } else {
+                        parts.push(self.emit_direct_pattern(
+                            sub,
+                            &fty,
+                            is_borrowed,
+                            post_bindings,
+                            arm_env,
+                            tmp_counter,
+                        ));
+                    }
+                }
+                format!("{path}({})", parts.join(", "))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ref_pattern_check(
+        &self,
+        scrut_ref: &str,
+        pat: &Pattern,
+        pat_ty: &LoweredTy,
+        guard: Option<&Expr>,
+        guard_env: &mut BTreeMap<String, VarInfo>,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let mut guard_bindings = Vec::new();
+        let cond = self.emit_ref_pattern_check_inner(
+            scrut_ref,
+            pat,
+            pat_ty,
+            guard.is_some(),
+            &mut guard_bindings,
+            guard_env,
+            tmp_counter,
+        );
+        if let Some(g) = guard {
+            let gs = self.emit_expr(g, guard_env, &LiveSet::new(), tmp_counter)?;
+            // Wrap guard evaluation inside the pattern match leaf via nested continuation.
+            let _ = guard_bindings;
+            self.emit_ref_pattern_check_with_cont(
+                scrut_ref,
+                pat,
+                pat_ty,
+                &gs,
+                guard_env,
+                tmp_counter,
+            )
+        } else {
+            Ok(cond)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ref_pattern_check_inner(
+        &self,
+        scrut_ref: &str,
+        pat: &Pattern,
+        pat_ty: &LoweredTy,
+        _bind_vars: bool,
+        _guard_bindings: &mut Vec<String>,
+        _guard_env: &mut BTreeMap<String, VarInfo>,
+        tmp_counter: &mut usize,
+    ) -> String {
+        let it = self.int_ty();
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Var(_, _) => "true".to_string(),
+            Pattern::Int(n, _) => format!("(*({scrut_ref}) == {n}_{it})"),
+            Pattern::Bool(b, _) => {
+                let lit = if *b { "true" } else { "false" };
+                format!("(*({scrut_ref}) == {lit})")
+            }
+            Pattern::Tuple(pats, _) => {
+                let elem_tys = match pat_ty {
+                    LoweredTy::Tuple(ts) => ts.clone(),
+                    _ => vec![LoweredTy::Unknown; pats.len()],
+                };
+                let mut vars = Vec::with_capacity(pats.len());
+                let mut checks = Vec::new();
+                for (i, p) in pats.iter().enumerate() {
+                    if matches!(p, Pattern::Wildcard(_) | Pattern::Var(_, _) | Pattern::Unit(_)) {
+                        vars.push("_".to_string());
+                    } else {
+                        let tv = next_tmp(tmp_counter, "tp");
+                        let ety = elem_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                        let sub_check = self.emit_ref_pattern_check_inner(
+                            &tv,
+                            p,
+                            &ety,
+                            false,
+                            _guard_bindings,
+                            _guard_env,
+                            tmp_counter,
+                        );
+                        vars.push(tv);
+                        if sub_check != "true" {
+                            checks.push(sub_check);
+                        }
+                    }
+                }
+                if checks.is_empty() {
+                    "true".to_string()
+                } else {
+                    let pat_tuple = if vars.len() == 1 {
+                        format!("({},)", vars[0])
+                    } else {
+                        format!("({})", vars.join(", "))
+                    };
+                    format!("{{ let {pat_tuple} = {scrut_ref}; {} }}", checks.join(" && "))
+                }
+            }
+            Pattern::Struct { name, fields, .. } => {
+                let mut binds = Vec::new();
+                let mut checks = Vec::new();
+                for (fname, fpat) in fields {
+                    if !matches!(
+                        fpat,
+                        Pattern::Wildcard(_) | Pattern::Var(_, _) | Pattern::Unit(_)
+                    ) {
+                        let tv = next_tmp(tmp_counter, "sf");
+                        let fty = self.lookup_struct_field_ty(name, fname);
+                        let sub = self.emit_ref_pattern_check_inner(
+                            &tv,
+                            fpat,
+                            &fty,
+                            false,
+                            _guard_bindings,
+                            _guard_env,
+                            tmp_counter,
+                        );
+                        binds.push(format!("{}: {tv}", escape_ident(fname)));
+                        if sub != "true" {
+                            checks.push(sub);
+                        }
+                    }
+                }
+                if checks.is_empty() {
+                    "true".to_string()
+                } else {
+                    binds.push("..".to_string());
+                    format!(
+                        "{{ let {} {{ {} }} = {scrut_ref}; {} }}",
+                        escape_ident(name),
+                        binds.join(", "),
+                        checks.join(" && ")
+                    )
+                }
+            }
+            Pattern::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                let resolved = self
+                    .resolve_enum_name(enum_name.as_deref(), variant)
+                    .unwrap_or_default();
+                let path = if resolved.is_empty() {
+                    escape_ident(variant)
+                } else {
+                    format!("{}::{}", escape_ident(&resolved), escape_ident(variant))
+                };
+                if fields.is_empty() {
+                    return format!("matches!({scrut_ref}, {path})");
+                }
+                let boxed = self
+                    .boxed_enum_fields
+                    .get(&(resolved.clone(), variant.clone()));
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let mut vars = Vec::with_capacity(fields.len());
+                let mut checks = Vec::new();
+                for (i, sub) in fields.iter().enumerate() {
+                    if matches!(
+                        sub,
+                        Pattern::Wildcard(_) | Pattern::Var(_, _) | Pattern::Unit(_)
+                    ) {
+                        vars.push("_".to_string());
+                    } else {
+                        let tv = next_tmp(tmp_counter, "ef");
+                        let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
+                        let sub_ref = if is_boxed {
+                            format!("{tv}.as_ref()")
+                        } else {
+                            tv.clone()
+                        };
+                        let fty = field_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                        let sub_check = self.emit_ref_pattern_check_inner(
+                            &sub_ref,
+                            sub,
+                            &fty,
+                            false,
+                            _guard_bindings,
+                            _guard_env,
+                            tmp_counter,
+                        );
+                        vars.push(tv);
+                        if sub_check != "true" {
+                            checks.push(sub_check);
+                        }
+                    }
+                }
+                let body = if checks.is_empty() {
+                    "true".to_string()
+                } else {
+                    checks.join(" && ")
+                };
+                format!(
+                    "match {scrut_ref} {{ {path}({}) => {{ {body} }}, _ => false }}",
+                    vars.join(", ")
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ref_pattern_check_with_cont(
+        &self,
+        scrut_ref: &str,
+        pat: &Pattern,
+        pat_ty: &LoweredTy,
+        cont_expr: &str,
+        guard_env: &mut BTreeMap<String, VarInfo>,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) => Ok(cont_expr.to_string()),
+            Pattern::Int(n, _) => Ok(format!(
+                "(if *({scrut_ref}) == {n}_{it} {{ {cont_expr} }} else {{ false }})"
+            )),
+            Pattern::Bool(b, _) => {
+                let lit = if *b { "true" } else { "false" };
+                Ok(format!(
+                    "(if *({scrut_ref}) == {lit} {{ {cont_expr} }} else {{ false }})"
+                ))
+            }
+            Pattern::Var(name, _) => {
+                if name == "_" {
+                    return Ok(cont_expr.to_string());
+                }
+                let ident = escape_ident(name);
+                if pat_ty.is_copy() {
+                    guard_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: false,
+                        },
+                    );
+                    Ok(format!("{{ let {ident} = *({scrut_ref}); {cont_expr} }}"))
+                } else {
+                    guard_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: true,
+                        },
+                    );
+                    Ok(format!("{{ let {ident} = {scrut_ref}; {cont_expr} }}"))
+                }
+            }
+            Pattern::Tuple(pats, _) => {
+                let elem_tys = match pat_ty {
+                    LoweredTy::Tuple(ts) => ts.clone(),
+                    _ => vec![LoweredTy::Unknown; pats.len()],
+                };
+                let vars: Vec<String> = (0..pats.len())
+                    .map(|_| next_tmp(tmp_counter, "tp"))
+                    .collect();
+                let mut inner = cont_expr.to_string();
+                for i in (0..pats.len()).rev() {
+                    let ety = elem_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                    inner = self.emit_ref_pattern_check_with_cont(
+                        &vars[i],
+                        &pats[i],
+                        &ety,
+                        &inner,
+                        guard_env,
+                        tmp_counter,
+                    )?;
+                }
+                let pat_tuple = if vars.len() == 1 {
+                    format!("({},)", vars[0])
+                } else {
+                    format!("({})", vars.join(", "))
+                };
+                Ok(format!("{{ let {pat_tuple} = {scrut_ref}; {inner} }}"))
+            }
+            Pattern::Struct { name, fields, .. } => {
+                let vars: Vec<String> = (0..fields.len())
+                    .map(|_| next_tmp(tmp_counter, "sf"))
+                    .collect();
+                let mut inner = cont_expr.to_string();
+                for i in (0..fields.len()).rev() {
+                    let (fname, fpat) = &fields[i];
+                    let fty = self.lookup_struct_field_ty(name, fname);
+                    inner = self.emit_ref_pattern_check_with_cont(
+                        &vars[i],
+                        fpat,
+                        &fty,
+                        &inner,
+                        guard_env,
+                        tmp_counter,
+                    )?;
+                }
+                let mut binds: Vec<String> = fields
+                    .iter()
+                    .zip(vars.iter())
+                    .map(|((fname, _), v)| format!("{}: {v}", escape_ident(fname)))
+                    .collect();
+                binds.push("..".to_string());
+                Ok(format!(
+                    "{{ let {} {{ {} }} = {scrut_ref}; {inner} }}",
+                    escape_ident(name),
+                    binds.join(", ")
+                ))
+            }
+            Pattern::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                let resolved = self
+                    .resolve_enum_name(enum_name.as_deref(), variant)
+                    .unwrap_or_default();
+                let path = if resolved.is_empty() {
+                    escape_ident(variant)
+                } else {
+                    format!("{}::{}", escape_ident(&resolved), escape_ident(variant))
+                };
+                if fields.is_empty() {
+                    return Ok(format!(
+                        "match {scrut_ref} {{ {path} => {{ {cont_expr} }}, _ => false }}"
+                    ));
+                }
+                let boxed = self
+                    .boxed_enum_fields
+                    .get(&(resolved.clone(), variant.clone()));
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+                let vars: Vec<String> = (0..fields.len())
+                    .map(|_| next_tmp(tmp_counter, "ef"))
+                    .collect();
+                let mut inner = cont_expr.to_string();
+                for i in (0..fields.len()).rev() {
+                    let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
+                    let sub_ref = if is_boxed {
+                        format!("{}.as_ref()", vars[i])
+                    } else {
+                        vars[i].clone()
+                    };
+                    let fty = field_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                    inner = self.emit_ref_pattern_check_with_cont(
+                        &sub_ref,
+                        &fields[i],
+                        &fty,
+                        &inner,
+                        guard_env,
+                        tmp_counter,
+                    )?;
+                }
+                Ok(format!(
+                    "match {scrut_ref} {{ {path}({}) => {{ {inner} }}, _ => false }}",
+                    vars.join(", ")
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_phase2_destructure(
+        &self,
+        scrut_expr: &str,
+        pat: &Pattern,
+        pat_ty: &LoweredTy,
+        is_borrowed: bool,
+        stmts: &mut Vec<String>,
+        arm_env: &mut BTreeMap<String, VarInfo>,
+        tmp_counter: &mut usize,
+    ) {
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _) => {}
+            Pattern::Var(name, _) => {
+                if name == "_" {
+                    return;
+                }
+                let ident = escape_ident(name);
+                if is_borrowed && pat_ty.is_copy() {
+                    stmts.push(format!("let {ident} = *({scrut_expr});"));
+                    arm_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: false,
+                        },
+                    );
+                } else {
+                    stmts.push(format!("let {ident} = {scrut_expr};"));
+                    arm_env.insert(
+                        name.clone(),
+                        VarInfo {
+                            ty: pat_ty.clone(),
+                            is_borrowed: is_borrowed && !pat_ty.is_copy(),
+                        },
+                    );
+                }
+            }
+            Pattern::Tuple(pats, _) => {
+                let elem_tys = match pat_ty {
+                    LoweredTy::Tuple(ts) => ts.clone(),
+                    _ => vec![LoweredTy::Unknown; pats.len()],
+                };
+                let mut vars = Vec::with_capacity(pats.len());
+                let mut pending = Vec::new();
+                for (i, p) in pats.iter().enumerate() {
+                    if matches!(
+                        p,
+                        Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)
+                    ) {
+                        vars.push("_".to_string());
+                    } else {
+                        let tv = next_tmp(tmp_counter, "dt");
+                        let ety = elem_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                        pending.push((tv.clone(), p, ety));
+                        vars.push(tv);
+                    }
+                }
+                if !pending.is_empty() {
+                    let pat_tuple = if vars.len() == 1 {
+                        format!("({},)", vars[0])
+                    } else {
+                        format!("({})", vars.join(", "))
+                    };
+                    stmts.push(format!("let {pat_tuple} = {scrut_expr};"));
+                    for (tv, p, ety) in pending {
+                        self.emit_phase2_destructure(
+                            &tv,
+                            p,
+                            &ety,
+                            is_borrowed,
+                            stmts,
+                            arm_env,
+                            tmp_counter,
+                        );
+                    }
+                }
+            }
+            Pattern::Struct { name, fields, .. } => {
+                let mut binds = Vec::new();
+                let mut pending = Vec::new();
+                for (fname, fpat) in fields {
+                    if !matches!(
+                        fpat,
+                        Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)
+                    ) {
+                        let tv = next_tmp(tmp_counter, "ds");
+                        let fty = self.lookup_struct_field_ty(name, fname);
+                        binds.push(format!("{}: {tv}", escape_ident(fname)));
+                        pending.push((tv, fpat, fty));
+                    }
+                }
+                if !pending.is_empty() {
+                    binds.push("..".to_string());
+                    stmts.push(format!(
+                        "let {} {{ {} }} = {scrut_expr};",
+                        escape_ident(name),
+                        binds.join(", ")
+                    ));
+                    for (tv, fpat, fty) in pending {
+                        self.emit_phase2_destructure(
+                            &tv,
+                            fpat,
+                            &fty,
+                            is_borrowed,
+                            stmts,
+                            arm_env,
+                            tmp_counter,
+                        );
+                    }
+                }
+            }
+            Pattern::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                if fields.is_empty() {
+                    return;
+                }
+                let resolved = self
+                    .resolve_enum_name(enum_name.as_deref(), variant)
+                    .unwrap_or_default();
+                let path = if resolved.is_empty() {
+                    escape_ident(variant)
+                } else {
+                    format!("{}::{}", escape_ident(&resolved), escape_ident(variant))
+                };
+                let boxed = self
+                    .boxed_enum_fields
+                    .get(&(resolved.clone(), variant.clone()));
+                let field_tys = self.lookup_enum_variant_field_tys(&resolved, variant);
+
+                let mut vars = Vec::with_capacity(fields.len());
+                let mut pending = Vec::new();
+                for (i, sub) in fields.iter().enumerate() {
+                    if matches!(
+                        sub,
+                        Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)
+                    ) {
+                        vars.push("_".to_string());
+                    } else {
+                        let tv = next_tmp(tmp_counter, "de");
+                        let is_boxed = boxed.and_then(|b| b.get(i).copied()).unwrap_or(false);
+                        let sub_expr = if is_boxed {
+                            if is_borrowed {
+                                format!("{tv}.as_ref()")
+                            } else {
+                                format!("*{tv}")
+                            }
+                        } else {
+                            tv.clone()
+                        };
+                        let fty = field_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                        pending.push((sub_expr, sub, fty));
+                        vars.push(tv);
+                    }
+                }
+                if !pending.is_empty() {
+                    stmts.push(format!(
+                        "let {path}({}) = {scrut_expr} else {{ unreachable!() }};",
+                        vars.join(", ")
+                    ));
+                    for (sub_expr, sub, fty) in pending {
+                        self.emit_phase2_destructure(
+                            &sub_expr,
+                            sub,
+                            &fty,
+                            is_borrowed,
+                            stmts,
+                            arm_env,
+                            tmp_counter,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_enum_name(&self, explicit: Option<&str>, variant: &str) -> Option<String> {
+        if let Some(en) = explicit {
+            return Some(en.to_string());
+        }
+        self.variant_to_enum.get(variant).cloned()
+    }
+
+    fn lookup_struct_field_ty(&self, struct_name: &str, field_name: &str) -> LoweredTy {
+        self.structs
+            .get(struct_name)
+            .and_then(|st| st.fields.iter().find(|f| f.name == field_name))
+            .map(|f| self.lower_type(&f.ty))
+            .unwrap_or(LoweredTy::Unknown)
+    }
+
+    fn lookup_enum_variant_field_tys(&self, enum_name: &str, variant: &str) -> Vec<LoweredTy> {
+        self.enums
+            .get(enum_name)
+            .and_then(|en| en.variants.iter().find(|v| v.name == variant))
+            .map(|v| v.fields.iter().map(|t| self.lower_type(t)).collect())
+            .unwrap_or_default()
+    }
+
+    fn infer_expr_ty(&self, expr: &Expr, env: &BTreeMap<String, VarInfo>) -> LoweredTy {
+        match expr {
+            Expr::Unit(_)
+            | Expr::ObsProbe { .. }
+            | Expr::ObsDiagram { .. }
+            | Expr::DefEq { .. }
+            | Expr::Forall { .. }
+            | Expr::Exists { .. } => LoweredTy::Unit,
+            Expr::Int(_, _) => LoweredTy::Int,
+            Expr::Bool(_, _) => LoweredTy::Bool,
+            Expr::Str(_, _) => LoweredTy::Str,
+            Expr::Var(name, _) => {
+                if let Some(info) = env.get(name) {
+                    info.ty.clone()
+                } else if let Some((en, _)) = name.rsplit_once("::") {
+                    LoweredTy::Enum(en.to_string())
+                } else {
+                    LoweredTy::Unknown
+                }
+            }
+            Expr::Unary { op, .. } => match op {
+                UnOp::Not => LoweredTy::Bool,
+                UnOp::Neg => LoweredTy::Int,
+            },
+            Expr::Binary { op, .. } => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Implies => LoweredTy::Bool,
+                _ => LoweredTy::Int,
+            },
+            Expr::Call { callee, args, .. } => {
+                if callee == "Array::fill" && args.len() == 2 {
+                    return LoweredTy::Array(Box::new(self.infer_expr_ty(&args[1], env)));
+                }
+                if callee == "Array::clone" && args.len() == 1 {
+                    return self.infer_expr_ty(&args[0], env);
+                }
+                if matches!(callee.as_str(), "carry_split" | "carry_split_signed") {
+                    return LoweredTy::Tuple(vec![LoweredTy::Int, LoweredTy::Int]);
+                }
+                if callee == "declassify_ct" && args.len() == 1 {
+                    return self.infer_expr_ty(&args[0], env);
+                }
+                if matches!(callee.as_str(), "print_str" | "print_int") {
+                    return LoweredTy::Unit;
+                }
+                if let Some(sig) = self.fn_sigs.get(callee) {
+                    return sig.ret_ty.clone();
+                }
+                if let Some((en, _)) = callee.rsplit_once("::") {
+                    return LoweredTy::Enum(en.to_string());
+                }
+                LoweredTy::Unknown
+            }
+            Expr::MethodCall {
+                receiver, method, ..
+            } => match method.as_str() {
+                "len" => LoweredTy::Int,
+                "get" => match self.infer_expr_ty(receiver, env) {
+                    LoweredTy::Array(elem) => *elem,
+                    _ => LoweredTy::Int,
+                },
+                "set_inplace" | "borrow" => self.infer_expr_ty(receiver, env),
+                _ => LoweredTy::Unknown,
+            },
+            Expr::Index { base, .. } => match self.infer_expr_ty(base, env) {
+                LoweredTy::Array(elem) => *elem,
+                _ => LoweredTy::Int,
+            },
+            Expr::Field { base, field, .. } => match self.infer_expr_ty(base, env) {
+                LoweredTy::Tuple(elems) => field
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| elems.get(i).cloned())
+                    .unwrap_or(LoweredTy::Unknown),
+                LoweredTy::Struct(sname) => self.lookup_struct_field_ty(&sname, field),
+                _ => LoweredTy::Unknown,
+            },
+            Expr::Tuple(elems, _) => {
+                LoweredTy::Tuple(elems.iter().map(|e| self.infer_expr_ty(e, env)).collect())
+            }
+            Expr::ArrayLit(elems, _) => {
+                let elem_ty = elems
+                    .first()
+                    .map(|e| self.infer_expr_ty(e, env))
+                    .unwrap_or(LoweredTy::Int);
+                LoweredTy::Array(Box::new(elem_ty))
+            }
+            Expr::StructLit { name, .. } => LoweredTy::Struct(name.clone()),
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .map(|a| self.infer_expr_ty(&a.body, env))
+                .find(|t| *t != LoweredTy::Unknown)
+                .unwrap_or(LoweredTy::Unknown),
+            Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => body
+                .tail_expr
+                .as_deref()
+                .map(|e| self.infer_expr_ty(e, env))
+                .unwrap_or(LoweredTy::Unit),
+            Expr::Closure { .. } | Expr::Thunk { .. } | Expr::Perform { .. } => LoweredTy::Unknown,
+        }
+    }
+}
+
+// ============================================================================
+// Interprocedural Analyses: Recursive Enum Boxing & Borrow/Owned Parameters
+// ============================================================================
+
+fn lower_type_expr(
+    ty: &TypeExpr,
+    structs: &BTreeMap<String, &StructDecl>,
+    enums: &BTreeMap<String, &EnumDecl>,
+) -> LoweredTy {
+    match &ty.kind {
+        TypeKind::Unit | TypeKind::View | TypeKind::Cap(_) => LoweredTy::Unit,
+        TypeKind::Bool => LoweredTy::Bool,
+        TypeKind::Nat | TypeKind::Int => LoweredTy::Int,
+        TypeKind::String => LoweredTy::Str,
+        TypeKind::Refined { base, .. } => lower_type_expr(base, structs, enums),
+        TypeKind::Tuple(elems) => LoweredTy::Tuple(
+            elems
+                .iter()
+                .map(|e| lower_type_expr(e, structs, enums))
+                .collect(),
+        ),
+        TypeKind::Named {
+            name, type_args, ..
+        } => {
+            if matches!(name.as_str(), "Array" | "Vec" | "Seq") {
+                let elem = type_args
+                    .first()
+                    .map(|t| lower_type_expr(t, structs, enums))
+                    .unwrap_or(LoweredTy::Int);
+                LoweredTy::Array(Box::new(elem))
+            } else if structs.contains_key(name) {
+                LoweredTy::Struct(name.clone())
+            } else if enums.contains_key(name) {
+                LoweredTy::Enum(name.clone())
+            } else {
+                LoweredTy::Int
+            }
+        }
+        TypeKind::Fn { .. } => LoweredTy::Unknown,
+    }
+}
+
+fn collect_direct_type_deps(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+    match &ty.kind {
+        TypeKind::Named { name, .. } => {
+            // `Array`/`Vec`/`Seq` already heap-allocate via `Vec<T>`, breaking size recursion.
+            if !matches!(name.as_str(), "Array" | "Vec" | "Seq") {
+                out.insert(name.clone());
+            }
+        }
+        TypeKind::Refined { base, .. } => collect_direct_type_deps(base, out),
+        TypeKind::Tuple(elems) => {
+            for e in elems {
+                collect_direct_type_deps(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compute_boxed_enum_fields(
+    structs: &BTreeMap<String, &StructDecl>,
+    enums: &BTreeMap<String, &EnumDecl>,
+) -> BTreeMap<(String, String), Vec<bool>> {
+    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, st) in structs {
+        let entry = adj.entry(name.clone()).or_default();
+        for f in &st.fields {
+            collect_direct_type_deps(&f.ty, entry);
+        }
+    }
+    for (name, en) in enums {
+        let entry = adj.entry(name.clone()).or_default();
+        for v in &en.variants {
+            for fty in &v.fields {
+                collect_direct_type_deps(fty, entry);
+            }
+        }
+    }
+
+    let can_reach = |start: &str, target: &str| -> bool {
+        let mut stack = vec![start.to_string()];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target {
+                return true;
+            }
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(nexts) = adj.get(&cur) {
+                for n in nexts {
+                    stack.push(n.clone());
+                }
+            }
+        }
+        false
+    };
+
+    let mut result = BTreeMap::new();
+    for (ename, en) in enums {
+        for v in &en.variants {
+            let mut flags = Vec::with_capacity(v.fields.len());
+            for fty in &v.fields {
+                let mut deps = BTreeSet::new();
+                collect_direct_type_deps(fty, &mut deps);
+                let recursive = deps.iter().any(|d| can_reach(d, ename));
+                flags.push(recursive);
+            }
+            result.insert((ename.clone(), v.name.clone()), flags);
+        }
+    }
+    result
+}
+
+fn compute_fn_signatures(
+    fns: &[&FnDecl],
+    structs: &BTreeMap<String, &StructDecl>,
+    enums: &BTreeMap<String, &EnumDecl>,
+) -> BTreeMap<String, FnSig> {
+    let mut param_tys: BTreeMap<String, Vec<(String, LoweredTy)>> = BTreeMap::new();
+    let mut ret_tys: BTreeMap<String, LoweredTy> = BTreeMap::new();
+    let mut owned: BTreeMap<(String, usize), bool> = BTreeMap::new();
+    let mut mutated_directly: BTreeMap<(String, usize), bool> = BTreeMap::new();
+
+    for f in fns {
+        let pts: Vec<(String, LoweredTy)> = f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), lower_type_expr(&p.ty, structs, enums)))
+            .collect();
+        for (i, (pname, pty)) in pts.iter().enumerate() {
+            if !pty.is_copy() {
+                owned.insert((f.name.clone(), i), false);
+                let directly_mut = block_mutates_var(&f.body, pname);
+                mutated_directly.insert((f.name.clone(), i), directly_mut);
+                if directly_mut {
+                    owned.insert((f.name.clone(), i), true);
+                }
+            }
+        }
+        param_tys.insert(f.name.clone(), pts);
+        ret_tys.insert(f.name.clone(), lower_type_expr(&f.ret_ty, structs, enums));
+    }
+
+    // Fixed-point propagation: mark a non-Copy parameter `Owned` if it (or any non-Copy alias
+    // destructured from it in a `match`) is mutated, returned, placed inside a constructed value,
+    // bound to an owned local variable, or passed to an `Owned` parameter of another function.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in fns {
+            let pts = &param_tys[&f.name];
+            for (i, (pname, pty)) in pts.iter().enumerate() {
+                if pty.is_copy() || owned.get(&(f.name.clone(), i)).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut tracked = BTreeSet::new();
+                tracked.insert(pname.clone());
+                if block_needs_owned(&f.body, &tracked, &owned, true) {
+                    owned.insert((f.name.clone(), i), true);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut sigs = BTreeMap::new();
+    for f in fns {
+        let pts = &param_tys[&f.name];
+        let params = pts
+            .iter()
+            .enumerate()
+            .map(|(i, (pname, pty))| {
+                let pass = if pty.is_copy() {
+                    ParamPassMode::Copy
+                } else if owned.get(&(f.name.clone(), i)).copied().unwrap_or(false) {
+                    ParamPassMode::Owned {
+                        mutable: mutated_directly
+                            .get(&(f.name.clone(), i))
+                            .copied()
+                            .unwrap_or(false),
+                    }
+                } else {
+                    ParamPassMode::Borrowed
+                };
+                (pname.clone(), pty.clone(), pass)
+            })
+            .collect();
+        sigs.insert(
+            f.name.clone(),
+            FnSig {
+                params,
+                ret_ty: ret_tys[&f.name].clone(),
+            },
+        );
+    }
+    sigs
+}
+
+fn block_mutates_var(block: &Block, var: &str) -> bool {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Assign { name, .. } => name == var,
+            Stmt::IndexAssign { target, .. } => target == var,
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                block_mutates_var(then_block, var)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_mutates_var(eb, var))
+            }
+            Stmt::For { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::Loop { body, .. }
+            | Stmt::Defer { body, .. } => block_mutates_var(body, var),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn block_needs_owned(
+    block: &Block,
+    tracked: &BTreeSet<String>,
+    owned: &BTreeMap<(String, usize), bool>,
+    tail_is_returned: bool,
+) -> bool {
+    let mut active = tracked.clone();
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {}
+            Stmt::Let {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let is_borrow = matches!(
+                    value,
+                    Expr::MethodCall { method, .. } if method == "borrow"
+                );
+                if !is_borrow {
+                    if expr_needs_owned(value, &active, owned, true) {
+                        return true;
+                    }
+                } else if *mutable && expr_mentions_any(value, &active) {
+                    return true;
+                }
+                // Shadowing kills tracking of the outer name inside this block.
+                active.remove(name);
+            }
+            Stmt::LetTuple {
+                bindings, value, ..
+            } => {
+                if expr_needs_owned(value, &active, owned, true) {
+                    return true;
+                }
+                for b in bindings {
+                    active.remove(&b.name);
+                }
+            }
+            Stmt::Assign { name, value, .. } => {
+                if active.contains(name) || expr_needs_owned(value, &active, owned, true) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                if active.contains(target)
+                    || expr_needs_owned(index, &active, owned, false)
+                    || expr_needs_owned(value, &active, owned, true)
+                {
+                    return true;
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if expr_needs_owned(value, &active, owned, true) {
+                    return true;
+                }
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                if expr_needs_owned(cleanup, &active, owned, false)
+                    || block_needs_owned(body, &active, owned, false)
+                {
+                    return true;
+                }
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                if expr_needs_owned(start, &active, owned, false)
+                    || expr_needs_owned(end, &active, owned, false)
+                {
+                    return true;
+                }
+                let mut inner = active.clone();
+                inner.remove(var);
+                if block_needs_owned(body, &inner, owned, false) {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_needs_owned(cond, &active, owned, false)
+                    || block_needs_owned(body, &active, owned, false)
+                {
+                    return true;
+                }
+            }
+            Stmt::Loop { body, .. } => {
+                if block_needs_owned(body, &active, owned, false) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                if expr_needs_owned(cond, &active, owned, false)
+                    || block_needs_owned(then_block, &active, owned, false)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_needs_owned(eb, &active, owned, false))
+                {
+                    return true;
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                if expr_needs_owned(expr, &active, owned, false) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        return expr_needs_owned(tail, &active, owned, tail_is_returned);
+    }
+    false
+}
+
+fn expr_needs_owned(
+    expr: &Expr,
+    tracked: &BTreeSet<String>,
+    owned: &BTreeMap<(String, usize), bool>,
+    in_owned_pos: bool,
+) -> bool {
+    match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. }
+        | Expr::DefEq { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => false,
+        Expr::Var(name, _) => in_owned_pos && tracked.contains(name),
+        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
+            expr_needs_owned(operand, tracked, owned, false)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_needs_owned(lhs, tracked, owned, false)
+                || expr_needs_owned(rhs, tracked, owned, false)
+        }
+        Expr::Index { base, index, .. } => {
+            expr_needs_owned(base, tracked, owned, false)
+                || expr_needs_owned(index, tracked, owned, false)
+        }
+        Expr::Field { base, .. } => {
+            if in_owned_pos && matches!(base.as_ref(), Expr::Var(v, _) if tracked.contains(v)) {
+                return true;
+            }
+            expr_needs_owned(base, tracked, owned, false)
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => elems
+            .iter()
+            .any(|e| expr_needs_owned(e, tracked, owned, true)),
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_needs_owned(v, tracked, owned, true)),
+        Expr::Call { callee, args, .. } => {
+            if callee == "Array::clone" || matches!(callee.as_str(), "print_str" | "print_int") {
+                return args
+                    .iter()
+                    .any(|a| expr_needs_owned(a, tracked, owned, false));
+            }
+            if callee == "Array::fill" && args.len() == 2 {
+                return expr_needs_owned(&args[0], tracked, owned, false)
+                    || expr_needs_owned(&args[1], tracked, owned, true);
+            }
+            if matches!(
+                callee.as_str(),
+                "carry_split" | "carry_split_signed" | "declassify_ct"
+            ) {
+                return args
+                    .iter()
+                    .any(|a| expr_needs_owned(a, tracked, owned, in_owned_pos));
+            }
+            if callee.contains("::") {
+                // Enum constructor takes ownership of payload fields.
+                return args
+                    .iter()
+                    .any(|a| expr_needs_owned(a, tracked, owned, true));
+            }
+            for (i, arg) in args.iter().enumerate() {
+                let param_is_owned = owned
+                    .get(&(callee.clone(), i))
+                    .copied()
+                    .unwrap_or(false);
+                if expr_needs_owned(arg, tracked, owned, param_is_owned) {
+                    return true;
+                }
+            }
+            false
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => match method.as_str() {
+            "set_inplace" => {
+                expr_needs_owned(receiver, tracked, owned, true)
+                    || args
+                        .iter()
+                        .enumerate()
+                        .any(|(i, a)| expr_needs_owned(a, tracked, owned, i == 1))
+            }
+            "len" | "get" | "borrow" => {
+                expr_needs_owned(receiver, tracked, owned, false)
+                    || args
+                        .iter()
+                        .any(|a| expr_needs_owned(a, tracked, owned, false))
+            }
+            _ => {
+                expr_needs_owned(receiver, tracked, owned, true)
+                    || args
+                        .iter()
+                        .any(|a| expr_needs_owned(a, tracked, owned, true))
+            }
+        },
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            // Matching on a tracked variable (or tuple containing a tracked variable)
+            // does NOT itself require ownership unless a destructured sub-binding escapes
+            // into an owned position in an arm body!
+            let scrut_mentions = expr_mentions_any(scrutinee, tracked);
+            if !matches!(scrutinee.as_ref(), Expr::Var(_, _) | Expr::Tuple(_, _))
+                && expr_needs_owned(scrutinee, tracked, owned, false)
+            {
+                return true;
+            }
+            for arm in arms {
+                let mut bound = BTreeSet::new();
+                collect_pattern_vars(&arm.pattern, &mut bound);
+                let mut arm_tracked = tracked.clone();
+                if scrut_mentions {
+                    // Any pattern variable bound while matching a tracked value inherits tracking.
+                    arm_tracked.extend(bound);
+                } else {
+                    for b in &bound {
+                        arm_tracked.remove(b);
+                    }
+                }
+                if arm
+                    .guard
+                    .as_ref()
+                    .is_some_and(|g| expr_needs_owned(g, &arm_tracked, owned, false))
+                {
+                    return true;
+                }
+                if expr_needs_owned(&arm.body, &arm_tracked, owned, in_owned_pos) {
+                    return true;
+                }
+            }
+            false
+        }
+        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+            block_needs_owned(body, tracked, owned, in_owned_pos)
+        }
+        Expr::Perform { args, .. } => args
+            .iter()
+            .any(|a| expr_needs_owned(a, tracked, owned, true)),
+        Expr::Closure { params, body, .. } => {
+            let mut inner = tracked.clone();
+            for p in params {
+                inner.remove(&p.name);
+            }
+            expr_needs_owned(body, &inner, owned, true)
+        }
+    }
+}
+
+fn expr_mentions_any(expr: &Expr, vars: &BTreeSet<String>) -> bool {
+    let mut reads = LiveSet::new();
+    add_expr_reads(expr, &mut reads);
+    vars.iter().any(|v| is_var_live(&reads, v))
+}
+
+fn is_borrow_expr(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+    match expr {
+        Expr::MethodCall { method, .. } if method == "borrow" => true,
+        Expr::Var(v, _) => env.get(v).is_some_and(|i| i.is_borrowed),
+        _ => false,
+    }
+}
+
+fn scan_builtin_helpers(fns: &[&FnDecl]) -> (bool, bool) {
+    let mut cs = false;
+    let mut css = false;
+    for f in fns {
+        scan_block_helpers(&f.body, &mut cs, &mut css);
+    }
+    (cs, css)
+}
+
+fn scan_block_helpers(block: &Block, cs: &mut bool, css: &mut bool) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Return { value, .. } => scan_expr_helpers(value, cs, css),
+            Stmt::IndexAssign { index, value, .. } => {
+                scan_expr_helpers(index, cs, css);
+                scan_expr_helpers(value, cs, css);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                scan_expr_helpers(cleanup, cs, css);
+                scan_block_helpers(body, cs, css);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                scan_expr_helpers(start, cs, css);
+                scan_expr_helpers(end, cs, css);
+                scan_block_helpers(body, cs, css);
+            }
+            Stmt::While { cond, body, .. } => {
+                scan_expr_helpers(cond, cs, css);
+                scan_block_helpers(body, cs, css);
+            }
+            Stmt::Loop { body, .. } => scan_block_helpers(body, cs, css),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_expr_helpers(cond, cs, css);
+                scan_block_helpers(then_block, cs, css);
+                if let Some(eb) = else_block {
+                    scan_block_helpers(eb, cs, css);
+                }
+            }
+            Stmt::Expr { expr, .. } => scan_expr_helpers(expr, cs, css),
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        scan_expr_helpers(tail, cs, css);
+    }
+}
+
+fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if callee == "carry_split" {
+                *cs = true;
+            } else if callee == "carry_split_signed" {
+                *css = true;
+            }
+            for a in args {
+                scan_expr_helpers(a, cs, css);
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            scan_expr_helpers(lhs, cs, css);
+            scan_expr_helpers(rhs, cs, css);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. } => scan_expr_helpers(operand, cs, css),
+        Expr::MethodCall { receiver, args, .. } => {
+            scan_expr_helpers(receiver, cs, css);
+            for a in args {
+                scan_expr_helpers(a, cs, css);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            scan_expr_helpers(base, cs, css);
+            scan_expr_helpers(index, cs, css);
+        }
+        Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
+            for a in args {
+                scan_expr_helpers(a, cs, css);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_expr_helpers(v, cs, css);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            scan_expr_helpers(scrutinee, cs, css);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    scan_expr_helpers(g, cs, css);
+                }
+                scan_expr_helpers(&a.body, cs, css);
+            }
+        }
+        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+            scan_block_helpers(body, cs, css);
+        }
+        _ => {}
+    }
+}
+
+fn match_swap_idiom<'a>(
+    s0: &'a Stmt,
+    s1: &'a Stmt,
+    s2: &'a Stmt,
+) -> Option<(&'a str, &'a Expr, &'a Expr, &'a str)> {
+    let Stmt::Let {
+        name: tmp,
+        mutable: false,
+        value: Expr::Index {
+            base: b0,
+            index: i0,
+            ..
+        },
+        ..
+    } = s0
+    else {
+        return None;
+    };
+    let Expr::Var(arr0, _) = b0.as_ref() else {
+        return None;
+    };
+    let Expr::Var(iv0, _) = i0.as_ref() else {
+        return None;
+    };
+
+    let (arr1, i1, v1) = extract_index_write(s1)?;
+    let (arr2, j2, v2) = extract_index_write(s2)?;
+    if arr1 != arr0 || arr2 != arr0 {
+        return None;
+    }
+    let Expr::Var(iv1, _) = i1 else {
+        return None;
+    };
+    if iv1 != iv0 {
+        return None;
+    }
+    let Expr::Index {
+        base: b1,
+        index: j1,
+        ..
+    } = v1
+    else {
+        return None;
+    };
+    let Expr::Var(arr_rhs, _) = b1.as_ref() else {
+        return None;
+    };
+    let Expr::Var(jv1, _) = j1.as_ref() else {
+        return None;
+    };
+    let Expr::Var(jv2, _) = j2 else {
+        return None;
+    };
+    let Expr::Var(tmp2, _) = v2 else {
+        return None;
+    };
+    if arr_rhs != arr0 || jv1 != jv2 || tmp2 != tmp || iv0 == arr0 || jv1 == arr0 {
+        return None;
+    }
+    Some((arr0.as_str(), i0.as_ref(), j1.as_ref(), tmp.as_str()))
+}
+
+fn extract_index_write(stmt: &Stmt) -> Option<(&str, &Expr, &Expr)> {
+    match stmt {
+        Stmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => Some((target.as_str(), index, value)),
+        Stmt::Assign {
+            name,
+            value:
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                },
+            ..
+        } if method == "set_inplace"
+            && args.len() == 2
+            && matches!(receiver.as_ref(), Expr::Var(rv, _) if rv == name) =>
+        {
+            Some((name.as_str(), &args[0], &args[1]))
+        }
+        _ => None,
+    }
+}
+
+fn is_matching_exit_flag_cond(cond: &Expr, flag: &str, init_val: bool) -> bool {
+    if init_val {
+        matches!(cond, Expr::Var(v, _) if v == flag)
+    } else {
+        matches!(
+            cond,
+            Expr::Unary {
+                op: UnOp::Not,
+                operand,
+                ..
+            } if matches!(operand.as_ref(), Expr::Var(v, _) if v == flag)
+        )
+    }
+}
+
+fn can_lower_exit_flag_body(block: &Block, flag: &str, exit_val: bool) -> bool {
+    if block.tail_expr.is_some() || block.stmts.is_empty() {
+        return false;
+    }
+    let last_idx = block.stmts.len() - 1;
+    for stmt in &block.stmts[..last_idx] {
+        if stmt_mentions_var_anywhere(stmt, flag) {
+            return false;
+        }
+    }
+    can_lower_exit_flag_tail_stmt(&block.stmts[last_idx], flag, exit_val)
+}
+
+fn can_lower_exit_flag_tail_stmt(stmt: &Stmt, flag: &str, exit_val: bool) -> bool {
+    match stmt {
+        Stmt::Assign {
+            name,
+            value: Expr::Bool(v, _),
+            ..
+        } if name == flag && *v == exit_val => true,
+        Stmt::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            let mut cond_reads = LiveSet::new();
+            add_expr_reads(cond, &mut cond_reads);
+            if is_var_live(&cond_reads, flag) {
+                return false;
+            }
+            let then_ok = !block_mentions_var_anywhere(then_block, flag)
+                || can_lower_exit_flag_body(then_block, flag, exit_val);
+            let else_ok = else_block.as_ref().is_none_or(|eb| {
+                !block_mentions_var_anywhere(eb, flag) || can_lower_exit_flag_body(eb, flag, exit_val)
+            });
+            then_ok && else_ok
+        }
+        other => !stmt_mentions_var_anywhere(other, flag),
+    }
+}
+
+fn block_mentions_var_anywhere(block: &Block, var: &str) -> bool {
+    if block.stmts.iter().any(|s| stmt_mentions_var_anywhere(s, var)) {
+        return true;
+    }
+    if let Some(tail) = &block.tail_expr {
+        let mut r = LiveSet::new();
+        add_expr_reads(tail, &mut r);
+        if is_var_live(&r, var) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_mentions_var_anywhere(stmt: &Stmt, var: &str) -> bool {
+    let mut r = LiveSet::new();
+    match stmt {
+        Stmt::Let { name, value, .. } | Stmt::Assign { name, value, .. } => {
+            if name == var {
+                return true;
+            }
+            add_expr_reads(value, &mut r);
+            is_var_live(&r, var)
+        }
+        Stmt::LetTuple {
+            bindings, value, ..
+        } => {
+            if bindings.iter().any(|b| b.name == var) {
+                return true;
+            }
+            add_expr_reads(value, &mut r);
+            is_var_live(&r, var)
+        }
+        Stmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            if target == var {
+                return true;
+            }
+            add_expr_reads(index, &mut r);
+            add_expr_reads(value, &mut r);
+            is_var_live(&r, var)
+        }
+        Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+            add_expr_reads(value, &mut r);
+            is_var_live(&r, var)
+        }
+        Stmt::Defer { cleanup, body, .. } => {
+            add_expr_reads(cleanup, &mut r);
+            is_var_live(&r, var) || block_mentions_var_anywhere(body, var)
+        }
+        Stmt::For {
+            var: lv,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            add_expr_reads(start, &mut r);
+            add_expr_reads(end, &mut r);
+            lv == var || is_var_live(&r, var) || block_mentions_var_anywhere(body, var)
+        }
+        Stmt::While { cond, body, .. } => {
+            add_expr_reads(cond, &mut r);
+            is_var_live(&r, var) || block_mentions_var_anywhere(body, var)
+        }
+        Stmt::Loop { body, .. } => block_mentions_var_anywhere(body, var),
+        Stmt::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            add_expr_reads(cond, &mut r);
+            is_var_live(&r, var)
+                || block_mentions_var_anywhere(then_block, var)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|eb| block_mentions_var_anywhere(eb, var))
+        }
+        Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => false,
+    }
+}
+
+// ============================================================================
+// Identifier Escaping & Pure-Rust FIPS 180-4 SHA-256
+// ============================================================================
+
+fn next_tmp(counter: &mut usize, prefix: &str) -> String {
+    let id = *counter;
+    *counter += 1;
+    format!("__qme_{prefix}_{id}")
+}
+
+fn escape_path(path: &str) -> String {
+    path.split("::")
+        .map(escape_ident)
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn escape_field(field: &str) -> String {
+    if field.chars().all(|c| c.is_ascii_digit()) {
+        field.to_string()
+    } else {
+        escape_ident(field)
+    }
+}
+
+fn escape_ident(name: &str) -> String {
+    match name {
+        "self" | "Self" | "super" | "crate" => format!("__qme_{name}"),
+        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
+        | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match"
+        | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct" | "trait"
+        | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become"
+        | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof"
+        | "unsized" | "virtual" | "yield" | "gen" => format!("r#{name}"),
+        _ => name.to_string(),
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (`#![forbid(unsafe_code)]`, zero external crates).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
+        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
+        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
+        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
+        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
+        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn emits_zero_overhead_obs_erased_rust_with_identical_hash() {
+        let with_obs = r#"
+            fn sum_arr(a: unique Array<Int, n>) -> Int {
+              let n: Nat = a.len();
+              let mut s: Int = 0;
+              for i in 0..n {
+                s = s + a[i];
+                obs { #probe(i, s, a); }
+              }
+              return s;
+            }
+        "#;
+        let without_obs = r#"
+            fn sum_arr(a: unique Array<Int, n>) -> Int {
+              let n: Nat = a.len();
+              let mut s: Int = 0;
+              for i in 0..n {
+                s = s + a[i];
+              }
+              return s;
+            }
+        "#;
+        let opts = RustCodegenOptions::default();
+        let e1 = emit_rust_from_source(with_obs, &opts).expect("emit with obs");
+        let e2 = emit_rust_from_source(without_obs, &opts).expect("emit without obs");
+        assert_eq!(e1.erased_obs_stmts, 1);
+        assert_eq!(e2.erased_obs_stmts, 0);
+        assert_eq!(e1.rust_source, e2.rust_source);
+        assert_eq!(e1.sha256_hex, e2.sha256_hex);
+        // Read-only param `a` must lower to zero-copy slice `&[i64]`!
+        assert!(e1.rust_source.contains("pub fn sum_arr(a: &[i64]) -> i64"));
+    }
+}

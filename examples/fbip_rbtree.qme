@@ -1,16 +1,16 @@
-// Core-QME M2 Showcase: Functional-But-In-Place (FBIP) Recursive Red-Black Tree (`ADR-018`)
+// Core-QME M2.5 Showcase: Functional-But-In-Place (FBIP) Recursive Red-Black Tree (`ADR-018`)
 //
 // Demonstrates:
-//   - Recursive tagged ADT `enum RBTree { Leaf, Node(Int, RBTree, Int, RBTree) }`
+//   - Real tagged color ADT `enum Color { Black, Red }` (no integer color encoding!)
+//   - Recursive tagged ADT `enum RBTree { Leaf, Node(Color, RBTree, Int, RBTree) }`
+//   - Genuine `unique RBTree` ownership on `balance`, `rb_insert_inner`, `rb_insert` (Perceus FBIP reuse)
 //   - Chris Okasaki's 4-case `balance` via nested `match` patterns
 //   - `struct RBStats { size: Int, contains_target: Bool, missing_target: Bool }`
 //   - Array literal `[...]` + tuple destructuring + Grade-0 `obs { #probe(...); }`
-//   - Opt-in Verified Semantic Zoom `TS` edge collapsing `unique` FBIP node reuse into `RBTreeSetSpec`
-//
-// Color encoding: 0 = Black, 1 = Red.
+//   - Verified Semantic Zoom `TS` edge collapsing `unique` binding `t` in `rb_insert` into `RBTreeSetSpec`
 
 spec RBTreeSetSpec {
-  predicate valid_color(c: Int) := c == 0 || c == 1;
+  predicate valid_color(c: Color) := c == Color::Black || c == Color::Red;
   invariant forall k: Int. k == k;
 
   op insert(t: RBTree, x: Int) -> RBTree
@@ -24,37 +24,42 @@ struct RBStats {
   missing_target: Bool,
 }
 
+enum Color {
+  Black,
+  Red,
+}
+
 enum RBTree {
   Leaf,
-  Node(color: Int, left: RBTree, key: Int, right: RBTree),
+  Node(color: Color, left: RBTree, key: Int, right: RBTree),
 }
 
-comptime fn color_black() -> Int {
-  return 0;
+comptime fn color_black() -> Color {
+  return Color::Black;
 }
 
-comptime fn color_red() -> Int {
-  return 1;
+comptime fn color_red() -> Color {
+  return Color::Red;
 }
 
 // Okasaki's 4-case Red-Black balance written directly with nested ADT patterns.
 // Under `unique` ownership (Perceus / FBIP), matching and reconstructing `RBTree::Node`
 // reuses the matched node allocations in-place with zero heap traffic.
-fn balance(color: Int, left: RBTree, key: Int, right: RBTree) -> RBTree {
+fn balance(color: Color, left: unique RBTree, key: Int, right: unique RBTree) -> unique RBTree {
   return match (color, left, key, right) {
-    (0, RBTree::Node(1, RBTree::Node(1, a, x, b), y, c), z, d) =>
-      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
-    (0, RBTree::Node(1, a, x, RBTree::Node(1, b, y, c)), z, d) =>
-      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
-    (0, a, x, RBTree::Node(1, RBTree::Node(1, b, y, c), z, d)) =>
-      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
-    (0, a, x, RBTree::Node(1, b, y, RBTree::Node(1, c, z, d))) =>
-      RBTree::Node(1, RBTree::Node(0, a, x, b), y, RBTree::Node(0, c, z, d)),
+    (Color::Black, RBTree::Node(Color::Red, RBTree::Node(Color::Red, a, x, b), y, c), z, d) =>
+      RBTree::Node(Color::Red, RBTree::Node(Color::Black, a, x, b), y, RBTree::Node(Color::Black, c, z, d)),
+    (Color::Black, RBTree::Node(Color::Red, a, x, RBTree::Node(Color::Red, b, y, c)), z, d) =>
+      RBTree::Node(Color::Red, RBTree::Node(Color::Black, a, x, b), y, RBTree::Node(Color::Black, c, z, d)),
+    (Color::Black, a, x, RBTree::Node(Color::Red, RBTree::Node(Color::Red, b, y, c), z, d)) =>
+      RBTree::Node(Color::Red, RBTree::Node(Color::Black, a, x, b), y, RBTree::Node(Color::Black, c, z, d)),
+    (Color::Black, a, x, RBTree::Node(Color::Red, b, y, RBTree::Node(Color::Red, c, z, d))) =>
+      RBTree::Node(Color::Red, RBTree::Node(Color::Black, a, x, b), y, RBTree::Node(Color::Black, c, z, d)),
     (c, l, k, r) => RBTree::Node(c, l, k, r),
   };
 }
 
-fn rb_insert_inner(t: RBTree, x: Int) -> RBTree {
+fn rb_insert_inner(t: unique RBTree, x: Int) -> unique RBTree {
   return match t {
     RBTree::Leaf => RBTree::Node(color_red(), RBTree::Leaf, x, RBTree::Leaf),
     RBTree::Node(c, l, k, r) => {
@@ -69,8 +74,8 @@ fn rb_insert_inner(t: RBTree, x: Int) -> RBTree {
   };
 }
 
-fn rb_insert(t: RBTree, x: Int) -> RBTree {
-  let raw: RBTree = rb_insert_inner(t, x);
+fn rb_insert(t: unique RBTree, x: Int) -> unique RBTree {
+  let raw: unique RBTree = rb_insert_inner(t, x);
   return match raw {
     RBTree::Leaf => RBTree::Leaf,
     RBTree::Node(_, l, k, r) => RBTree::Node(color_black(), l, k, r),
@@ -99,8 +104,8 @@ fn rb_size(t: RBTree) -> Int {
   };
 }
 
-fn rb_build_from_array(keys: Array<Int, n>) -> RBTree {
-  let mut tree: RBTree = RBTree::Leaf;
+fn rb_build_from_array(keys: Array<Int, n>) -> unique RBTree {
+  let mut tree: unique RBTree = RBTree::Leaf;
   let len: Int = keys.len();
   for i in 0..len {
     tree = rb_insert(tree, keys[i]);
@@ -111,7 +116,7 @@ fn rb_build_from_array(keys: Array<Int, n>) -> RBTree {
 
 fn demo_fbip_rbtree() -> (Int, Bool, Bool) {
   let sample: Array<Int, 9> = [41, 38, 31, 12, 19, 8, 31, 55, 27];
-  let tree: RBTree = rb_build_from_array(sample);
+  let tree: unique RBTree = rb_build_from_array(sample);
   let stats: RBStats = RBStats {
     size: rb_size(tree),
     contains_target: rb_contains(tree, 19),
@@ -121,9 +126,9 @@ fn demo_fbip_rbtree() -> (Int, Bool, Bool) {
   return (stats.size, stats.contains_target, stats.missing_target);
 }
 
-zoom FbipRBTree_to_Spec : FbipRBTree <=[TS] RBTreeSetSpec {
+zoom FbipRBTree_to_Spec : rb_insert <=[TS] RBTreeSetSpec {
   sequential_bounded: true;
-  invariant forall x: Int. rb_contains(tree, x) == set_mem(abs_set, x);
-  witness abs_set := rb_to_set(tree);
-  collapse mode node_reuse: unique -> pure;
+  invariant forall k: Int. rb_contains(t, k) == set_mem(abs_set, k);
+  witness abs_set := rb_to_set(t);
+  collapse mode t: unique -> pure;
 }

@@ -9,6 +9,7 @@ use crate::lang::ast::Span;
 pub enum TokenKind {
     Ident(String),
     Int(i128),
+    StrLit(String),
     // Punctuation & Operators
     LParen,
     RParen,
@@ -285,12 +286,72 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
             continue;
         }
 
-        // Reject string literals in logic with a clear helpful message
+        // String literal `"..."` with escape sequences (`\n`, `\t`, `\r`, `\"`, `\\`, `\0`).
+        // Still forbidden inside `spec`, `invariant`, `witness`, and `proof` (`E-Spec-StringLogic`).
         if b == b'"' {
-            return Err(LexError {
-                message: "string literals are not used for logic/invariants in Core-QME — write first-class Prop_0 expressions directly".to_string(),
+            i += 1;
+            col += 1;
+            let mut out = String::new();
+            let mut terminated = false;
+            while i < len {
+                let ch = source[i..].chars().next().expect("valid UTF-8 char");
+                let ch_len = ch.len_utf8();
+                if ch == '"' {
+                    i += 1;
+                    col += 1;
+                    terminated = true;
+                    break;
+                }
+                if ch == '\n' {
+                    return Err(LexError {
+                        message: "unterminated string literal (unescaped newline)".to_string(),
+                        span,
+                    });
+                }
+                if ch == '\\' {
+                    i += 1;
+                    col += 1;
+                    if i >= len {
+                        return Err(LexError {
+                            message: "unterminated escape sequence in string literal".to_string(),
+                            span,
+                        });
+                    }
+                    let esc = source[i..].chars().next().expect("valid UTF-8 escape char");
+                    let esc_len = esc.len_utf8();
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '0' => out.push('\0'),
+                        other => {
+                            return Err(LexError {
+                                message: format!("unknown string escape `\\{other}`"),
+                                span: Span { line, col },
+                            });
+                        }
+                    }
+                    i += esc_len;
+                    col += 1;
+                } else {
+                    out.push(ch);
+                    i += ch_len;
+                    col += 1;
+                }
+            }
+            if !terminated {
+                return Err(LexError {
+                    message: "unterminated string literal".to_string(),
+                    span,
+                });
+            }
+            tokens.push(Token {
+                kind: TokenKind::StrLit(out),
                 span,
             });
+            continue;
         }
 
         return Err(LexError {

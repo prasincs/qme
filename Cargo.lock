@@ -1469,6 +1469,7 @@ dependencies = [
  "curve25519-dalek",
  "num-bigint",
  "proptest",
+ "qme-smt",
  "serde",
  "thiserror 2.0.27",
 ]

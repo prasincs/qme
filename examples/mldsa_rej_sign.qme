@@ -139,7 +139,7 @@ zoom MldsaSignEdge : mldsa_sign_bounded <=[TS] MldsaSignSpec {
 }
 
 zoom AsyncTlsEdge : MldsaSignSpec <=[LIVE] AsyncTlsSpec {
-  invariant frame_ordered && session_responsive;
+  invariant frame_delivered && req_id >= 0;
   witness tls_progress := yield_credit(req_id);
   collapse effect Yield via context_local;
 }

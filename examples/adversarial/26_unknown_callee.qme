@@ -1,0 +1,6 @@
+// expect-error: E-Unknown-Fn
+// M2.5 Credibility Fix: calling an undeclared function MUST fail with `E-Unknown-Fn`.
+
+fn bad_call(x: Int) -> Int {
+  return phantom_helper(x);
+}

@@ -260,7 +260,11 @@ impl DebugZoomCollector {
 
     fn walk_expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => {}
+            Expr::Unit(_)
+            | Expr::Int(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _)
+            | Expr::Var(_, _) => {}
             Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
                 self.walk_expr(lhs);
                 self.walk_expr(rhs);

@@ -1,0 +1,11 @@
+// expect-error: E-SMT-Refuted
+// M2.5 Credibility Fix: Tier-1 `qme-smt` (`oxiz 0.3.4` + kernel) refutes false `proof { assert ...; }`
+// obligations with a concrete counterexample model.
+
+fn bad_proof_assert(x: Nat) -> Int {
+  let y: Int = x + 1;
+  proof {
+    assert y <= x;
+  }
+  return y;
+}

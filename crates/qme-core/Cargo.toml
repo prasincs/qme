@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Core-QME executable calculus invariants: QTT 5-point semiring, OxCaml 3-axis modes, Control-Flow Linearity, CBPV Fire Triangle, Grade-0 erasure, and Verified Semantic Zoom."
 
 [dependencies]
+qme-smt.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

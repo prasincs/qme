@@ -9,6 +9,9 @@
 effect Yield  : LinearOneShot   { op yield() -> () }
 effect Cancel : AbortiveOneShot { op abort() -> () }
 
+extern fn mtx_unlock(guard: 1 once unique LockGuard<Int>) -> ();
+extern fn is_cancelled() -> Bool;
+
 spec AtomicUpdateSpec {
   op update_under_lock(delta: Int) -> Int
     ensures state == old(state) + delta && res == state;
@@ -22,26 +25,28 @@ fn release_guard(guard: 1 once unique LockGuard<Int>) -> () {
 fn update_under_lock(
   guard: 1 once unique LockGuard<Int>,
   delta: Int,
-  y: Cap<Yield>,
   c: Cap<Cancel>,
-) -> Int ! (Yield + Cancel) {
-  defer guard => release_guard(guard) {
-    let old: Int = guard.read();
-    let _ = perform y.yield();
-    obs { #probe(old, delta); }
-    if is_cancelled() {
-      let _ = perform c.abort();
+) -> Int ! Cancel {
+  let result: Int = provide y : Cap<Yield> {
+    defer guard => release_guard(guard) {
+      let old_val: Int = guard.read();
+      let _ = perform y.yield();
+      obs { #probe(old_val, delta); }
+      if is_cancelled() {
+        let _ = perform c.abort();
+      }
+      let next_val: Int = old_val + delta;
+      let guard_written: 1 once unique LockGuard<Int> = guard.write_inplace(next_val);
+      release_guard(guard_written);
+      return next_val;
     }
-    let next_val: Int = old + delta;
-    let guard_written: 1 once unique LockGuard<Int> = guard.write_inplace(next_val);
-    release_guard(guard_written);
-    return next_val;
-  }
+  };
+  return result;
 }
 
 zoom LockEdge : update_under_lock <=[LIVE] AtomicUpdateSpec {
-  invariant mutex_unlocked && cell_val == spec_state;
-  witness fair_turn := lion_fair_lock_grant(sched);
+  invariant result == state && state == old(state) + delta;
+  witness fair_turn := lion_fair_lock_grant(guard, delta);
   collapse mode guard: once unique -> pure via lexical_defer;
   collapse effect Yield via context_local;
 }

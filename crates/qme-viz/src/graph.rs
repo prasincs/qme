@@ -442,6 +442,7 @@ mod tests {
     fn collapses_trivial_shared_bindings_while_keeping_resource_critical_expanded() {
         let src = r#"
 effect Cancel : AbortiveOneShot { op fail() -> () }
+extern fn release(tx: 1 once unique TxHandle) -> ();
 
 fn close_tx(tx: 1 once unique TxHandle) -> () {
     release(tx);

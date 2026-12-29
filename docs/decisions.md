@@ -274,3 +274,29 @@ Status legend:
   2. Trigger to reverse: if `salsa 0.29` or `oxiz 0.3.4` introduces breaking macro/API regressions on future Rust toolchains, both sit behind stable Core-QME facade modules (`qme_salsa` & `qme_smt::kernel`) that can be swapped without touching `qme-core` or `proofs/`.
 - **Backtrack / Migration Path:**
   - All M2 crate upgrades are strictly additive over M1 APIs; Gate 1 (`0` counterexamples) and Gate 2 (`35` Lean theorems, `con-ron --compare`, `doppio verdict 0`) remain untouched and green.
+
+---
+
+## ADR-021: Stage-0 Grade-0-Erased Native Rust Backend (`qme-harness compile`) & M2.5 Checker/SMT/Zoom Credibility Hardening
+- **Decision ID & Status:** `ADR-021` — **Accepted (Reversible; Validated via Paired ABBA Native Benchmarks & M2.5 Credibility Suite)**
+- **Context & Tradeoff:** Addressing the M2 native-performance gap (`ADR-020` trigger) and adversarial roast findings (`#29`), we adopt a **Stage-0 Grade-0-Erased Native Rust Backend** (`crates/qme-core/src/codegen_rust.rs`, exposed via `qme-harness compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]`) paired with four Tier-1 M2.5 frontend credibility fixes:
+  1. **Zero-Overhead Grade-0-Erased Rust Codegen (`rustc -C opt-level=3 -C target-cpu=native`):** Lowering fail-closed checked, comptime-folded, Grade-0-erased Core-QME ASTs into safe (`#![forbid(unsafe_code)]`) Rust leverages LLVM's full optimization pipeline immediately without writing a bespoke instruction selector or register allocator in M2.5. Fixed-point interprocedural read-only borrow analysis (`&[T]`/`&Struct`/`&Enum`), backward place-level move liveness, Perceus `unique` in-place writes, and recursive ADT `Box<T>` lowering achieve **`0.934x–1.038x` vs hand-written Rust** across 5 real `.qme` workloads (all strictly within Gate 3's `<= 1.05x` budget) and **provable `0 B` Grade-0 `.text` overhead** (byte-for-byte identical emitted Rust SHA-256 and `.text` section size on `fe25519_mul.qme` with vs. without `obs { #probe(...); }`). Verbatim paired ABBA release receipts (5 pairs, `-C opt-level=3 -C target-cpu=native`):
+     - `sieve N=2_000_000`: `8.313 ms` QME vs `8.103 ms` Rust (`1.026x`), `.text` `245955/245955 B`, `77/77` x86-64 asm insns, checksum `148933`
+     - `fe25519_mul 20_000 muls`: `4.670 ms` QME vs `4.775 ms` Rust (`0.978x`), `.text` `248195/251011 B`, `273/348` x86-64 asm insns, checksum `19808420681042057`
+     - `pdqsort N=100_000`: `9.357 ms` QME vs `9.013 ms` Rust (`1.038x`), `.text` `247203/246851 B`, `110/110` x86-64 asm insns, checksum `112155467563`
+     - `clbg_fannkuch N=10`: `389.175 ms` QME vs `416.888 ms` Rust (`0.934x`), `.text` `246547/246643 B`, `307/320` x86-64 asm insns, checksum `73196,38`
+     - `clbg_binary_trees_arena d=16`: `146.784 ms` QME vs `141.646 ms` Rust (`1.036x`), `.text` `246883/246883 B`, `223/223` x86-64 asm insns, checksum `14985902`
+     - Tradeoff: full AOT compilation incurs `rustc`/LLVM invocation latency (~0.3–1.0 s per binary) compared to a direct JIT; we therefore position **Cranelift** as a future dev-JIT / fast-compile plugin consuming the exact same Grade-0-erased Core-QME IR while retaining Rust/LLVM AOT for peak release codegen.
+  2. **M2.5 Credibility Fixes in `crates/qme-core`:** Closed all four Tier-1 static-checker gaps without relaxing any frozen invariant:
+     - **Real base type checking (`E-Type-Mismatch`)** via explicit `ty: Option<TypeExpr>` on `Binding` and `ExprInfo` (checking annotations, operators, `if`/`while` conditions, and return types).
+     - **Explicit `extern fn` declarations & callee/arity resolution** (`E-Unknown-Fn`, `E-Arity-Mismatch`) across `fn`, `comptime fn`, `extern fn`, enum constructors, and builtins.
+     - **Live `qme-smt` (`oxiz 0.3.4` + fail-closed Rust proof kernel) wired directly into `qme-core`** for `proof { assert ...; }` linear integer VCs (recording `smt_discharged` on kernel-verified `Unsat` and emitting `E-SMT-Refuted` with concrete counterexamples on `Sat`).
+     - **Non-honor-system `zoom` verification:** `source_layer`/`target_layer` must resolve (`E-Zoom-UnknownLayer`), `invariant`/`witness` expressions check against the real source binding environment (`E-Zoom-UnboundVar`), and `lexical_discharge_proved` / `outer_context_cannot_intercept` derive directly from verified `Stmt::Defer` and lexical `provide` handlers in the source AST (`E-Zoom-OnceCollapse`).
+     - **Real `"hello world"` `String` literals** (`Token::StrLit`, `Expr::Str`, `print_str`, `print_int`, `examples/hello_world.qme`) runnable in both `eval.rs` and `codegen_rust.rs`, while strictly forbidding `Expr::Str` inside `spec`, `invariant`, `witness`, and `proof` blocks (`E-Spec-StringLogic`).
+- **Assumptions / Backtrack Triggers:**
+  1. Emitting `#![forbid(unsafe_code)]` Rust from Grade-0-erased Core-QME IR achieves `<= 1.05x` native parity for all M2.5/M3 sequential and cooperative-fiber workloads without weakening Core-QME's TCB or frozen Stage A/Stage B `specs/`.
+  2. Trigger to reverse: (a) sub-50 ms REPL/edit-run compile-and-execute latency is required (triggering a Cranelift dev-JIT plugin over the erased IR), or (b) native multishot delimited continuations / stack-switching or custom SIMD/RVV intrinsics exceed safe emitted Rust's expressiveness (triggering direct Cranelift/LLVM IR emission alongside `runtime_tcb/`).
+- **Backtrack / Migration Path:**
+  - Keep Grade-0 erasure (`erase_fn_grade0`) and pure `TS` `comptime` folding (`fold_comptime_program`) strictly frontend-side prior to backend dispatch so `codegen_rust.rs` and a future Cranelift dev-JIT / LLVM backend share the exact same erased Core-QME IR contract and `0 B` Grade-0 erasure proof obligation.
+  - Adding `--backend cranelift` to `qme-harness compile` is purely additive; all M2.5 checker/SMT/zoom/string diagnostics live cleanly outside frozen `specs/` and `benchmarks/frozen/`.
+

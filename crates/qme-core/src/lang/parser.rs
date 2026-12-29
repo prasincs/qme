@@ -5,10 +5,10 @@
 
 use crate::effects::ControlFlowLinearity;
 use crate::lang::ast::{
-    BinOp, Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param,
-    Pattern, Program, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl,
-    StructField, TupleBinding, TypeExpr, TypeKind, UnOp, WitnessDecl, ZoomChainDecl, ZoomDecl,
-    ZoomEffectRule, ZoomModeRule, mode_with_overrides,
+    BinOp, Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl, Item,
+    MatchArm, Param, Pattern, Program, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt,
+    StructDecl, StructField, TupleBinding, TypeExpr, TypeKind, UnOp, WitnessDecl, ZoomChainDecl,
+    ZoomDecl, ZoomEffectRule, ZoomModeRule, mode_with_overrides,
 };
 use crate::lang::lexer::{Token, TokenKind, lex};
 use crate::modes::{Linearity, Locality, Mode, Uniqueness};
@@ -155,6 +155,8 @@ impl Parser {
             Ok(Item::Struct(self.parse_struct_decl()?))
         } else if self.is_kw("enum") {
             Ok(Item::Enum(self.parse_enum_decl()?))
+        } else if self.is_kw("extern") {
+            Ok(Item::ExternFn(self.parse_extern_fn_decl()?))
         } else if self.is_kw("fn") || self.is_kw("comptime") {
             Ok(Item::Fn(self.parse_fn_decl()?))
         } else if self.is_kw("zoom") {
@@ -164,7 +166,7 @@ impl Parser {
         } else {
             Err(ParseError {
                 message: format!(
-                    "expected top-level item (`effect`, `spec`, `struct`, `enum`, `[comptime] fn`, `zoom`, or `zoom_chain`), found `{:?}`",
+                    "expected top-level item (`effect`, `spec`, `struct`, `enum`, `extern fn`, `[comptime] fn`, `zoom`, or `zoom_chain`), found `{:?}`",
                     self.peek().kind
                 ),
                 span: self.span(),
@@ -361,6 +363,28 @@ impl Parser {
             predicates,
             invariants,
             ops,
+            span,
+        })
+    }
+
+    fn parse_extern_fn_decl(&mut self) -> Result<ExternFnDecl, ParseError> {
+        let span = self.expect_kw("extern")?;
+        self.expect_kw("fn")?;
+        let (name, _) = self.expect_ident()?;
+        self.skip_optional_generic_params()?;
+        let params = self.parse_param_list()?;
+        let ret_ty = if self.eat(&TokenKind::Arrow) {
+            self.parse_type()?
+        } else {
+            TypeExpr::unit()
+        };
+        let effects = self.parse_optional_effect_row()?;
+        self.expect(TokenKind::Semi)?;
+        Ok(ExternFnDecl {
+            name,
+            params,
+            ret_ty,
+            effects,
             span,
         })
     }
@@ -925,6 +949,7 @@ impl Parser {
             "Bool" => TypeKind::Bool,
             "Nat" => TypeKind::Nat,
             "Int" => TypeKind::Int,
+            "String" => TypeKind::String,
             "View" => TypeKind::View,
             "Cap" => {
                 self.expect(TokenKind::Lt)?;
@@ -1787,6 +1812,10 @@ impl Parser {
                 kind: TokenKind::Int(n),
                 span,
             } => Ok(Expr::Int(n, span)),
+            Token {
+                kind: TokenKind::StrLit(s),
+                span,
+            } => Ok(Expr::Str(s, span)),
             Token {
                 kind: TokenKind::Ident(s),
                 span,

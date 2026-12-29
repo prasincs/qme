@@ -14,6 +14,7 @@ pub enum EvalValue {
     Unit,
     Int(i128),
     Bool(bool),
+    Str(String),
     Tuple(Vec<EvalValue>),
     Array(Vec<EvalValue>),
     Struct {
@@ -33,6 +34,7 @@ impl fmt::Display for EvalValue {
             Self::Unit => write!(f, "()"),
             Self::Int(n) => write!(f, "{n}"),
             Self::Bool(b) => write!(f, "{b}"),
+            Self::Str(s) => write!(f, "{s}"),
             Self::Tuple(elems) => {
                 write!(f, "(")?;
                 for (i, e) in elems.iter().enumerate() {
@@ -254,7 +256,11 @@ fn erase_expr(expr: &Expr) -> Expr {
         Expr::ObsProbe { span, .. }
         | Expr::ObsDiagram { span, .. }
         | Expr::DefEq { span, .. } => Expr::Unit(*span),
-        Expr::Unit(_) | Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => expr.clone(),
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _) => expr.clone(),
         Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
             op: *op,
             lhs: Box::new(erase_expr(lhs)),
@@ -794,6 +800,7 @@ fn eval_expr(
         }
         Expr::Int(n, _) => Ok(EvalValue::Int(*n)),
         Expr::Bool(b, _) => Ok(EvalValue::Bool(*b)),
+        Expr::Str(s, _) => Ok(EvalValue::Str(s.clone())),
         Expr::Var(name, _) => {
             if let Some(v) = env.get(name) {
                 Ok(v.clone())
@@ -980,6 +987,24 @@ fn eval_expr(
             }
             if callee == "declassify_ct" && args.len() == 1 {
                 return eval_expr(&args[0], env, fns, fuel);
+            }
+            if callee == "print_str" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Str(s) => {
+                        println!("{s}");
+                        Ok(EvalValue::Unit)
+                    }
+                    other => Err(eval_err(format!("print_str expected String, got {other}"))),
+                };
+            }
+            if callee == "print_int" && args.len() == 1 {
+                return match eval_expr(&args[0], env, fns, fuel)? {
+                    EvalValue::Int(n) => {
+                        println!("{n}");
+                        Ok(EvalValue::Unit)
+                    }
+                    other => Err(eval_err(format!("print_int expected Int, got {other}"))),
+                };
             }
             if let Some(target_fn) = fns.get(callee) {
                 if target_fn.params.len() != args.len() {

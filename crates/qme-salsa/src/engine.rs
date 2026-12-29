@@ -361,6 +361,34 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
         DefKind::Fn => {
             let mut items = Vec::new();
             for dep in deps {
+                match dep.def_kind(db) {
+                    DefKind::Effect | DefKind::Struct | DefKind::Enum | DefKind::ExternFn => {
+                        items.push(dep.canonical_item(db).clone());
+                    }
+                    DefKind::Fn => {
+                        if let Item::Fn(df) = dep.canonical_item(db) {
+                            items.push(Item::ExternFn(qme_core::lang::ast::ExternFnDecl {
+                                name: df.name.clone(),
+                                params: df.params.clone(),
+                                ret_ty: df.ret_ty.clone(),
+                                effects: df.effects.clone(),
+                                span: df.span,
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            items.push(item);
+            let prog = Program {
+                items,
+                expected_errors: Vec::new(),
+            };
+            (qme_core::lang::check_program(&prog), 0usize)
+        }
+        DefKind::ExternFn => {
+            let mut items = Vec::new();
+            for dep in deps {
                 if matches!(
                     dep.def_kind(db),
                     DefKind::Effect | DefKind::Struct | DefKind::Enum
@@ -375,10 +403,51 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
             };
             (qme_core::lang::check_program(&prog), 0usize)
         }
-        DefKind::ZoomChain => {
+        DefKind::Zoom => {
             let mut dep_items = Vec::new();
+            let mut seen_names = std::collections::BTreeSet::new();
             for dep in deps {
-                if dep.def_kind(db) == DefKind::Zoom {
+                let dname = dep.def_name(db).clone();
+                if matches!(
+                    dep.def_kind(db),
+                    DefKind::Effect
+                        | DefKind::Spec
+                        | DefKind::Struct
+                        | DefKind::Enum
+                        | DefKind::ExternFn
+                        | DefKind::Fn
+                        | DefKind::Zoom
+                ) && seen_names.insert(dname)
+                {
+                    if dep.def_kind(db) == DefKind::Fn {
+                        for sub in dep.dep_inputs(db) {
+                            let sname = sub.def_name(db).clone();
+                            if seen_names.insert(sname) {
+                                match sub.def_kind(db) {
+                                    DefKind::Effect
+                                    | DefKind::Struct
+                                    | DefKind::Enum
+                                    | DefKind::ExternFn => {
+                                        dep_items.push(sub.canonical_item(db).clone());
+                                    }
+                                    DefKind::Fn => {
+                                        if let Item::Fn(sf) = sub.canonical_item(db) {
+                                            dep_items.push(Item::ExternFn(
+                                                qme_core::lang::ast::ExternFnDecl {
+                                                    name: sf.name.clone(),
+                                                    params: sf.params.clone(),
+                                                    ret_ty: sf.ret_ty.clone(),
+                                                    effects: sf.effects.clone(),
+                                                    span: sf.span,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     dep_items.push(dep.canonical_item(db).clone());
                 }
             }
@@ -399,7 +468,41 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
             };
             (qme_core::lang::check_program(&prog), dep_diag_count)
         }
-        DefKind::Effect | DefKind::Spec | DefKind::Struct | DefKind::Enum | DefKind::Zoom => {
+        DefKind::ZoomChain => {
+            let mut dep_items = Vec::new();
+            let mut seen_names = std::collections::BTreeSet::new();
+            for dep in deps {
+                if dep.def_kind(db) == DefKind::Zoom {
+                    for sub in dep.dep_inputs(db) {
+                        let sname = sub.def_name(db).clone();
+                        if seen_names.insert(sname) {
+                            dep_items.push(sub.canonical_item(db).clone());
+                        }
+                    }
+                    let dname = dep.def_name(db).clone();
+                    if seen_names.insert(dname) {
+                        dep_items.push(dep.canonical_item(db).clone());
+                    }
+                }
+            }
+            let dep_diag_count = if dep_items.is_empty() {
+                0
+            } else {
+                qme_core::lang::check_program(&Program {
+                    items: dep_items.clone(),
+                    expected_errors: Vec::new(),
+                })
+                .diagnostics
+                .len()
+            };
+            dep_items.push(item);
+            let prog = Program {
+                items: dep_items,
+                expected_errors: Vec::new(),
+            };
+            (qme_core::lang::check_program(&prog), dep_diag_count)
+        }
+        DefKind::Effect | DefKind::Spec | DefKind::Struct | DefKind::Enum => {
             let prog = Program {
                 items: vec![item],
                 expected_errors: Vec::new(),
@@ -424,7 +527,7 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
         None
     };
     let verified_edge = if def_kind == DefKind::Zoom {
-        report.verified_edges.into_iter().next()
+        report.verified_edges.into_iter().last()
     } else {
         None
     };
@@ -438,6 +541,11 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
     } else {
         None
     };
+    let smt_discharged = if def_kind == DefKind::Fn {
+        report.smt_discharged
+    } else {
+        0
+    };
 
     DefCheckSummary {
         module_path,
@@ -450,6 +558,7 @@ pub fn check_definition(db: &dyn Db, def: DefinitionInput) -> DefCheckSummary {
         verified_edge,
         verified_chain,
         debug_zoom,
+        smt_discharged,
     }
 }
 
@@ -481,6 +590,25 @@ pub fn build_definition_info_tree(db: &dyn Db, def: DefinitionInput) -> DefInfoT
     };
 
     match canonical_item {
+        Item::ExternFn(ef) => {
+            effect_row = ef.effects.clone();
+            for p in &ef.params {
+                binding_modes.push(BindingModeInfo::new(
+                    p.name.clone(),
+                    true,
+                    p.grade,
+                    p.mode,
+                ));
+            }
+            nodes.push(InfoNode {
+                symbol: ef.name.clone(),
+                type_summary: "extern fn".to_string(),
+                grade: Grade::Omega,
+                mode: ef.ret_ty.mode,
+                effect_row: effect_row.clone(),
+                smt_status: status_str,
+            });
+        }
         Item::Fn(func) => {
             is_comptime = func.is_comptime;
             effect_row = func.effects.clone();
@@ -847,6 +975,7 @@ impl QmeSalsaDb {
                 verified_edges: Vec::new(),
                 verified_chains: Vec::new(),
                 debug_zooms: Vec::new(),
+                smt_discharged: 0,
             }
         } else {
             let mut diagnostics = parsed.duplicate_diagnostics.clone();
@@ -855,6 +984,7 @@ impl QmeSalsaDb {
             let mut verified_edges = Vec::new();
             let mut verified_chains = Vec::new();
             let mut debug_zooms = Vec::new();
+            let mut smt_discharged = 0usize;
 
             for entry in &parsed.defs {
                 let key = DefKey::new(module_path, &entry.def_name);
@@ -863,6 +993,7 @@ impl QmeSalsaDb {
                 };
                 let summary = check_definition(&self.salsa_db, def_input);
                 diagnostics.extend(summary.diagnostics.iter().cloned());
+                smt_discharged += summary.smt_discharged;
                 if let Some(eff) = &summary.effect_label {
                     effects.push(eff.clone());
                 }
@@ -891,6 +1022,7 @@ impl QmeSalsaDb {
                 verified_edges,
                 verified_chains,
                 debug_zooms,
+                smt_discharged,
             }
         };
 

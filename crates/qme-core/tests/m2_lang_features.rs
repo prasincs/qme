@@ -90,14 +90,21 @@ fn verify_rb_tree_invariants(tree: &EvalValue) -> (usize, Vec<i128>) {
             }
             "Node" => {
                 assert_eq!(fields.len(), 4, "RBTree::Node must have 4 fields");
-                let EvalValue::Int(color) = fields[0] else {
-                    panic!("expected Int color, got {}", fields[0]);
+                let EvalValue::Enum {
+                    enum_name: color_enum,
+                    variant: color_variant,
+                    fields: color_fields,
+                } = &fields[0]
+                else {
+                    panic!("expected Color enum, got {}", fields[0]);
                 };
-                assert!(
-                    color == 0 || color == 1,
-                    "invalid RBTree color {color} (expected 0=Black or 1=Red)"
-                );
-                let is_red = color == 1;
+                assert_eq!(color_enum, "Color");
+                assert!(color_fields.is_empty(), "Color variant must be unit");
+                let is_red = match color_variant.as_str() {
+                    "Black" => false,
+                    "Red" => true,
+                    other => panic!("invalid Color variant `{other}` (expected Black or Red)"),
+                };
                 assert!(
                     !(parent_is_red && is_red),
                     "Red-Red invariant violated: Red node has Red child!"
@@ -125,7 +132,7 @@ fn verify_rb_tree_invariants(tree: &EvalValue) -> (usize, Vec<i128>) {
         }
     }
 
-    // Root must be Black (0) or Leaf
+    // Root must be Color::Black or RBTree::Leaf
     if let EvalValue::Enum {
         variant, fields, ..
     } = tree
@@ -133,8 +140,12 @@ fn verify_rb_tree_invariants(tree: &EvalValue) -> (usize, Vec<i128>) {
     {
         assert_eq!(
             fields[0],
-            EvalValue::Int(0),
-            "RBTree root must be Black (0), got {}",
+            EvalValue::Enum {
+                enum_name: "Color".to_string(),
+                variant: "Black".to_string(),
+                fields: Vec::new(),
+            },
+            "RBTree root must be Color::Black, got {}",
             fields[0]
         );
     }
