@@ -1,0 +1,177 @@
+// Core-QME Dense Linear Algebra / ML Example: Layout- & Tile-Polymorphic GEMM
+// Domain: Numerical Linear Algebra & ML Kernels (BLAS / BLIS / TensorCore / RVV / AMX)
+//
+// Validates Axis A (Memory-Layout & Tile-Schedule Polymorphism) + Axis C (`unique` zero-alias output):
+// - ONE matrix multiplication kernel (`gemm_poly`) parameterized over:
+//     * `comptime` memory layout (`LAYOUT_ROW_MAJOR = 0`, `LAYOUT_COL_MAJOR = 1`, `LAYOUT_BLOCKED_2X2 = 2`)
+//     * `comptime` cache/register tile blocking `(bm, bn, bk)` (1x1x1 scalar vs 2x2x2 / 4x4x4 blocked)
+// - `unique Array<Int, mn>` guarantees output `C` cannot alias `A` or `B` (zero C `restrict` UB).
+//
+// HONEST IEEE-754 BOUNDARY NOTE:
+//   Exact bitwise equivalence across tile orders holds for exact integers, fixed-point, and quantized
+//   ML (`int8 -> int32`, `int16 -> int64`). For IEEE-754 floats (`FP16`/`BF16`/`FP32`), reassociation
+//   is NOT bitwise equal — lowering FP GEMM requires an explicit error-bounded `zoom` edge
+//   (`|C_tiled[i,j] - C_exact[i,j]| <= eps`), NOT a silent algebraic schedule claim.
+
+spec GemmSpec {
+  predicate dims_match(m: Nat, n: Nat, k: Nat, a: Seq<Int>, b: Seq<Int>) :=
+    a.len() == m * k && b.len() == k * n;
+
+  op matmul(m: Nat, n: Nat, k: Nat, a: Seq<Int>, b: Seq<Int>) -> Seq<Int>
+    ensures res.len() == m * n;
+}
+
+// ============================================================================
+// 1. Pure `TS` `comptime` Memory Layout Mapping Functions
+// ============================================================================
+
+// Maps logical matrix coordinate (row, col) -> physical 1D buffer offset.
+//   layout == 0 : Row-major (C / Rust standard)
+//   layout == 1 : Column-major (Fortran / BLAS)
+//   layout == 2 : 2x2 Z-packed micro-tiles (BLIS / AMX / TensorCore style; requires even rows & cols)
+comptime fn layout_offset(layout: Int, rows: Nat, cols: Nat, r: Nat, c: Nat) -> Nat {
+  if layout == 0 {
+    return r * cols + c;
+  }
+  if layout == 1 {
+    return c * rows + r;
+  }
+  let br: Nat = r / 2;
+  let bc: Nat = c / 2;
+  let lr: Nat = r % 2;
+  let lc: Nat = c % 2;
+  let tile_cols: Nat = cols / 2;
+  return (br * tile_cols + bc) * 4 + lr * 2 + lc;
+}
+
+comptime fn min_nat(a: Nat, b: Nat) -> Nat {
+  if a < b {
+    return a;
+  }
+  return b;
+}
+
+// Repacks a row-major matrix into any target `layout` (used for testing & packing stages).
+fn pack_matrix(
+  src_row_major: unique Array<Int, mn>,
+  rows: Nat,
+  cols: Nat,
+  dst_layout: Int,
+) -> unique Array<Int, mn> {
+  let mut dst: unique Array<Int, mn> = Array::fill(rows * cols, 0);
+  for r in 0..rows {
+    for c in 0..cols {
+      let src_idx: Nat = layout_offset(0, rows, cols, r, c);
+      let dst_idx: Nat = layout_offset(dst_layout, rows, cols, r, c);
+      dst = dst.set_inplace(dst_idx, src_row_major[src_idx]);
+    }
+  }
+  return dst;
+}
+
+// ============================================================================
+// 2. Layout- & Tile-Polymorphic GEMM (Written ONCE)
+// ============================================================================
+
+fn gemm_poly(
+  a: unique Array<Int, mk>,
+  b: unique Array<Int, kn>,
+  m: Nat,
+  n: Nat,
+  k: Nat,
+  layout_a: Int,
+  layout_b: Int,
+  layout_c: Int,
+  bm: Nat,
+  bn: Nat,
+  bk: Nat,
+) -> unique Array<Int, mn> {
+  let mut c: unique Array<Int, mn> = Array::fill(m * n, 0);
+
+  let a_len: Int = region r {
+    let va: local Array<Int, mk> = a.borrow(r);
+    va.len()
+  };
+  obs { #probe(m, n, k, a_len, layout_a, layout_b, layout_c, bm, bn, bk); }
+
+  let mut i0: Int = 0;
+  while i0 < m {
+    proof { decreases m - i0; }
+    let i_end: Nat = min_nat(i0 + bm, m);
+
+    let mut j0: Int = 0;
+    while j0 < n {
+      proof { decreases n - j0; }
+      let j_end: Nat = min_nat(j0 + bn, n);
+
+      let mut p0: Int = 0;
+      while p0 < k {
+        proof { decreases k - p0; }
+        let p_end: Nat = min_nat(p0 + bk, k);
+
+        for i in i0..i_end {
+          for j in j0..j_end {
+            let c_idx: Nat = layout_offset(layout_c, m, n, i, j);
+            let mut acc: Int = c[c_idx];
+            for p in p0..p_end {
+              let a_idx: Nat = layout_offset(layout_a, m, k, i, p);
+              let b_idx: Nat = layout_offset(layout_b, k, n, p, j);
+              acc = acc + a[a_idx] * b[b_idx];
+            }
+            c = c.set_inplace(c_idx, acc);
+          }
+        }
+        p0 = p0 + bk;
+      }
+      j0 = j0 + bn;
+    }
+    i0 = i0 + bm;
+  }
+
+  return c;
+}
+
+// Zero-arg demo: verifies 4x4 GEMM across Row-Major (1x1x1), Col-Major (2x2x2), and 2x2 Z-Blocked!
+fn demo_gemm_layout_polymorphic() -> (Bool, Bool) {
+  let mut a_rm: unique Array<Int, 16> = Array::fill(16, 0);
+  let mut b_rm: unique Array<Int, 16> = Array::fill(16, 0);
+  for i in 0..16 {
+    a_rm = a_rm.set_inplace(i, (i * 7 + 3) % 11 - 5);
+    b_rm = b_rm.set_inplace(i, (i * 5 + 2) % 9 - 4);
+  }
+
+  // Schedule 1: Row-major scalar (1x1x1)
+  let c_rm: unique Array<Int, 16> = gemm_poly(a_rm, b_rm, 4, 4, 4, 0, 0, 0, 1, 1, 1);
+
+  // Schedule 2: Column-major inputs + 2x2x2 cache-tiled
+  let a_cm: unique Array<Int, 16> = pack_matrix(a_rm, 4, 4, 1);
+  let b_cm: unique Array<Int, 16> = pack_matrix(b_rm, 4, 4, 1);
+  let c_cm: unique Array<Int, 16> = gemm_poly(a_cm, b_cm, 4, 4, 4, 1, 1, 1, 2, 2, 2);
+
+  // Schedule 3: 2x2 Z-blocked micro-tile layout (BLIS/AMX style) + 2x2x4 blocking
+  let a_blk: unique Array<Int, 16> = pack_matrix(a_rm, 4, 4, 2);
+  let b_blk: unique Array<Int, 16> = pack_matrix(b_rm, 4, 4, 2);
+  let c_blk: unique Array<Int, 16> = gemm_poly(a_blk, b_blk, 4, 4, 4, 2, 2, 2, 2, 2, 4);
+
+  let mut eq_cm: Bool = true;
+  let mut eq_blk: Bool = true;
+  for r in 0..4 {
+    for col in 0..4 {
+      let ref_v: Int = c_rm[layout_offset(0, 4, 4, r, col)];
+      if c_cm[layout_offset(1, 4, 4, r, col)] != ref_v {
+        eq_cm = false;
+      }
+      if c_blk[layout_offset(2, 4, 4, r, col)] != ref_v {
+        eq_blk = false;
+      }
+    }
+  }
+  return (eq_cm, eq_blk);
+}
+
+zoom GemmLayoutPolymorphic : gemm_poly <=[TS] GemmSpec {
+  sequential_bounded: true;
+  invariant dims_match(m, n, k, a, b);
+  witness output_matrix := c;
+  collapse mode c: unique -> pure;
+}

@@ -1,0 +1,338 @@
+// Core-QME Post-Quantum Crypto / DSP Example: Reduction-Polymorphic Negacyclic NTT
+// Domain: Signal Processing & Lattice Cryptography (Kyber/ML-KEM Z_q[X]/(X^N + 1))
+//
+// Validates Axis A (Representation / Modular-Reduction Polymorphism):
+// - ONE Cooley-Tukey / Gentleman-Sande butterfly implementation (`ntt_forward`, `ntt_inverse`, `poly_mul_ntt`)
+// - Parameterized over `comptime` modular reduction strategy:
+//     * `RED_EXACT = 0`      : algebraic `((x % q) + q) % q` reference
+//     * `RED_BARRETT = 1`    : division-free Barrett reduction via `carry_split(x * mu, k)`
+//     * `RED_MONTGOMERY = 2` : division-free Montgomery reduction via `carry_split` (AVX2/NEON/RVV target)
+// - ZERO hardcoded shifts or target intrinsics; `carry_split` lowers to `vpmulhw` (AVX2) or `vmulh` (RVV 1.0).
+
+spec NegacyclicNttSpec {
+  predicate valid_ntt_params(q: Int, n: Nat, psi: Int) :=
+    q > 2 && n >= 2 && (q - 1) % (2 * n) == 0 && mod_pow(psi, n, q) == q - 1;
+
+  op poly_mul_negacyclic(q: Int, n: Nat, a: Seq<Int>, b: Seq<Int>) -> Seq<Int>
+    ensures res.len() == n
+      && forall k: Nat. (k < n) => (0 <= res[k] && res[k] < q);
+}
+
+// ============================================================================
+// 1. Pure `TS` `comptime` Modular Arithmetic & Reduction Strategy Descriptors
+// ============================================================================
+
+comptime fn mod_norm(x: Int, q: Int) -> Int {
+  let r: Int = x % q;
+  if r < 0 {
+    return r + q;
+  }
+  return r;
+}
+
+comptime fn mod_pow(base: Int, exp: Nat, q: Int) -> Int {
+  let mut result: Int = 1;
+  let mut b: Int = mod_norm(base, q);
+  let mut e: Int = exp;
+  while e > 0 {
+    proof { decreases e; }
+    if e % 2 == 1 {
+      result = (result * b) % q;
+    }
+    b = (b * b) % q;
+    e = e / 2;
+  }
+  return result;
+}
+
+// Extended Euclidean modular inverse for prime q via Fermat's Little Theorem: a^(q-2) mod q.
+comptime fn mod_inv_prime(a: Int, q: Int) -> Int {
+  return mod_pow(a, q - 2, q);
+}
+
+// Computes Barrett multiplier mu = floor(2^k / q) at compile time.
+comptime fn barrett_mu(q: Int, k: Nat) -> Int {
+  let mut p: Int = 1;
+  for _i in 0..k {
+    p = p * 2;
+  }
+  return p / q;
+}
+
+// Computes Montgomery constant q_inv = (-q^-1) mod 2^r via Newton-Hensel lifting at compile time.
+comptime fn montgomery_q_inv(q: Int, r: Nat) -> Int {
+  let mut mod_r: Int = 1;
+  for _i in 0..r {
+    mod_r = mod_r * 2;
+  }
+  // Start with inv = 1 (valid mod 2 since q is odd); double precision each step.
+  let mut inv: Int = 1;
+  for _step in 0..6 {
+    inv = (inv * (2 - q * inv)) % mod_r;
+    if inv < 0 {
+      inv = inv + mod_r;
+    }
+  }
+  return (mod_r - inv) % mod_r;
+}
+
+// Computes R^2 mod q for Montgomery domain entry.
+comptime fn montgomery_r2(q: Int, r: Nat) -> Int {
+  let mut two_r: Int = 1;
+  for _i in 0..r {
+    two_r = (two_r * 2) % q;
+  }
+  return (two_r * two_r) % q;
+}
+
+// ============================================================================
+// 2. Reduction-Polymorphic Modular Multiply (Written ONCE, 3 Target Strategies)
+// ============================================================================
+
+// Barrett reduction for 0 <= x < q^2 using semantic `carry_split(x * mu, k)` — NO runtime `%`.
+fn reduce_barrett(x: Int, q: Int, k: Nat, mu: Int) -> Int {
+  let q_est: (Int, Int) = carry_split(x * mu, k);
+  let mut r: Int = x - q_est.1 * q;
+  if r >= q {
+    r = r - q;
+  }
+  if r >= q {
+    r = r - q;
+  }
+  return r;
+}
+
+// Montgomery reduction: computes (t * R^-1) mod q using `carry_split` — NO runtime `%`.
+fn reduce_montgomery(t: Int, q: Int, r: Nat, q_inv: Int) -> Int {
+  let low_t: (Int, Int) = carry_split(t, r);
+  let m_split: (Int, Int) = carry_split(low_t.0 * q_inv, r);
+  let u_split: (Int, Int) = carry_split(t + m_split.0 * q, r);
+  let mut u: Int = u_split.1;
+  if u >= q {
+    u = u - q;
+  }
+  return u;
+}
+
+// Single polymorphic modular multiplication dispatched on `comptime` `red_mode`:
+//   0 = Exact algebraic `%`
+//   1 = Barrett (division-free)
+//   2 = Montgomery (division-free, matches AVX2/NEON/RVV Kyber kernels)
+fn mod_mul_poly(
+  a: Int,
+  b: Int,
+  q: Int,
+  red_mode: Int,
+  k_or_r: Nat,
+  aux: Int,
+  r2_mod_q: Int,
+) -> Int {
+  let prod: Int = a * b;
+  if red_mode == 0 {
+    return mod_norm(prod, q);
+  }
+  if red_mode == 1 {
+    return reduce_barrett(prod, q, k_or_r, aux);
+  }
+  // Montgomery domain: multiply by R^2 to convert product back to standard residue
+  let mont_ab: Int = reduce_montgomery(prod, q, k_or_r, aux);
+  return reduce_montgomery(mont_ab * r2_mod_q, q, k_or_r, aux);
+}
+
+// ============================================================================
+// 3. Reduction-Polymorphic Cooley-Tukey / Gentleman-Sande Negacyclic NTT
+// ============================================================================
+
+fn bit_reverse(x: Nat, log_n: Nat) -> Nat {
+  let mut v: Int = x;
+  let mut rev: Int = 0;
+  for _b in 0..log_n {
+    rev = rev * 2 + (v % 2);
+    v = v / 2;
+  }
+  return rev;
+}
+
+// Forward negacyclic NTT: twists input by psi^i, then runs radix-2 Cooley-Tukey butterflies.
+fn ntt_forward(
+  input: unique Array<Int, n>,
+  q: Int,
+  psi: Int,
+  log_n: Nat,
+  red_mode: Int,
+  k_or_r: Nat,
+  aux: Int,
+  r2_mod_q: Int,
+) -> unique Array<Int, n> {
+  let n: Nat = input.len();
+  let mut a: unique Array<Int, n> = Array::fill(n, 0);
+
+  // Negacyclic twist: a[bit_rev(i)] = input[i] * psi^i mod q
+  let mut psi_pow: Int = 1;
+  for i in 0..n {
+    let br: Nat = bit_reverse(i, log_n);
+    let twisted: Int = mod_mul_poly(mod_norm(input[i], q), psi_pow, q, red_mode, k_or_r, aux, r2_mod_q);
+    a = a.set_inplace(br, twisted);
+    psi_pow = mod_mul_poly(psi_pow, psi, q, red_mode, k_or_r, aux, r2_mod_q);
+  }
+
+  let root_w: Int = mod_mul_poly(psi, psi, q, red_mode, k_or_r, aux, r2_mod_q);
+  let mut len: Int = 2;
+  while len <= n {
+    proof { decreases n + 1 - len; }
+    let half: Int = len / 2;
+    let wlen: Int = mod_pow(root_w, n / len, q);
+    let mut start: Int = 0;
+    while start < n {
+      proof { decreases n - start; }
+      let mut w: Int = 1;
+      for j in 0..half {
+        let u: Int = a[start + j];
+        let v: Int = mod_mul_poly(a[start + j + half], w, q, red_mode, k_or_r, aux, r2_mod_q);
+        let mut s: Int = u + v;
+        if s >= q {
+          s = s - q;
+        }
+        let mut d: Int = u - v;
+        if d < 0 {
+          d = d + q;
+        }
+        a = a.set_inplace(start + j, s);
+        a = a.set_inplace(start + j + half, d);
+        w = mod_mul_poly(w, wlen, q, red_mode, k_or_r, aux, r2_mod_q);
+      }
+      start = start + len;
+    }
+    len = len * 2;
+  }
+
+  obs { #probe(n, q, red_mode); }
+  return a;
+}
+
+// Inverse negacyclic NTT: runs inverse butterflies, scales by N^-1, untwists by psi^-i.
+fn ntt_inverse(
+  spec_in: unique Array<Int, n>,
+  q: Int,
+  psi: Int,
+  log_n: Nat,
+  red_mode: Int,
+  k_or_r: Nat,
+  aux: Int,
+  r2_mod_q: Int,
+) -> unique Array<Int, n> {
+  let n: Nat = spec_in.len();
+  let mut a: unique Array<Int, n> = Array::fill(n, 0);
+  for i in 0..n {
+    let br: Nat = bit_reverse(i, log_n);
+    a = a.set_inplace(br, mod_norm(spec_in[i], q));
+  }
+
+  let psi_inv: Int = mod_inv_prime(psi, q);
+  let omega_inv: Int = mod_mul_poly(psi_inv, psi_inv, q, red_mode, k_or_r, aux, r2_mod_q);
+
+  let mut len: Int = 2;
+  while len <= n {
+    proof { decreases n + 1 - len; }
+    let half: Int = len / 2;
+    let wlen: Int = mod_pow(omega_inv, n / len, q);
+    let mut start: Int = 0;
+    while start < n {
+      proof { decreases n - start; }
+      let mut w: Int = 1;
+      for j in 0..half {
+        let u: Int = a[start + j];
+        let v: Int = mod_mul_poly(a[start + j + half], w, q, red_mode, k_or_r, aux, r2_mod_q);
+        let mut s: Int = u + v;
+        if s >= q {
+          s = s - q;
+        }
+        let mut d: Int = u - v;
+        if d < 0 {
+          d = d + q;
+        }
+        a = a.set_inplace(start + j, s);
+        a = a.set_inplace(start + j + half, d);
+        w = mod_mul_poly(w, wlen, q, red_mode, k_or_r, aux, r2_mod_q);
+      }
+      start = start + len;
+    }
+    len = len * 2;
+  }
+
+  // Scale by n^-1 and untwist by psi^-i
+  let n_inv: Int = mod_inv_prime(n, q);
+  let mut psi_inv_pow: Int = 1;
+  for i in 0..n {
+    let scaled: Int = mod_mul_poly(a[i], n_inv, q, red_mode, k_or_r, aux, r2_mod_q);
+    let untwisted: Int = mod_mul_poly(scaled, psi_inv_pow, q, red_mode, k_or_r, aux, r2_mod_q);
+    a = a.set_inplace(i, untwisted);
+    psi_inv_pow = mod_mul_poly(psi_inv_pow, psi_inv, q, red_mode, k_or_r, aux, r2_mod_q);
+  }
+  return a;
+}
+
+// Complete O(N log N) negacyclic polynomial multiplication in Z_q[X]/(X^N + 1).
+fn poly_mul_ntt(
+  a: unique Array<Int, n>,
+  b: unique Array<Int, n>,
+  q: Int,
+  psi: Int,
+  log_n: Nat,
+  red_mode: Int,
+) -> unique Array<Int, n> {
+  let n: Nat = a.len();
+  // Select comptime parameters for chosen modular reduction strategy
+  let mut k_or_r: Nat = 28;
+  let mut aux: Int = barrett_mu(q, 28);
+  let mut r2_mod_q: Int = 0;
+  if red_mode == 2 {
+    k_or_r = 16;
+    aux = montgomery_q_inv(q, 16);
+    r2_mod_q = montgomery_r2(q, 16);
+  }
+
+  let fa: unique Array<Int, n> = ntt_forward(a, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
+  let fb: unique Array<Int, n> = ntt_forward(b, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
+  let mut fc: unique Array<Int, n> = Array::fill(n, 0);
+  for i in 0..n {
+    fc = fc.set_inplace(i, mod_mul_poly(fa[i], fb[i], q, red_mode, k_or_r, aux, r2_mod_q));
+  }
+  return ntt_inverse(fc, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
+}
+
+// Zero-arg demo on real Kyber prime q = 3329 (N = 8, psi = 17^16 mod 3329 = 2642):
+// Verifies Exact == Barrett == Montgomery bit-for-bit using ONE NTT implementation!
+fn demo_ntt_reduction_polymorphic() -> (Bool, Bool) {
+  let q: Int = 3329;
+  let psi: Int = mod_pow(17, 16, q);
+  let mut a: unique Array<Int, 8> = Array::fill(8, 0);
+  let mut b: unique Array<Int, 8> = Array::fill(8, 0);
+  for i in 0..8 {
+    a = a.set_inplace(i, (i * 317 + 19) % q);
+    b = b.set_inplace(i, (i * 521 + 7) % q);
+  }
+
+  let c_exact: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 0);
+  let c_barrett: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 1);
+  let c_mont: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 2);
+
+  let mut eq_barrett: Bool = true;
+  let mut eq_mont: Bool = true;
+  for i in 0..8 {
+    if c_exact[i] != c_barrett[i] {
+      eq_barrett = false;
+    }
+    if c_exact[i] != c_mont[i] {
+      eq_mont = false;
+    }
+  }
+  return (eq_barrett, eq_mont);
+}
+
+zoom NttReductionPolymorphic : poly_mul_ntt <=[TS] NegacyclicNttSpec {
+  sequential_bounded: true;
+  invariant valid_ntt_params(q, n, psi);
+  witness poly_ring_elem := fc;
+  collapse mode fc: unique -> pure;
+}

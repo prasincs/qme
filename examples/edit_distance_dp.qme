@@ -1,0 +1,170 @@
+// Core-QME Dynamic Programming / Bioinformatics Example: Schedule- & Space-Polymorphic Edit Distance
+// Domain: Dynamic Programming & Sequence Alignment (Levenshtein / Smith-Waterman / Needleman-Wunsch)
+//
+// Validates Axis A (Iteration-Order / Wavefront Schedule Polymorphism) + Axis C (`unique` rolling buffer):
+// - ONE recurrence kernel (`dp_cell`) executed across 3 distinct memory/parallelism schedules:
+//     1. `edit_distance_full_table` : O(m*n) 2D table (textbook scalar specification)
+//     2. `edit_distance_rolling`    : O(n) 2-row `unique` in-place buffer (Perceus zero-alloc reuse)
+//     3. `edit_distance_wavefront`  : Anti-diagonal wavefront schedule (`d = i + j`) where every cell on
+//        diagonal `d` is data-independent -> directly vectorizable on AVX2/NEON/RVV 1.0 `vsetvli`!
+
+spec EditDistanceSpec {
+  predicate valid_inputs(a: Seq<Int>, b: Seq<Int>) :=
+    a.len() >= 0 && b.len() >= 0;
+
+  op levenshtein(a: Seq<Int>, b: Seq<Int>) -> Int
+    ensures res >= 0;
+}
+
+// Single mathematical recurrence shared by ALL schedules:
+//   D[i, j] = min(D[i-1, j] + 1, D[i, j-1] + 1, D[i-1, j-1] + (if a[i-1] == b[j-1] then 0 else 1))
+fn dp_cell(up: Int, left: Int, diag: Int, eq: Bool) -> Int {
+  let del_cost: Int = up + 1;
+  let ins_cost: Int = left + 1;
+  let mut sub_cost: Int = diag;
+  if !eq {
+    sub_cost = diag + 1;
+  }
+  let mut best: Int = del_cost;
+  if ins_cost < best {
+    best = ins_cost;
+  }
+  if sub_cost < best {
+    best = sub_cost;
+  }
+  return best;
+}
+
+// Schedule 1: Full (m+1) x (n+1) 2D table (O(m*n) space, sequential row-major).
+fn edit_distance_full_table(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+  let m: Nat = a.len();
+  let n: Nat = b.len();
+  let cols: Nat = n + 1;
+  let mut dp: unique Array<Int, mn> = Array::fill((m + 1) * cols, 0);
+
+  for i in 0..m + 1 {
+    dp = dp.set_inplace(i * cols, i);
+  }
+  for j in 0..n + 1 {
+    dp = dp.set_inplace(j, j);
+  }
+
+  for i in 1..m + 1 {
+    for j in 1..n + 1 {
+      let up: Int = dp[(i - 1) * cols + j];
+      let left: Int = dp[i * cols + (j - 1)];
+      let diag: Int = dp[(i - 1) * cols + (j - 1)];
+      let cell: Int = dp_cell(up, left, diag, a[i - 1] == b[j - 1]);
+      dp = dp.set_inplace(i * cols + j, cell);
+    }
+  }
+  return dp[m * cols + n];
+}
+
+// Schedule 2: O(n) space rolling 2-row `unique` buffer (Perceus in-place reuse, zero allocation per row).
+fn edit_distance_rolling(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+  let m: Nat = a.len();
+  let n: Nat = b.len();
+  let cols: Nat = n + 1;
+  let mut prev: unique Array<Int, cols> = Array::fill(cols, 0);
+  let mut curr: unique Array<Int, cols> = Array::fill(cols, 0);
+
+  for j in 0..cols {
+    prev = prev.set_inplace(j, j);
+  }
+
+  for i in 1..m + 1 {
+    curr = curr.set_inplace(0, i);
+    for j in 1..cols {
+      let cell: Int = dp_cell(prev[j], curr[j - 1], prev[j - 1], a[i - 1] == b[j - 1]);
+      curr = curr.set_inplace(j, cell);
+    }
+    // Swap rolling unique buffers
+    let tmp: unique Array<Int, cols> = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  obs { #probe(m, n, prev[n]); }
+  return prev[n];
+}
+
+// Schedule 3: Anti-diagonal wavefront schedule (`d = i + j`), directly vectorizable on AVX2/NEON/RVV!
+// Every inner iteration along anti-diagonal `d` reads ONLY diagonals `d - 1` and `d - 2` (zero hazards).
+fn edit_distance_wavefront(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+  let m: Nat = a.len();
+  let n: Nat = b.len();
+  let cols: Nat = n + 1;
+  let mut dp: unique Array<Int, mn> = Array::fill((m + 1) * cols, 0);
+
+  for i in 0..m + 1 {
+    dp = dp.set_inplace(i * cols, i);
+  }
+  for j in 0..n + 1 {
+    dp = dp.set_inplace(j, j);
+  }
+
+  // Sweep anti-diagonals d = 2 .. (m + n)
+  let max_d: Nat = m + n;
+  for d in 2..max_d + 1 {
+    let mut i_lo: Nat = 1;
+    if d > n {
+      i_lo = d - n;
+    }
+    let mut i_hi: Nat = m;
+    if d - 1 < i_hi {
+      i_hi = d - 1;
+    }
+    // VECTOR-INDEPENDENT INNER LOOP: every (i, d - i) writes a distinct cell & reads only d-1, d-2!
+    for i in i_lo..i_hi + 1 {
+      let j: Nat = d - i;
+      let up: Int = dp[(i - 1) * cols + j];
+      let left: Int = dp[i * cols + (j - 1)];
+      let diag: Int = dp[(i - 1) * cols + (j - 1)];
+      let cell: Int = dp_cell(up, left, diag, a[i - 1] == b[j - 1]);
+      dp = dp.set_inplace(i * cols + j, cell);
+    }
+  }
+  return dp[m * cols + n];
+}
+
+// Zero-arg demo: compares "KITTEN" vs "SITTING" (distance == 3) across all 3 schedules!
+fn demo_edit_distance_schedules() -> (Int, Bool, Bool) {
+  // K=1, I=2, T=3, E=4, N=5, S=6, G=7
+  let mut a: unique Array<Int, 6> = Array::fill(6, 0);
+  a = a.set_inplace(0, 1);
+  a = a.set_inplace(1, 2);
+  a = a.set_inplace(2, 3);
+  a = a.set_inplace(3, 3);
+  a = a.set_inplace(4, 4);
+  a = a.set_inplace(5, 5);
+
+  let mut b: unique Array<Int, 7> = Array::fill(7, 0);
+  b = b.set_inplace(0, 6);
+  b = b.set_inplace(1, 2);
+  b = b.set_inplace(2, 3);
+  b = b.set_inplace(3, 3);
+  b = b.set_inplace(4, 2);
+  b = b.set_inplace(5, 5);
+  b = b.set_inplace(6, 7);
+
+  let d_table: Int = edit_distance_full_table(a, b);
+  let d_roll: Int = edit_distance_rolling(a, b);
+  let d_wave: Int = edit_distance_wavefront(a, b);
+  return (d_table, d_table == d_roll, d_table == d_wave);
+}
+
+zoom EditDistanceRollingZoom : edit_distance_rolling <=[TS] EditDistanceSpec {
+  sequential_bounded: true;
+  invariant valid_inputs(a, b);
+  witness final_dist := prev[n];
+  collapse mode prev: unique -> pure;
+  collapse mode curr: unique -> pure;
+}
+
+zoom EditDistanceWavefrontZoom : edit_distance_wavefront <=[TS] EditDistanceSpec {
+  sequential_bounded: true;
+  invariant valid_inputs(a, b);
+  witness final_dist := dp[m * cols + n];
+  collapse mode dp: unique -> pure;
+}

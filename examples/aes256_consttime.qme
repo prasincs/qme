@@ -1,0 +1,480 @@
+// Core-QME Constant-Time Cryptography Example: AES-256 (FIPS-197 Algebraic + Bitsliced Constant-Time)
+// Domain: Side-Channel-Resistant Symmetric Cryptography (Zero Secret Table Lookups, Zero Secret Branches)
+//
+// Validates ALL THREE Core-QME Axes together:
+//   - Axis B (Vertical `zoom` Isomorphism):
+//       `aes256_encrypt_bitsliced_ct <=[TS] Aes256Fips197Spec` via gluing witness
+//       `unbitslice(planes) == state_bytes`. Bridges byte-oriented FIPS-197 math and
+//       8-plane bitsliced boolean circuit (cannot be derived by loop tiling alone!).
+//   - Axis A (Batch-Width SIMD / VLA Polymorphism on top of Bitslicing):
+//       ONE bitsliced boolean circuit (`sub_bytes_bs`, `shift_rows_bs`, `mix_columns_bs`)
+//       processes `batch_blocks` 16-byte AES blocks IN PARALLEL across 8 bit-planes:
+//         * batch_blocks = 1  -> 16-bit lane (scalar test)
+//         * batch_blocks = 4  -> 64-bit word (x86-64 u64 scalar bitsliced — 4 blocks at once!)
+//         * batch_blocks = 16 -> AVX2 256-bit registers (16 blocks at once)
+//         * batch_blocks = VL -> RISC-V RVV 1.0 `vsetvli` (VLEN/16 blocks at once)
+//       Hardware `AES-NI` / ARMv8 Crypto / RISC-V `Zvkned` instead lowers directly from the
+//       same `Aes256Fips197Spec` without duplicating specifications.
+//   - Constant-Time Security Discipline:
+//       ZERO secret-indexed lookup tables (no T-tables, no `SBOX[secret]`), ZERO secret-dependent
+//       branches! Every S-box evaluation uses pure bitwise `^` and `&` over GF(2^8) Itoh-Tsujii
+//       inversion (`x^254`) + affine map.
+
+spec Aes256Fips197Spec {
+  predicate valid_key_and_blocks(key: Seq<Int>, pt: Seq<Int>, blocks: Nat) :=
+    key.len() == 32 && blocks >= 1 && pt.len() == 16 * blocks;
+
+  op aes256_ecb_encrypt(key: Seq<Int>, pt: Seq<Int>, blocks: Nat) -> Seq<Int>
+    ensures res.len() == 16 * blocks;
+}
+
+// ============================================================================
+// 1. Byte-Level Constant-Time Algebraic GF(2^8) & FIPS-197 Reference Spec
+//    (Zero S-box tables! Used both for Key Expansion and as L1 Spec)
+// ============================================================================
+
+// Constant-time GF(2^8) multiplication mod (x^8 + x^4 + x^3 + x + 1 = 0x11B).
+// Uses branchless mask arithmetic — zero branches on `a` or `b`.
+fn gf256_mul_ct(a: Int, b: Int) -> Int {
+  let mut p: Int = 0;
+  let mut aa: Int = a & 0xFF;
+  let mut bb: Int = b & 0xFF;
+  for _i in 0..8 {
+    let lsb_mask: Int = -(bb & 1);
+    p = p ^ (aa & lsb_mask);
+    let hi_mask: Int = -((aa >> 7) & 1);
+    aa = ((aa << 1) & 0xFF) ^ (0x1B & hi_mask);
+    bb = bb >> 1;
+  }
+  return p & 0xFF;
+}
+
+// Constant-time GF(2^8) multiplicative inverse via Fermat: x^254 = x^-1 (and 0 -> 0).
+fn gf256_inv_ct(x: Int) -> Int {
+  let x2: Int = gf256_mul_ct(x, x);
+  let x3: Int = gf256_mul_ct(x2, x);
+  let x6: Int = gf256_mul_ct(x3, x3);
+  let x12: Int = gf256_mul_ct(x6, x6);
+  let x15: Int = gf256_mul_ct(x12, x3);
+  let x30: Int = gf256_mul_ct(x15, x15);
+  let x60: Int = gf256_mul_ct(x30, x30);
+  let x63: Int = gf256_mul_ct(x60, x3);
+  let x126: Int = gf256_mul_ct(x63, x63);
+  let x127: Int = gf256_mul_ct(x126, x);
+  return gf256_mul_ct(x127, x127);
+}
+
+fn rotl8(x: Int, n: Nat) -> Int {
+  return ((x << n) | (x >> (8 - n))) & 0xFF;
+}
+
+// Constant-time algebraic FIPS-197 S-box (ZERO lookup table, ZERO branches!).
+fn sbox_algebraic_ct(x: Int) -> Int {
+  let s: Int = gf256_inv_ct(x);
+  return (s ^ rotl8(s, 1) ^ rotl8(s, 2) ^ rotl8(s, 3) ^ rotl8(s, 4) ^ 0x63) & 0xFF;
+}
+
+// Constant-time xtime in GF(2^8): multiplies byte by x (0x02).
+fn xtime_ct(x: Int) -> Int {
+  let hi_mask: Int = -((x >> 7) & 1);
+  return ((x << 1) & 0xFF) ^ (0x1B & hi_mask);
+}
+
+// FIPS-197 AES-256 Key Expansion: 32-byte key -> 15 round keys = 240 bytes (14 rounds).
+// Uses ONLY constant-time `sbox_algebraic_ct` (zero key-dependent table lookups!).
+fn aes256_expand_key(key: unique Array<Int, 32>) -> unique Array<Int, 240> {
+  let mut rk: unique Array<Int, 240> = Array::fill(240, 0);
+  for i in 0..32 {
+    rk = rk.set_inplace(i, key[i] & 0xFF);
+  }
+
+  let mut rcon: Int = 1;
+  let mut byte_idx: Int = 32;
+  let mut word_idx: Int = 8;
+  while word_idx < 60 {
+    proof { decreases 60 - word_idx; }
+    let mut t0: Int = rk[byte_idx - 4];
+    let mut t1: Int = rk[byte_idx - 3];
+    let mut t2: Int = rk[byte_idx - 2];
+    let mut t3: Int = rk[byte_idx - 1];
+
+    // Public loop counter `word_idx` (NOT secret!) selects AES-256 key-schedule transform
+    if word_idx % 8 == 0 {
+      let tmp: Int = t0;
+      t0 = sbox_algebraic_ct(t1) ^ rcon;
+      t1 = sbox_algebraic_ct(t2);
+      t2 = sbox_algebraic_ct(t3);
+      t3 = sbox_algebraic_ct(tmp);
+      rcon = xtime_ct(rcon);
+    } else {
+      if word_idx % 8 == 4 {
+        t0 = sbox_algebraic_ct(t0);
+        t1 = sbox_algebraic_ct(t1);
+        t2 = sbox_algebraic_ct(t2);
+        t3 = sbox_algebraic_ct(t3);
+      }
+    }
+
+    rk = rk.set_inplace(byte_idx, rk[byte_idx - 32] ^ t0);
+    rk = rk.set_inplace(byte_idx + 1, rk[byte_idx - 31] ^ t1);
+    rk = rk.set_inplace(byte_idx + 2, rk[byte_idx - 30] ^ t2);
+    rk = rk.set_inplace(byte_idx + 3, rk[byte_idx - 29] ^ t3);
+
+    byte_idx = byte_idx + 4;
+    word_idx = word_idx + 1;
+  }
+  return rk;
+}
+
+// L1 Byte-Oriented FIPS-197 Algebraic AES-256 (16-byte single block).
+fn aes256_encrypt_block_spec(
+  rk: unique Array<Int, 240>,
+  pt: unique Array<Int, 16>,
+) -> unique Array<Int, 16> {
+  let mut s: unique Array<Int, 16> = Array::fill(16, 0);
+  // Initial AddRoundKey (round 0)
+  for i in 0..16 {
+    s = s.set_inplace(i, (pt[i] ^ rk[i]) & 0xFF);
+  }
+
+  // Rounds 1..14
+  for round in 1..15 {
+    // SubBytes (algebraic constant-time)
+    for i in 0..16 {
+      s = s.set_inplace(i, sbox_algebraic_ct(s[i]));
+    }
+
+    // ShiftRows (column-major AES state: byte index = 4*col + row)
+    let mut sh: unique Array<Int, 16> = Array::fill(16, 0);
+    for col in 0..4 {
+      sh = sh.set_inplace(4 * col + 0, s[4 * col + 0]);
+      sh = sh.set_inplace(4 * col + 1, s[4 * ((col + 1) % 4) + 1]);
+      sh = sh.set_inplace(4 * col + 2, s[4 * ((col + 2) % 4) + 2]);
+      sh = sh.set_inplace(4 * col + 3, s[4 * ((col + 3) % 4) + 3]);
+    }
+    s = sh;
+
+    // MixColumns (rounds 1..13 only; omitted on final round 14)
+    if round < 14 {
+      let mut mc: unique Array<Int, 16> = Array::fill(16, 0);
+      for col in 0..4 {
+        let a0: Int = s[4 * col + 0];
+        let a1: Int = s[4 * col + 1];
+        let a2: Int = s[4 * col + 2];
+        let a3: Int = s[4 * col + 3];
+        let t: Int = a0 ^ a1 ^ a2 ^ a3;
+        mc = mc.set_inplace(4 * col + 0, a0 ^ t ^ xtime_ct(a0 ^ a1));
+        mc = mc.set_inplace(4 * col + 1, a1 ^ t ^ xtime_ct(a1 ^ a2));
+        mc = mc.set_inplace(4 * col + 2, a2 ^ t ^ xtime_ct(a2 ^ a3));
+        mc = mc.set_inplace(4 * col + 3, a3 ^ t ^ xtime_ct(a3 ^ a0));
+      }
+      s = mc;
+    }
+
+    // AddRoundKey
+    let rk_off: Nat = round * 16;
+    for i in 0..16 {
+      s = s.set_inplace(i, (s[i] ^ rk[rk_off + i]) & 0xFF);
+    }
+  }
+  return s;
+}
+
+// ============================================================================
+// 2. L0 Hardware-Friendly 8-Plane Bitsliced Constant-Time AES-256 Engine
+//    Processes `blocks` 16-byte AES blocks SIMULTANEOUSLY using ONLY `^` and `&`!
+//    Bit `(16 * blk + byte_idx)` of `planes[b]` stores bit `b` of byte `byte_idx` in block `blk`.
+// ============================================================================
+
+// Transpose `blocks` 16-byte AES blocks into 8 bit-planes (AoS -> Bit-SoA).
+fn bitslice_pack(bytes: unique Array<Int, n>, blocks: Nat) -> unique Array<Int, 8> {
+  let mut planes: unique Array<Int, 8> = Array::fill(8, 0);
+  let total_bytes: Nat = 16 * blocks;
+  for idx in 0..total_bytes {
+    let v: Int = bytes[idx] & 0xFF;
+    for b in 0..8 {
+      let bit: Int = (v >> b) & 1;
+      planes = planes.set_inplace(b, planes[b] | (bit << idx));
+    }
+  }
+  return planes;
+}
+
+// Inverse transpose: 8 bit-planes -> `16 * blocks` output bytes (gluing witness!).
+fn bitslice_unpack(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, n> {
+  let total_bytes: Nat = 16 * blocks;
+  let mut out: unique Array<Int, n> = Array::fill(total_bytes, 0);
+  for idx in 0..total_bytes {
+    let mut byte_v: Int = 0;
+    for b in 0..8 {
+      let bit: Int = (planes[b] >> idx) & 1;
+      byte_v = byte_v | (bit << b);
+    }
+    out = out.set_inplace(idx, byte_v);
+  }
+  return out;
+}
+
+// Broadcast a single 16-byte round key across all `blocks` parallel lanes of 8 bit-planes.
+fn bitslice_broadcast_rk(
+  rk: unique Array<Int, 240>,
+  round: Nat,
+  blocks: Nat,
+) -> unique Array<Int, 8> {
+  let mut planes: unique Array<Int, 8> = Array::fill(8, 0);
+  let off: Nat = round * 16;
+  for blk in 0..blocks {
+    let base: Nat = 16 * blk;
+    for i in 0..16 {
+      let v: Int = rk[off + i] & 0xFF;
+      let lane: Nat = base + i;
+      for b in 0..8 {
+        let bit: Int = (v >> b) & 1;
+        planes = planes.set_inplace(b, planes[b] | (bit << lane));
+      }
+    }
+  }
+  return planes;
+}
+
+// Bitsliced squaring in GF(2^8) mod (x^8 + x^4 + x^3 + x + 1): ONLY 10 XORs across ALL lanes!
+// Derivation: (sum a_i x^i)^2 = sum a_i x^{2i} mod (x^8 + x^4 + x^3 + x + 1)
+//   x^8  = x^4 + x^3 + x + 1
+//   x^10 = x^6 + x^5 + x^3 + x^2
+//   x^12 = x^7 + x^5 + x^3 + x + 1
+//   x^14 = x^7 + x^4 + x^3 + x
+fn gf256_sq_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
+  let mut r: unique Array<Int, 8> = Array::fill(8, 0);
+  let a0: Int = a[0];
+  let a1: Int = a[1];
+  let a2: Int = a[2];
+  let a3: Int = a[3];
+  let a4: Int = a[4];
+  let a5: Int = a[5];
+  let a6: Int = a[6];
+  let a7: Int = a[7];
+  r = r.set_inplace(0, a0 ^ a4 ^ a6);
+  r = r.set_inplace(1, a4 ^ a6 ^ a7);
+  r = r.set_inplace(2, a1 ^ a5);
+  r = r.set_inplace(3, a4 ^ a5 ^ a6 ^ a7);
+  r = r.set_inplace(4, a2 ^ a4 ^ a7);
+  r = r.set_inplace(5, a5 ^ a6);
+  r = r.set_inplace(6, a3 ^ a5);
+  r = r.set_inplace(7, a6 ^ a7);
+  return r;
+}
+
+// Bitsliced GF(2^8) multiplication across ALL parallel lanes simultaneously: PURE `&` and `^`!
+fn gf256_mul_bs(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<Int, 8> {
+  let mut p: unique Array<Int, 8> = Array::fill(8, 0);
+  let mut cur: unique Array<Int, 8> = a;
+  for k in 0..8 {
+    let bk: Int = b[k];
+    for bit in 0..8 {
+      p = p.set_inplace(bit, p[bit] ^ (cur[bit] & bk));
+    }
+    // Multiply `cur` by x (bitsliced xtime: 4 XORs!)
+    let hi: Int = cur[7];
+    let mut nxt: unique Array<Int, 8> = Array::fill(8, 0);
+    nxt = nxt.set_inplace(0, hi);
+    nxt = nxt.set_inplace(1, cur[0] ^ hi);
+    nxt = nxt.set_inplace(2, cur[1]);
+    nxt = nxt.set_inplace(3, cur[2] ^ hi);
+    nxt = nxt.set_inplace(4, cur[3] ^ hi);
+    nxt = nxt.set_inplace(5, cur[4]);
+    nxt = nxt.set_inplace(6, cur[5]);
+    nxt = nxt.set_inplace(7, cur[6]);
+    cur = nxt;
+  }
+  return p;
+}
+
+// Bitsliced Constant-Time SubBytes across ALL `16 * blocks` bytes simultaneously!
+// Zero lookup tables, zero secret branches — pure Itoh-Tsujii GF(2^8) circuit + affine map!
+fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
+  // Itoh-Tsujii chain: x^254 using ONLY 4 bitsliced muls + 7 linear squarings!
+  let x2: unique Array<Int, 8> = gf256_sq_bs(a);
+  let x3: unique Array<Int, 8> = gf256_mul_bs(x2, a);
+  let x6: unique Array<Int, 8> = gf256_sq_bs(x3);
+  let x12: unique Array<Int, 8> = gf256_sq_bs(x6);
+  let x15: unique Array<Int, 8> = gf256_mul_bs(x12, x3);
+  let x30: unique Array<Int, 8> = gf256_sq_bs(x15);
+  let x60: unique Array<Int, 8> = gf256_sq_bs(x30);
+  let x63: unique Array<Int, 8> = gf256_mul_bs(x60, x3);
+  let x126: unique Array<Int, 8> = gf256_sq_bs(x63);
+  let x127: unique Array<Int, 8> = gf256_mul_bs(x126, a);
+  let s: unique Array<Int, 8> = gf256_sq_bs(x127);
+
+  // Bitsliced AES affine transform: out[i] = s[i] ^ s[i-1] ^ s[i-2] ^ s[i-3] ^ s[i-4] ^ c[i]
+  // Constant 0x63 = 0b0110_0011 -> invert planes 0, 1, 5, 6 via `^ all_ones`
+  let mut out: unique Array<Int, 8> = Array::fill(8, 0);
+  out = out.set_inplace(0, s[0] ^ s[7] ^ s[6] ^ s[5] ^ s[4] ^ all_ones);
+  out = out.set_inplace(1, s[1] ^ s[0] ^ s[7] ^ s[6] ^ s[5] ^ all_ones);
+  out = out.set_inplace(2, s[2] ^ s[1] ^ s[0] ^ s[7] ^ s[6]);
+  out = out.set_inplace(3, s[3] ^ s[2] ^ s[1] ^ s[0] ^ s[7]);
+  out = out.set_inplace(4, s[4] ^ s[3] ^ s[2] ^ s[1] ^ s[0]);
+  out = out.set_inplace(5, s[5] ^ s[4] ^ s[3] ^ s[2] ^ s[1] ^ all_ones);
+  out = out.set_inplace(6, s[6] ^ s[5] ^ s[4] ^ s[3] ^ s[2] ^ all_ones);
+  out = out.set_inplace(7, s[7] ^ s[6] ^ s[5] ^ s[4] ^ s[3]);
+  return out;
+}
+
+// Replicates a 16-bit lane mask across all `blocks` parallel blocks (comptime helper).
+comptime fn repeat_mask16(mask16: Int, blocks: Nat) -> Int {
+  let mut m: Int = 0;
+  for blk in 0..blocks {
+    m = m | (mask16 << (16 * blk));
+  }
+  return m;
+}
+
+// Bitsliced ShiftRows on a single bit-plane across ALL `blocks` simultaneously!
+// Within each 16-bit block (column-major: index = 4*col + row):
+//   row 0 (bits 0,4,8,12):  shift 0
+//   row 1 (bits 1,5,9,13):  col c <- col (c+1)%4  (bits 5,9,13 shift right 4; bit 1 shifts left 12)
+//   row 2 (bits 2,6,10,14): col c <- col (c+2)%4  (bits 10,14 shift right 8; bits 2,6 shift left 8)
+//   row 3 (bits 3,7,11,15): col c <- col (c+3)%4  (bit 15 shifts right 12; bits 3,7,11 shift left 4)
+fn shift_rows_plane(p: Int, blocks: Nat) -> Int {
+  let r0: Int = p & repeat_mask16(0x1111, blocks);
+  let r1: Int = ((p & repeat_mask16(0x2220, blocks)) >> 4)
+              | ((p & repeat_mask16(0x0002, blocks)) << 12);
+  let r2: Int = ((p & repeat_mask16(0x4400, blocks)) >> 8)
+              | ((p & repeat_mask16(0x0044, blocks)) << 8);
+  let r3: Int = ((p & repeat_mask16(0x8000, blocks)) >> 12)
+              | ((p & repeat_mask16(0x0888, blocks)) << 4);
+  return r0 | r1 | r2 | r3;
+}
+
+fn shift_rows_bs(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+  let mut out: unique Array<Int, 8> = Array::fill(8, 0);
+  for b in 0..8 {
+    out = out.set_inplace(b, shift_rows_plane(planes[b], blocks));
+  }
+  return out;
+}
+
+// Rotate each 4-bit column inside a bit-plane by 1 row upward: new[row] = old[(row + 1) % 4].
+fn rot_col1_plane(p: Int, blocks: Nat) -> Int {
+  let m_hi: Int = repeat_mask16(0xEEEE, blocks);
+  let m_lo: Int = repeat_mask16(0x1111, blocks);
+  return ((p & m_hi) >> 1) | ((p & m_lo) << 3);
+}
+
+// Rotate each 4-bit column inside a bit-plane by 2 rows: new[row] = old[(row + 2) % 4].
+fn rot_col2_plane(p: Int, blocks: Nat) -> Int {
+  let m_hi: Int = repeat_mask16(0xCCCC, blocks);
+  let m_lo: Int = repeat_mask16(0x3333, blocks);
+  return ((p & m_hi) >> 2) | ((p & m_lo) << 2);
+}
+
+// Bitsliced MixColumns across ALL `blocks` simultaneously!
+// Uses the identity: mc(s) = s ^ (s ^ r1 ^ r2 ^ r3) ^ xtime(s ^ r1)
+//                          = r1 ^ r2 ^ r3 ^ xtime(s ^ r1).
+fn mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+  let mut r1: unique Array<Int, 8> = Array::fill(8, 0);
+  let mut r2: unique Array<Int, 8> = Array::fill(8, 0);
+  let mut r3: unique Array<Int, 8> = Array::fill(8, 0);
+  let mut d: unique Array<Int, 8> = Array::fill(8, 0);
+
+  for b in 0..8 {
+    let p1: Int = rot_col1_plane(s[b], blocks);
+    let p2: Int = rot_col2_plane(s[b], blocks);
+    let p3: Int = rot_col1_plane(p2, blocks);
+    r1 = r1.set_inplace(b, p1);
+    r2 = r2.set_inplace(b, p2);
+    r3 = r3.set_inplace(b, p3);
+    d = d.set_inplace(b, s[b] ^ p1);
+  }
+
+  // Bitsliced xtime(d): 4 XORs!
+  let hi: Int = d[7];
+  let mut xt: unique Array<Int, 8> = Array::fill(8, 0);
+  xt = xt.set_inplace(0, hi);
+  xt = xt.set_inplace(1, d[0] ^ hi);
+  xt = xt.set_inplace(2, d[1]);
+  xt = xt.set_inplace(3, d[2] ^ hi);
+  xt = xt.set_inplace(4, d[3] ^ hi);
+  xt = xt.set_inplace(5, d[4]);
+  xt = xt.set_inplace(6, d[5]);
+  xt = xt.set_inplace(7, d[6]);
+
+  let mut out: unique Array<Int, 8> = Array::fill(8, 0);
+  for b in 0..8 {
+    out = out.set_inplace(b, r1[b] ^ r2[b] ^ r3[b] ^ xt[b]);
+  }
+  return out;
+}
+
+fn xor_planes(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<Int, 8> {
+  let mut out: unique Array<Int, 8> = Array::fill(8, 0);
+  for i in 0..8 {
+    out = out.set_inplace(i, a[i] ^ b[i]);
+  }
+  return out;
+}
+
+// Complete Constant-Time Bitsliced AES-256 Encryption for `blocks` parallel blocks!
+fn aes256_encrypt_bitsliced_ct(
+  key: unique Array<Int, 32>,
+  pt: unique Array<Int, n>,
+  blocks: Nat,
+) -> unique Array<Int, n> {
+  let rk: unique Array<Int, 240> = aes256_expand_key(key);
+  let all_ones: Int = (1 << (16 * blocks)) - 1;
+  let mut state: unique Array<Int, 8> = bitslice_pack(pt, blocks);
+
+  // Initial AddRoundKey (round 0)
+  state = xor_planes(state, bitslice_broadcast_rk(rk, 0, blocks));
+
+  // Rounds 1..14 (public round index ONLY — zero secret-dependent control flow!)
+  for round in 1..15 {
+    state = sub_bytes_bs(state, all_ones);
+    state = shift_rows_bs(state, blocks);
+    if round < 14 {
+      state = mix_columns_bs(state, blocks);
+    }
+    state = xor_planes(state, bitslice_broadcast_rk(rk, round, blocks));
+  }
+
+  obs { #probe(blocks, state[0]); }
+  return bitslice_unpack(state, blocks);
+}
+
+// Zero-arg demo: verifies official NIST FIPS-197 Appendix C.3 AES-256 test vector
+//   Key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+//   PT  = 00112233445566778899aabbccddeeff
+//   CT  = 8ea2b7ca516745bfeafc49904b496089
+// across BOTH algebraic spec AND 8-plane bitsliced constant-time implementation!
+fn demo_aes256_nist_fips197() -> (Bool, Bool) {
+  let mut key: unique Array<Int, 32> = Array::fill(32, 0);
+  for i in 0..32 {
+    key = key.set_inplace(i, i);
+  }
+  let mut pt: unique Array<Int, 16> = Array::fill(16, 0);
+  for i in 0..16 {
+    pt = pt.set_inplace(i, i * 0x11);
+  }
+
+  let rk: unique Array<Int, 240> = aes256_expand_key(key);
+  let ct_spec: unique Array<Int, 16> = aes256_encrypt_block_spec(rk, pt);
+  let ct_bs: unique Array<Int, 16> = aes256_encrypt_bitsliced_ct(key, pt, 1);
+
+  // Check NIST expected first/last bytes (8e a2 ... 60 89) and exact spec == bitsliced equality
+  let nist_ok: Bool = ct_bs[0] == 0x8E && ct_bs[1] == 0xA2
+    && ct_bs[14] == 0x60 && ct_bs[15] == 0x89;
+  let mut eq_spec: Bool = true;
+  for i in 0..16 {
+    if ct_spec[i] != ct_bs[i] {
+      eq_spec = false;
+    }
+  }
+  return (nist_ok, eq_spec);
+}
+
+// Vertical `zoom` edge proving Bitsliced Constant-Time AES-256 refines FIPS-197 Algebraic Spec!
+zoom Aes256BitslicedZoom : aes256_encrypt_bitsliced_ct <=[TS] Aes256Fips197Spec {
+  sequential_bounded: true;
+  invariant valid_key_and_blocks(key, pt, blocks);
+  witness unbitsliced_state := bitslice_unpack(state, blocks);
+  collapse mode state: unique -> pure;
+}

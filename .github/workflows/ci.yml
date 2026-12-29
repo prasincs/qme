@@ -63,6 +63,12 @@ jobs:
           PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '512' || '256') }}
         run: |
           cargo test --release -p qme-core --test fe25519_dalek_oracle -- --nocapture
+      - name: Run Multi-Domain Algorithm Mapping, Constant-Time AES-256, & Roaring Bitmap Oracles
+        env:
+          PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '128' || '64') }}
+        run: |
+          cargo test --release -p qme-core --test algorithm_mapping_oracle -- --nocapture
+          cargo test --release -p qme-core --test roaring_and_aes_oracle -- --nocapture
 
   gate2-lean-doppio:
     name: Gate 2 Lean 4 v4.37.0 + Comparator + Pinned Doppio

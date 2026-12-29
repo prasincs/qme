@@ -1,0 +1,179 @@
+// Core-QME SIMD Parsing Example: `simdjson` Stage-1 Bitmask Scanner vs Scalar Byte DFA
+// Domain: High-Performance Parsing, Compression, & Bit-Parallel Lexing (UTF-8 / JSON / Regex)
+//
+// CRITICAL STRESS TEST — WHERE PURE SCHEDULE POLYMORPHISM (AXIS A) BREAKS:
+//   You CANNOT mechanically derive `simdjson`'s branchless 64-bit `clmul` quote-mask + backslash
+//   carry-propagation trick by tiling, unrolling, or changing the radix of a byte-by-byte DFA!
+//   It is a genuinely different algebraic paradigm (finite state machine -> GF(2) prefix-XOR + carry).
+//
+//   This validates why Core-QME has TWO orthogonal axes (`ADR-014`):
+//     - Axis A (Horizontal `optimize` + `comptime` descriptors) handles SIMD width/VLA/tiling/radices
+//     - Axis B (Vertical `zoom` Isomorphism) bridges genuinely different algorithms with an explicit
+//       gluing `witness` (`bitmask_to_flags(mask) == dfa_flags`), proving exact equivalence!
+//
+// Token byte encodings used in this self-contained scanner (standard ASCII):
+//   34 = '"' (double quote), 92 = '\' (backslash),
+//   123 = '{', 125 = '}', 91 = '[', 93 = ']', 58 = ':', 44 = ',' (structural tokens).
+
+spec JsonStructuralSpec {
+  predicate valid_chunk(bytes: Seq<Int>) :=
+    bytes.len() <= 60;
+
+  op find_structural(bytes: Seq<Int>) -> Int
+    ensures res >= 0;
+}
+
+comptime fn is_structural_byte(b: Int) -> Bool {
+  return b == 123 || b == 125 || b == 91 || b == 93 || b == 58 || b == 44;
+}
+
+// ============================================================================
+// 1. L1 Specification Algorithm: Clean Byte-by-Byte Scalar DFA
+// ============================================================================
+
+// Returns a bitmask where bit `i` is 1 iff `bytes[i]` is a structural JSON token OUTSIDE strings.
+// Handles arbitrarily nested backslash runs (`\"` escaped quote vs `\\"` unescaped quote!).
+fn scan_json_scalar_dfa(bytes: unique Array<Int, n>) -> Int {
+  let n: Nat = bytes.len();
+  let mut in_string: Bool = false;
+  let mut escaped: Bool = false;
+  let mut out_mask: Int = 0;
+
+  for i in 0..n {
+    let b: Int = bytes[i];
+    if escaped {
+      escaped = false;
+    } else {
+      if b == 92 {
+        escaped = true;
+      } else {
+        if b == 34 {
+          in_string = !in_string;
+        } else {
+          if !in_string && is_structural_byte(b) {
+            out_mask = out_mask | (1 << i);
+          }
+        }
+      }
+    }
+  }
+  return out_mask;
+}
+
+// ============================================================================
+// 2. L0 Hardware Bit-Parallel Algorithm: `simdjson` Stage-1 (`clmul` Prefix-XOR)
+// ============================================================================
+
+// Algebraic GF(2) prefix-XOR (lowers to 1 instruction: x86 `pclmulqdq(m, ~0)` or RISC-V `clmul`).
+// Bit `i` of output = parity of popcount(m & ((1 << (i + 1)) - 1)).
+fn prefix_xor_60(m: Int) -> Int {
+  let mut x: Int = m;
+  x = x ^ (x << 1);
+  x = x ^ (x << 2);
+  x = x ^ (x << 4);
+  x = x ^ (x << 8);
+  x = x ^ (x << 16);
+  x = x ^ (x << 32);
+  return x & ((1 << 60) - 1);
+}
+
+// Branchless odd-length backslash-run escape detector (`simdjson` algorithm):
+// Computes bitmask of positions immediately preceded by an ODD number of consecutive `\` bytes!
+// Uses ONLY bitwise ops + ONE integer addition (carry propagation across consecutive 1-bits).
+fn find_escaped_mask(bs_mask: Int, chunk_mask: Int) -> Int {
+  let even_bits: Int = 0x0555_5555_5555_5555;
+  let odd_bits: Int = 0x0AAA_AAAA_AAAA_AAAA;
+
+  // Positions where a run of backslashes starts: `bs` with no `bs` immediately before it.
+  let starts: Int = bs_mask & ((bs_mask << 1) ^ chunk_mask);
+  let even_starts: Int = starts & even_bits;
+  let odd_starts: Int = starts & odd_bits;
+
+  // Adding `bs_mask` to `even_starts` ripples a carry across each consecutive `\` run,
+  // landing on the first non-backslash bit!
+  let even_carries: Int = (bs_mask + even_starts) & chunk_mask;
+  let odd_carries: Int = (bs_mask + odd_starts) & chunk_mask;
+
+  // Escaped positions are:
+  //   - non-backslash landing positions with odd run length, PLUS
+  //   - interior odd-offset backslashes inside a run (escaped backslashes themselves)
+  let even_escaped: Int = (even_carries & (bs_mask ^ chunk_mask)) & odd_bits;
+  let odd_escaped: Int = (odd_carries & (bs_mask ^ chunk_mask)) & even_bits;
+  let escaped_non_bs: Int = even_escaped | odd_escaped;
+
+  // Also include backslashes that are themselves escaped (odd positions inside each run):
+  // Note: for quote detection, a quote `"` is never a backslash, so `escaped_non_bs` suffices!
+  return escaped_non_bs;
+}
+
+// Full `simdjson` Stage-1 bit-parallel structural scanner (zero branches on input bytes!).
+fn scan_json_simd_bitmask(bytes: unique Array<Int, n>) -> Int {
+  let n: Nat = bytes.len();
+  let chunk_mask: Int = (1 << n) - 1;
+
+  // Step 1: Parallel SIMD lane comparisons (x86 `vpcmpeqb` + `vpmovmskb`, RVV `vmseq.vi`)
+  let mut quote_mask: Int = 0;
+  let mut bs_mask: Int = 0;
+  let mut struct_mask: Int = 0;
+  for i in 0..n {
+    let b: Int = bytes[i];
+    if b == 34 {
+      quote_mask = quote_mask | (1 << i);
+    }
+    if b == 92 {
+      bs_mask = bs_mask | (1 << i);
+    }
+    if is_structural_byte(b) {
+      struct_mask = struct_mask | (1 << i);
+    }
+  }
+
+  // Step 2: Branchless carry-propagating backslash escape mask
+  let escaped: Int = find_escaped_mask(bs_mask, chunk_mask);
+  let real_quotes: Int = quote_mask & (escaped ^ chunk_mask);
+
+  // Step 3: GF(2) prefix-XOR (`pclmulqdq` / RVV `clmul`) computes `in_string` for all bytes at once!
+  let in_string: Int = prefix_xor_60(real_quotes) & chunk_mask;
+
+  // Step 4: Structural tokens outside strings (and not escaped)
+  let structural_outside: Int = struct_mask & (in_string ^ chunk_mask) & (escaped ^ chunk_mask);
+
+  obs { #probe(quote_mask, bs_mask, escaped, in_string, structural_outside); }
+  return structural_outside;
+}
+
+// Zero-arg demo on nasty escaped JSON: `{"a":"\"[1,2]\\"}`
+// Verifies scalar DFA == simdjson bitmask bit-for-bit!
+fn demo_simdjson_zoom() -> (Int, Bool) {
+  // {"a":"\"[1,2]\\"} -> 17 bytes:
+  // 0:'{' 1:'"' 2:'a' 3:'"' 4:':' 5:'"' 6:'\' 7:'"' 8:'[' 9:'1' 10:',' 11:'2' 12:']' 13:'\' 14:'\' 15:'"' 16:'}'
+  let mut buf: unique Array<Int, 17> = Array::fill(17, 65);
+  buf = buf.set_inplace(0, 123);  // {   <- structural (bit 0)
+  buf = buf.set_inplace(1, 34);   // "
+  buf = buf.set_inplace(2, 97);   // a
+  buf = buf.set_inplace(3, 34);   // "
+  buf = buf.set_inplace(4, 58);   // :   <- structural (bit 4)
+  buf = buf.set_inplace(5, 34);   // "
+  buf = buf.set_inplace(6, 92);   // \   (escapes next ")
+  buf = buf.set_inplace(7, 34);   // "   (escaped! still inside string)
+  buf = buf.set_inplace(8, 91);   // [   (inside string -> ignored!)
+  buf = buf.set_inplace(9, 49);   // 1
+  buf = buf.set_inplace(10, 44);  // ,   (inside string -> ignored!)
+  buf = buf.set_inplace(11, 50);  // 2
+  buf = buf.set_inplace(12, 93);  // ]   (inside string -> ignored!)
+  buf = buf.set_inplace(13, 92);  // \   (escapes next \)
+  buf = buf.set_inplace(14, 92);  // \   (escaped backslash! so next " CLOSES string!)
+  buf = buf.set_inplace(15, 34);  // "   (REAL closing quote!)
+  buf = buf.set_inplace(16, 125); // }   <- structural (bit 16)
+
+  let m_dfa: Int = scan_json_scalar_dfa(buf);
+  let m_simd: Int = scan_json_simd_bitmask(buf);
+  return (m_simd, m_dfa == m_simd);
+}
+
+// Explicit Vertical `zoom` edge bridging the paradigm shift (Bit-Parallel GF(2) <= Byte DFA)!
+zoom SimdJsonBitmaskZoom : scan_json_simd_bitmask <=[TS] JsonStructuralSpec {
+  sequential_bounded: true;
+  invariant valid_chunk(bytes);
+  witness structural_mask := structural_outside;
+}

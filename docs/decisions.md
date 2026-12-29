@@ -229,5 +229,17 @@ Status legend:
 - **Backtrack / Migration Path:**
   - `carry_split` is a pure builtin with a trivial 2-line algebraic spec; adding `carry_split_signed` or specialized target intrinsics in M2/M3 codegen requires zero changes to frozen `specs/` or `proofs/`.
 
+---
 
-
+## ADR-018: 10-Domain Algorithm Validation & M2 Language Surface Priorities (`enum` Invariants, `comptime` Traits, `secret` CT Qualifier)
+- **Decision ID & Status:** `ADR-018` — **Accepted (Validated across 18 `.qme` programs + 3 differential oracle suites)**
+- **Context & Tradeoff:** Stress-testing Core-QME across 10 major algorithm domains — prime-field crypto (`fe25519_mul.qme`), post-quantum NTT (`ntt_kyber.qme`), constant-time bitsliced AES-256 (`aes256_consttime.qme`), dense linear algebra (`gemm_tiled.qme`), dynamic programming (`edit_distance_dp.qme`), GraphBLAS sparse semirings (`graph_semiring.qme`), parallel Blelloch scan & bitonic sort (`scan_and_bitonic.qme`), SIMD bitmask JSON lexing (`simd_json_mask.qme`), adaptive 3-container Roaring Bitmaps (`roaring_bitmap.qme`), and colorless async concurrency (`bounded_channel_zoom.qme`, `async_lock.qme`, `ring_buffer_fifo.qme`, `tx_retry_defer.qme`) — proved that **no single polymorphism axis covers all systems algorithms**, validating our 3-axis model:
+  1. **Axis A (`comptime` representation/layout/schedule polymorphism)** cleanly covers radix-polymorphic fields, Barrett/Montgomery NTTs, tiled exact GEMM, wavefront DP, GraphBLAS formats, Blelloch scan, and batch-width bitsliced AES — but **breaks** on algorithmic paradigm shifts (`simdjson` `clmul` vs byte DFA, bitsliced vs byte AES), IEEE-754 float non-associativity, adaptive control flow (TimSort), and runtime data-dependent representations (Roaring Bitmaps).
+  2. **Axis B (Vertical `zoom` isomorphism & existential representation invariants)** cleanly bridges paradigm shifts (`simd_json_mask`, `aes256_consttime`), runtime-adaptive containers (`roaring_bitmap` `Array|Bitmap|Run`), and error-bounded FP schedules.
+  3. **Axis C (Modes & Modal Lexical Effects)** covers zero-copy mutation, arena graphs, abortive `defer` cleanup, and `LIVE` async fairness.
+  Empirically, authoring these 18 programs prioritized **four concrete M2 language additions** over speculative features: (a) **`struct` + tagged `enum` with per-variant refinement invariants** (eliminating flat tag-packed arrays in Roaring Bitmaps and Ring Buffers), (b) **`comptime` traits/interfaces** (`Radix`, `Semiring`, `Monoid`, `Layout`) replacing integer dispatch tags, (c) a **first-class `secret` constant-time qualifier** statically rejecting secret-dependent branches, secret-indexed memory loads, and variable-time div/mod (proven essential by AES-256 and Curve25519), and (d) ergonomic syntax sugar (`[a, b, c]` array literals, `let (a, b) = ...`, `arr[i] = v` `unique` update, and contextual grade keywords so `omega` works as an identifier).
+- **Assumptions / Backtrack Triggers:**
+  1. Keeping `secret` as a lightweight non-interference qualifier orthogonal to QTT grades and OxCaml modes preserves the frozen CBPV Fire Triangle (`specs/core_qme_calculus.md`) and requires zero changes to frozen Stage A / Stage B proofs.
+  2. Trigger to reverse: if `secret` information-flow tracking interacts non-trivially with `Obs_0` probes or abortive effects, restrict `secret` strictly to pure `TS` functions (`zeta = empty`) until mechanized in a dedicated Lean module.
+- **Backtrack / Migration Path:**
+  - All four M2 features elaborate into the existing frozen Core-QME calculus (`qme-core`) without modifying `specs/SHA256SUMS` or `proofs/CoreQME/`; each can be landed independently behind Gate 1 property tests.
