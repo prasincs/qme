@@ -9,7 +9,8 @@
 //! - `check-governance`
 //! - `gate1` (M1 Pure-Rust soundness property fuzzing runner)
 //! - `gate2` (M1 Lean 4 + leanexport + binary-verified doppio runner)
-//! - `gate3` (honest preflight diagnostics; exits 2 until M3)
+//! - `gate3 [--record-jsonl <path>] [--label <name>] [--decision KEEP|DISCARD] [--scorecard <path>]`
+//!   (M3 real fail-closed systems, incremental compiler, & Semantic Zoom benchmark runner)
 
 #![forbid(unsafe_code)]
 
@@ -18,12 +19,12 @@ use qme_harness::acp::{run_acp_stdio_bridge, run_acp_subprocess_probe};
 use qme_harness::demo::run_demo;
 use qme_harness::gate1::run_gate1;
 use qme_harness::gate2::run_gate2;
+use qme_harness::gate3::{Gate3Options, run_gate3};
 use qme_harness::governance::run_governance_checks;
 use qme_harness::mcp::run_mcp_stdio_server;
 use qme_harness::playground::{
     CheckOptions, CompileOptions, run_check_file, run_compile_file, run_repl, run_suite,
 };
-use qme_harness::preflight::{GateKind, run_gate_preflight};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -56,7 +57,8 @@ fn print_help() {
     println!("                                      Start standalone ACP JSON-RPC 2.0 stdio bridge or probe an ACP agent");
     println!("  qme-harness gate1                   Run Gate 1 Pure-Rust soundness property fuzzing & adversarial suite");
     println!("  qme-harness gate2                   Run Gate 2 Lean 4 build, axiom audit, leanexport, & pinned doppio");
-    println!("  qme-harness gate3                   Run honest Gate 3 preflight diagnostics (full gate activates in M3)");
+    println!("  qme-harness gate3 [--record-jsonl <path>] [--label <name>] [--decision KEEP|DISCARD] [--scorecard <path>]");
+    println!("                                      Run Gate 3 systems, incremental-latency, & Semantic Zoom benchmarks");
 }
 
 fn main() -> ExitCode {
@@ -284,7 +286,59 @@ fn main() -> ExitCode {
         }
         "gate1" => ExitCode::from(run_gate1(&repo_root)),
         "gate2" => ExitCode::from(run_gate2(&repo_root)),
-        "gate3" => ExitCode::from(run_gate_preflight(&repo_root, GateKind::Gate3)),
+        "gate3" => {
+            let mut opts = Gate3Options::default();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--record-jsonl" => {
+                        let Some(path) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--record-jsonl` requires a file path");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.record_jsonl = Some(PathBuf::from(path));
+                        i += 2;
+                    }
+                    "--label" => {
+                        let Some(label) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--label` requires a run label");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.label = Some(label.clone());
+                        i += 2;
+                    }
+                    "--decision" => {
+                        let Some(dec) = args.get(i + 1) else {
+                            eprintln!(
+                                "qme-harness error: `--decision` requires `KEEP` or `DISCARD`"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        if dec != "KEEP" && dec != "DISCARD" {
+                            eprintln!(
+                                "qme-harness error: unsupported `--decision` value `{dec}` (expected `KEEP` or `DISCARD`)"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                        opts.decision = Some(dec.clone());
+                        i += 2;
+                    }
+                    "--scorecard" => {
+                        let Some(path) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--scorecard` requires a file path");
+                            return ExitCode::FAILURE;
+                        };
+                        opts.scorecard = Some(PathBuf::from(path));
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("qme-harness error: unknown flag `{other}` for `gate3`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            ExitCode::from(run_gate3(&repo_root, &opts))
+        }
         "export-challenge" => {
             let out_path = args
                 .get(1)

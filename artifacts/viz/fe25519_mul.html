@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Core-QME Check Report — examples/fe25519_mul.qme</title>
+  <style>
+    :root { --bg: #020617; --card: #0f172a; --border: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; }
+    body { margin: 0; padding: 2rem; background: var(--bg); color: var(--text); font-family: ui-sans-serif, system-ui, sans-serif; line-height: 1.5; }
+    main { max-width: 980px; margin: 0 auto; }
+    header, section { border: 1px solid var(--border); background: var(--card); border-radius: 12px; padding: 1.25rem; margin-bottom: 1.25rem; overflow-x: auto; }
+    h1 { margin: 0 0 0.5rem 0; font-size: 1.45rem; color: #f8fafc; }
+    h2 { margin: 0 0 0.75rem 0; font-size: 1.1rem; color: var(--accent); }
+    h3 { margin: 0 0 0.5rem 0; font-size: 1rem; color: #f8fafc; }
+    p.meta { margin: 0.25rem 0; color: var(--muted); font-size: 0.9rem; }
+    .pill { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-family: ui-monospace, Menlo, monospace; font-size: 0.76rem; font-weight: 700; margin-right: 0.35rem; }
+    .pill-ok { background: #064e3b; color: #6ee7b7; border: 1px solid #10b981; }
+    .pill-warn { background: #451a03; color: #fcd34d; border: 1px solid #f59e0b; }
+    .pill-err { background: #450a0a; color: #fca5a5; border: 1px solid #ef4444; }
+    .dz-card { border: 1px solid #334155; border-radius: 8px; padding: 0.9rem; margin-bottom: 0.9rem; background: #0b1220; }
+    .dz-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.8rem; font-size: 0.86rem; }
+    .dz-grid ul { margin: 0.35rem 0 0 1.1rem; padding: 0; color: #cbd5e1; }
+    details.shared-toggle { margin-top: 0.85rem; padding: 0.7rem 0.9rem; border: 1px dashed #475569; border-radius: 8px; background: #0b1220; font-size: 0.86rem; color: #cbd5e1; }
+    details.shared-toggle summary { cursor: pointer; color: #94a3b8; font-weight: 600; }
+    details.shared-toggle ul { margin: 0.5rem 0 0 1.1rem; padding: 0; }
+    pre { background: #020617; border: 1px solid #1e293b; border-radius: 8px; padding: 0.9rem; overflow-x: auto; font-family: ui-monospace, Menlo, monospace; font-size: 0.83rem; color: #e2e8f0; }
+    svg { max-width: 100%; height: auto; display: block; margin: 0.5rem auto 0 auto; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Core-QME Grade-0 (Obs_0) Report — examples/fe25519_mul.qme</h1>
+      <p class="meta">
+        <span class="pill pill-ok">CHECK: PASS (0 diagnostics)</span>
+        <span class="pill pill-ok">PURE RUST</span>
+        <span class="pill pill-ok">VIZ v0.2 (ADR-015)</span>
+        <span class="pill pill-warn">AUTO DEBUG ZOOM = Obs_0 (UNPROVEN)</span>
+      </p>
+    </header>
+    <section><h2>1. Diagnostics</h2><p class="meta">All static Core-QME checks passed.</p></section>
+    <section><h2>2. Inferred Debug Zoom (Obs_0 — Zero Boilerplate)</h2><div class="dz-card"><h3><code>fn radix_x86_64_u64</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 1</li><li>Loops: 0 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: none</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: none</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn radix_avx2_wasm32</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 4</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `w` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `w` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn radix_6x42</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 4</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `w` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `w` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn radix_offsets</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 7</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `offs` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `offs` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn pow2_factor</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 4</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: none</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: none</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_carry_pass</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 12</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `h` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global)); param `raw` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `h` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_mul</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 19</li><li>Loops: 2 (unbounded: 0)</li><li>Obs_0 probes: 1</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `acc` (omega, (unique, many, global)); local `offsets` (omega, (unique, many, global)); param `a` (omega, (unique, many, global)); param `b` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: region `r`</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `acc` -&gt; collapses to pure value; internal `unique` `offsets` -&gt; collapses to pure value; 1 `Obs_0` probe/diagram node(s) -&gt; erased to `()` before MIR</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_sq</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 1</li><li>Loops: 0 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: param `a` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: none</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_reduce_canonical</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 12</li><li>Loops: 2 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `h` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global)); param `raw` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `h` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_pow2k</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 4</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `r` (omega, (unique, many, global)); param `a` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `r` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn fe25519_inv</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 13</li><li>Loops: 0 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `z11` (omega, (unique, many, global)); local `z2` (omega, (unique, many, global)); local `z9` (omega, (unique, many, global)); local `z_100_0` (omega, (unique, many, global)); local `z_10_0` (omega, (unique, many, global)); local `z_200_0` (omega, (unique, many, global)); local `z_20_0` (omega, (unique, many, global)); local `z_250_0` (omega, (unique, many, global)); local `z_255_21` (omega, (unique, many, global)); local `z_40_0` (omega, (unique, many, global)); local `z_50_0` (omega, (unique, many, global)); local `z_5_0` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global)); param `z` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `z11` -&gt; collapses to pure value; internal `unique` `z2` -&gt; collapses to pure value; internal `unique` `z9` -&gt; collapses to pure value; internal `unique` `z_100_0` -&gt; collapses to pure value; internal `unique` `z_10_0` -&gt; collapses to pure value; internal `unique` `z_200_0` -&gt; collapses to pure value; internal `unique` `z_20_0` -&gt; collapses to pure value; internal `unique` `z_250_0` -&gt; collapses to pure value; internal `unique` `z_255_21` -&gt; collapses to pure value; internal `unique` `z_40_0` -&gt; collapses to pure value; internal `unique` `z_50_0` -&gt; collapses to pure value; internal `unique` `z_5_0` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn is_one</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 7</li><li>Loops: 1 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `c` (omega, (unique, many, global)); param `radix` (omega, (unique, many, global)); param `raw` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `c` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+<div class="dz-card"><h3><code>fn demo_multiarch_fe25519</code> <span class="pill pill-ok">AUTO [TS — debug projection, unproven]</span></h3>
+<div class="dz-grid"><div><strong>L0 — Full Impl</strong><ul><li>Statements: 16</li><li>Loops: 0 (unbounded: 0)</li><li>Obs_0 probes: 0</li></ul></div><div><strong>L1 — Ownership &amp; Effect Skeleton</strong><ul><li>Unique: local `inv2625` (omega, (unique, many, global)); local `inv42` (omega, (unique, many, global)); local `inv51` (omega, (unique, many, global)); local `nine2625` (omega, (unique, many, global)); local `nine42` (omega, (unique, many, global)); local `nine51` (omega, (unique, many, global)); local `r2625` (omega, (unique, many, global)); local `r42` (omega, (unique, many, global)); local `r51` (omega, (unique, many, global))</li><li>Once: none</li><li>Regions: none</li><li>Effects: none</li><li>Defers: none</li></ul></div><div><strong>L2 — Caller Summary (Obs_0 AUTO)</strong><ul><li>Public effects: none</li><li>Collapsed: internal `unique` `inv2625` -&gt; collapses to pure value; internal `unique` `inv42` -&gt; collapses to pure value; internal `unique` `inv51` -&gt; collapses to pure value; internal `unique` `nine2625` -&gt; collapses to pure value; internal `unique` `nine42` -&gt; collapses to pure value; internal `unique` `nine51` -&gt; collapses to pure value; internal `unique` `r2625` -&gt; collapses to pure value; internal `unique` `r42` -&gt; collapses to pure value; internal `unique` `r51` -&gt; collapses to pure value</li><li>Obligations: none</li></ul></div></div></div>
+</section>
+    <section><h2>3. Ownership &amp; 3-Axis Mode Graph</h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 3770" width="880" height="3770" role="img" aria-label="Ownership &amp; 3-Axis Mode Graph (Obs_0 — 49 critical, 38 SHARED collapsed)">
+  <defs>
+    <marker id="arrow-mode" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="3770" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="24" y="34" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">Ownership &amp; 3-Axis Mode Graph (Obs_0 — 49 critical, 38 SHARED collapsed)</text>
+  <rect x="32" y="60" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="92" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">radix_avx2_wasm32::w</text>
+  <text x="46" y="118" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="72" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="86" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="60" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="92" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">radix_6x42::w</text>
+  <text x="492" y="118" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="72" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="86" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="210" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="242" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">radix_offsets::radix</text>
+  <text x="46" y="268" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="222" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="236" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="210" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="242" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">radix_offsets::offs</text>
+  <text x="492" y="268" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="222" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="236" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="360" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="392" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_carry_pass::radix</text>
+  <text x="46" y="418" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="372" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="386" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="360" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="392" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_carry_pass::raw</text>
+  <text x="492" y="418" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="372" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="386" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="510" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="542" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_carry_pass::h</text>
+  <text x="46" y="568" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="522" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="536" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="510" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="542" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::radix</text>
+  <text x="492" y="568" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="522" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="536" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="660" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="692" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::a</text>
+  <text x="46" y="718" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="672" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="686" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="660" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="692" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::b</text>
+  <text x="492" y="718" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="672" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="686" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="810" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="842" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::offsets</text>
+  <text x="46" y="868" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="822" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="836" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="810" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="842" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::acc</text>
+  <text x="492" y="868" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="822" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="836" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="960" width="370" height="84" rx="10" fill="#1e293b" stroke="#a78bfa" stroke-width="2"/>
+  <text x="46" y="992" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::va</text>
+  <text x="46" y="1018" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (aliased, many, local)</text>
+  <rect x="328" y="972" width="62" height="20" rx="5" fill="#a78bfa"/>
+  <text x="359" y="986" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">LOCAL</text>
+  <rect x="478" y="960" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="992" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_sq::radix</text>
+  <text x="492" y="1018" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="972" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="986" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1110" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1142" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_sq::a</text>
+  <text x="46" y="1168" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1122" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1136" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1110" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1142" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_reduce_canonical::radix</text>
+  <text x="492" y="1168" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1122" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1136" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1260" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1292" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_reduce_canonical::raw</text>
+  <text x="46" y="1318" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1272" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1286" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1260" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1292" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_reduce_canonical::h</text>
+  <text x="492" y="1318" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1272" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1286" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1410" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1442" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_pow2k::radix</text>
+  <text x="46" y="1468" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1422" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1436" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1410" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1442" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_pow2k::a</text>
+  <text x="492" y="1468" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1422" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1436" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1560" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1592" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_pow2k::r</text>
+  <text x="46" y="1618" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1572" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1586" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1560" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1592" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::radix</text>
+  <text x="492" y="1618" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1572" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1586" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1710" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1742" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z</text>
+  <text x="46" y="1768" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1722" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1736" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1710" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1742" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z2</text>
+  <text x="492" y="1768" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1722" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1736" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="1860" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="1892" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z9</text>
+  <text x="46" y="1918" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="1872" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="1886" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="1860" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="1892" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z11</text>
+  <text x="492" y="1918" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="1872" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="1886" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2010" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2042" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_5_0</text>
+  <text x="46" y="2068" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2022" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2036" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2010" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2042" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_10_0</text>
+  <text x="492" y="2068" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2022" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2036" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2160" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2192" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_20_0</text>
+  <text x="46" y="2218" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2172" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2186" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2160" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2192" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_40_0</text>
+  <text x="492" y="2218" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2172" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2186" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2310" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2342" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_50_0</text>
+  <text x="46" y="2368" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2322" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2336" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2310" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2342" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_100_0</text>
+  <text x="492" y="2368" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2322" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2336" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2460" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2492" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_200_0</text>
+  <text x="46" y="2518" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2472" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2486" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2460" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2492" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_250_0</text>
+  <text x="492" y="2518" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2472" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2486" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2610" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2642" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_inv::z_255_21</text>
+  <text x="46" y="2668" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2622" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2636" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2610" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2642" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">is_one::radix</text>
+  <text x="492" y="2668" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2622" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2636" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2760" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2792" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">is_one::raw</text>
+  <text x="46" y="2818" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2772" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2786" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2760" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2792" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">is_one::c</text>
+  <text x="492" y="2818" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2772" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2786" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="2910" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="2942" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::r51</text>
+  <text x="46" y="2968" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="2922" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="2936" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="2910" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="2942" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::nine51</text>
+  <text x="492" y="2968" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="2922" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="2936" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="3060" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="3092" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::inv51</text>
+  <text x="46" y="3118" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="3072" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="3086" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="3060" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="3092" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::r2625</text>
+  <text x="492" y="3118" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="3072" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="3086" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="3210" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="3242" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::nine2625</text>
+  <text x="46" y="3268" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="3222" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="3236" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="3210" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="3242" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::inv2625</text>
+  <text x="492" y="3268" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="3222" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="3236" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="3360" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="3392" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::r42</text>
+  <text x="46" y="3418" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="3372" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="3386" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="3360" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="492" y="3392" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::nine42</text>
+  <text x="492" y="3418" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="774" y="3372" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="805" y="3386" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="32" y="3510" width="370" height="84" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <text x="46" y="3542" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">demo_multiarch_fe25519::inv42</text>
+  <text x="46" y="3568" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">grade=omega | (unique, many, global)</text>
+  <rect x="328" y="3522" width="62" height="20" rx="5" fill="#38bdf8"/>
+  <text x="359" y="3536" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">UNIQUE</text>
+  <rect x="478" y="3510" width="370" height="84" rx="10" fill="#1e293b" stroke="#a78bfa" stroke-width="2"/>
+  <text x="492" y="3542" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::region `r`</text>
+  <text x="492" y="3568" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">lexical region scope (local escape blocked)</text>
+  <rect x="774" y="3522" width="62" height="20" rx="5" fill="#a78bfa"/>
+  <text x="805" y="3536" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">REGION</text>
+  <rect x="32" y="3660" width="370" height="84" rx="10" fill="#1e293b" stroke="#6366f1" stroke-width="2"/>
+  <text x="46" y="3692" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">fe25519_mul::obs (1 probe/s)</text>
+  <text x="46" y="3718" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Grade-0 Obs_0 — erases to () before MIR</text>
+  <rect x="328" y="3672" width="62" height="20" rx="5" fill="#6366f1"/>
+  <text x="359" y="3686" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">OBS_0</text>
+  <rect x="478" y="3660" width="370" height="84" rx="10" fill="#0b1220" stroke="#64748b" stroke-width="2" stroke-dasharray="6 4"/>
+  <text x="492" y="3692" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">38 trivial SHARED binding(s) c…</text>
+  <text x="492" y="3718" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">radix_avx2_wasm32::i, radix_6x42::i, radix_offsets:…</text>
+  <rect x="750" y="3672" width="86" height="20" rx="5" fill="#64748b"/>
+  <text x="793" y="3686" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">SHARED x38</text>
+</svg>
+<details class="shared-toggle"><summary>Collapsed 38 trivial <code>SHARED</code> (aliased, many, global) binding(s) — click to inspect (49 resource-critical node(s) prominently expanded)</summary><ul>
+<li><code>radix_avx2_wasm32::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>radix_6x42::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>radix_offsets::k (grade=omega | (aliased, many, global))</code></li>
+<li><code>radix_offsets::acc (grade=omega | (aliased, many, global))</code></li>
+<li><code>radix_offsets::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>pow2_factor::exp (grade=omega | (aliased, many, global))</code></li>
+<li><code>pow2_factor::v (grade=omega | (aliased, many, global))</code></li>
+<li><code>pow2_factor::_i (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_carry_pass::k (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_carry_pass::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_carry_pass::sc (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_carry_pass::s0 (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::k (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::limb_count (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::j (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::prod (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::idx (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::align (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::scale (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::idx (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::align (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_mul::fold_scale (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::k (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::q (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::sc (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::carry (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_reduce_canonical::sc (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_pow2k::steps (grade=omega | (aliased, many, global))</code></li>
+<li><code>fe25519_pow2k::_i (grade=omega | (aliased, many, global))</code></li>
+<li><code>is_one::k (grade=omega | (aliased, many, global))</code></li>
+<li><code>is_one::ok (grade=omega | (aliased, many, global))</code></li>
+<li><code>is_one::i (grade=omega | (aliased, many, global))</code></li>
+<li><code>demo_multiarch_fe25519::ok51 (grade=omega | (aliased, many, global))</code></li>
+<li><code>demo_multiarch_fe25519::ok2625 (grade=omega | (aliased, many, global))</code></li>
+<li><code>demo_multiarch_fe25519::ok42 (grade=omega | (aliased, many, global))</code></li>
+</ul></details></section>
+    <section><h2>4. Lexical Effect &amp; Control-Flow Linearity Tree</h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 320" width="880" height="320" role="img" aria-label="Lexical Effects &amp; Control-Flow Linearity (F°_eff)">
+  <defs>
+    <marker id="arrow-effect" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="320" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="24" y="34" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">Lexical Effects &amp; Control-Flow Linearity (F°_eff)</text>
+  <rect x="32" y="60" width="370" height="84" rx="10" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+  <text x="46" y="92" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">Pure module (ζ = ∅)</text>
+  <text x="46" y="118" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Zero algebraic effects declared</text>
+  <rect x="328" y="72" width="62" height="20" rx="5" fill="#10b981"/>
+  <text x="359" y="86" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">PURE</text>
+</svg>
+</section>
+    <section><h2>5. Opt-In Verified Semantic Zoom (Prop_0)</h2><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 298" width="880" height="298" role="img" aria-label="Verified Semantic Zoom Lattice L0 to L3">
+  <defs>
+    <marker id="arrow-zoom" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="298" rx="12" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="24" y="34" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15" font-weight="700">Verified Semantic Zoom Lattice</text>
+  <rect x="40" y="168" width="800" height="56" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="2"/>
+  <rect x="54" y="180" width="119" height="32" rx="6" fill="#38bdf8"/>
+  <text x="113" y="201" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">fe25519_mul</text>
+  <text x="189" y="201" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">Concrete Implementation Layer</text>
+  <rect x="40" y="56" width="800" height="56" rx="10" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+  <rect x="54" y="68" width="146" height="32" rx="6" fill="#10b981"/>
+  <text x="127" y="89" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">Field25519Spec</text>
+  <text x="216" y="89" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">Refinement Abstraction / Specification Layer</text>
+  <line x1="120" y1="168" x2="120" y2="116" stroke="#38bdf8" stroke-width="2.5" marker-end="url(#arrow-zoom)"/>
+  <rect x="142" y="121" width="698" height="38" rx="6" fill="#0b1220" stroke="#38bdf8" stroke-width="1.2"/>
+  <rect x="152" y="129" width="256" height="22" rx="4" fill="#38bdf8"/>
+  <text x="280" y="144" text-anchor="middle" fill="#0f172a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">TS (TERMINATION-SENSITIVE)</text>
+  <text x="420" y="144" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">witness field_elem := (eval_radix(radix, acc) % P25519)</text>
+</svg>
+</section>
+    <section><h2>6. Checked Source</h2><pre>// Core-QME Cryptographic Example: Radix-Polymorphic Curve25519 (F_{2^255 - 19})
+// Demonstrates (`ADR-014`, `ADR-016`, `ADR-017`):
+// - ZERO hardcoded shifts (`&gt;&gt; 51`), ZERO hardcoded bitmasks (`0x7ffff_ffffffff`), ZERO target lock-in
+// - ONE mathematical implementation (`fe25519_mul`, `fe25519_sq`, `fe25519_inv`, `fe25519_reduce_canonical`)
+//   parameterized over a pure `comptime` `Radix` width descriptor and semantic `carry_split(x, width)`
+// - Runs identically across multiple real hardware radices:
+//     * `radix_x86_64_u64()`  = [51, 51, 51, 51, 51]                   (x86-64 scalar &amp; AVX-512 IFMA)
+//     * `radix_avx2_wasm32()` = [26, 25, 26, 25, 26, 25, 26, 25, 26, 25] (AVX2 u32x8, WASM32, ARM32)
+//     * `radix_6x42()`        = [43, 42, 43, 42, 43, 42]               (generic 6-limb alternating)
+// - Verified bit-for-bit across ALL radices + `batch&lt;4&gt;` SIMD + `4x64` saturated vs `curve25519-dalek`!
+
+spec Field25519Spec {
+  predicate valid_radix(radix: Seq&lt;Int&gt;) :=
+    radix.len() &gt; 0 &amp;&amp; sum_widths(radix) == 255
+      &amp;&amp; forall i: Nat. (i &lt; radix.len()) =&gt; (radix[i] &gt; 0);
+
+  predicate limb_bounded(radix: Seq&lt;Int&gt;, limbs: Seq&lt;Int&gt;) :=
+    limbs.len() == radix.len()
+      &amp;&amp; forall i: Nat. (i &lt; radix.len()) =&gt; (0 &lt;= limbs[i] &amp;&amp; limbs[i] &lt; pow2(radix[i] + 1));
+
+  op mul_mod_p(radix: Seq&lt;Int&gt;, a: Seq&lt;Int&gt;, b: Seq&lt;Int&gt;) -&gt; Seq&lt;Int&gt;
+    ensures valid_radix(radix) =&gt; (
+      limb_bounded(radix, res)
+      &amp;&amp; eval_radix(radix, res) % P25519 == (eval_radix(radix, a) * eval_radix(radix, b)) % P25519
+    );
+}
+
+// ============================================================================
+// 1. Pure `TS` `comptime` Radix Descriptors (Architecture Selection Lives Here)
+// ============================================================================
+
+comptime fn radix_x86_64_u64() -&gt; unique Array&lt;Int, 5&gt; {
+  return Array::fill(5, 51);
+}
+
+comptime fn radix_avx2_wasm32() -&gt; unique Array&lt;Int, 10&gt; {
+  let mut w: unique Array&lt;Int, 10&gt; = Array::fill(10, 25);
+  for i in 0..5 {
+    w = w.set_inplace(2 * i, 26);
+  }
+  return w;
+}
+
+comptime fn radix_6x42() -&gt; unique Array&lt;Int, 6&gt; {
+  let mut w: unique Array&lt;Int, 6&gt; = Array::fill(6, 42);
+  for i in 0..3 {
+    w = w.set_inplace(2 * i, 43);
+  }
+  return w;
+}
+
+comptime fn radix_offsets(radix: unique Array&lt;Int, k&gt;) -&gt; unique Array&lt;Int, k&gt; {
+  let k: Nat = radix.len();
+  let mut offs: unique Array&lt;Int, k&gt; = Array::fill(k, 0);
+  let mut acc: Int = 0;
+  for i in 0..k {
+    offs = offs.set_inplace(i, acc);
+    acc = acc + radix[i];
+  }
+  return offs;
+}
+
+comptime fn pow2_factor(exp: Nat) -&gt; Int {
+  let mut v: Int = 1;
+  for _i in 0..exp {
+    v = v * 2;
+  }
+  return v;
+}
+
+// ============================================================================
+// 2. Radix-Polymorphic Field Math (Written ONCE — Zero Hardcoded Shifts/Masks)
+// ============================================================================
+
+// One semantic carry pass across all `k` limbs using `carry_split(x, radix[i]) -&gt; (lo, carry)`.
+// Lowering decides whether `carry_split` compiles to bit-shifts, AVX-512 `vpmadd52`, or `adcx`/`adox`.
+fn fe25519_carry_pass(
+  radix: unique Array&lt;Int, k&gt;,
+  raw: unique Array&lt;Int, k&gt;,
+) -&gt; unique Array&lt;Int, k&gt; {
+  let k: Nat = radix.len();
+  let mut h: unique Array&lt;Int, k&gt; = raw;
+
+  for i in 0..k {
+    let sc: (Int, Int) = carry_split(h[i], radix[i]);
+    h = h.set_inplace(i, sc.0);
+    if i + 1 &lt; k {
+      h = h.set_inplace(i + 1, h[i + 1] + sc.1);
+    } else {
+      // Top carry has weight 2^255 == 19 (mod 2^255 - 19)
+      h = h.set_inplace(0, h[0] + sc.1 * 19);
+    }
+  }
+
+  // Final micro-carry out of limb 0 into limb 1 guarantees every limb &lt; 2^(radix[i] + 1)
+  let s0: (Int, Int) = carry_split(h[0], radix[0]);
+  h = h.set_inplace(0, s0.0);
+  h = h.set_inplace(1, h[1] + s0.1);
+  return h;
+}
+
+// Radix-polymorphic multiplication modulo (2^255 - 19).
+// Automatically derives:
+//   - factor 1 &amp; wrap 19 on uniform [51; 5] (x86-64 u64 / AVX-512 IFMA)
+//   - odd*odd factor 2 &amp; wrap 19/38 on alternating [26, 25, ...] (AVX2 / WASM32 / ARM32)
+//   - odd*odd factor 2 &amp; wrap 19/38 on alternating [43, 42, ...] (6-limb generic)
+fn fe25519_mul(
+  radix: unique Array&lt;Int, k&gt;,
+  a: unique Array&lt;Int, k&gt;,
+  b: unique Array&lt;Int, k&gt;,
+) -&gt; unique Array&lt;Int, k&gt; {
+  let k: Nat = radix.len();
+  let offsets: unique Array&lt;Int, k&gt; = radix_offsets(radix);
+  let mut acc: unique Array&lt;Int, k&gt; = Array::fill(k, 0);
+
+  let limb_count: Int = region r {
+    let va: local Array&lt;Int, k&gt; = a.borrow(r);
+    va.len()
+  };
+  obs { #probe(limb_count, offsets); }
+
+  for i in 0..k {
+    for j in 0..k {
+      let prod: Int = a[i] * b[j];
+      if i + j &lt; k {
+        let idx: Nat = i + j;
+        let align: Nat = (offsets[i] + offsets[j]) - offsets[idx];
+        let scale: Int = pow2_factor(align);
+        acc = acc.set_inplace(idx, acc[idx] + prod * scale);
+      } else {
+        let idx: Nat = i + j - k;
+        let align: Nat = (offsets[i] + offsets[j] - 255) - offsets[idx];
+        let fold_scale: Int = 19 * pow2_factor(align);
+        acc = acc.set_inplace(idx, acc[idx] + prod * fold_scale);
+      }
+    }
+  }
+
+  return fe25519_carry_pass(radix, acc);
+}
+
+// Radix-polymorphic squaring (same algebraic semantics, zero hardcoded limb counts).
+fn fe25519_sq(radix: unique Array&lt;Int, k&gt;, a: unique Array&lt;Int, k&gt;) -&gt; unique Array&lt;Int, k&gt; {
+  return fe25519_mul(radix, a, Array::clone(a));
+}
+
+// Radix-polymorphic canonical constant-time reduction into [0, 2^255 - 19).
+fn fe25519_reduce_canonical(
+  radix: unique Array&lt;Int, k&gt;,
+  raw: unique Array&lt;Int, k&gt;,
+) -&gt; unique Array&lt;Int, k&gt; {
+  let k: Nat = radix.len();
+  let mut h: unique Array&lt;Int, k&gt; = fe25519_carry_pass(radix, raw);
+
+  // Test h &gt;= 2^255 - 19 by propagating +19 through `carry_split` across all `k` limbs.
+  let mut q: Int = 19;
+  for i in 0..k {
+    let sc: (Int, Int) = carry_split(h[i] + q, radix[i]);
+    q = sc.1;
+  }
+
+  // Conditionally add 19*q and drop the overflow bit out of the top limb (subtracting q * 2^255).
+  let mut carry: Int = 19 * q;
+  for i in 0..k {
+    let sc: (Int, Int) = carry_split(h[i] + carry, radix[i]);
+    h = h.set_inplace(i, sc.0);
+    carry = sc.1;
+  }
+  return h;
+}
+
+fn fe25519_pow2k(
+  radix: unique Array&lt;Int, k&gt;,
+  a: unique Array&lt;Int, k&gt;,
+  steps: Nat,
+) -&gt; unique Array&lt;Int, k&gt; {
+  let mut r: unique Array&lt;Int, k&gt; = a;
+  for _i in 0..steps {
+    r = fe25519_sq(radix, r);
+  }
+  return r;
+}
+
+// Radix-polymorphic Fermat inversion: z^(2^255 - 21) mod (2^255 - 19).
+fn fe25519_inv(radix: unique Array&lt;Int, k&gt;, z: unique Array&lt;Int, k&gt;) -&gt; unique Array&lt;Int, k&gt; {
+  let z2: unique Array&lt;Int, k&gt; = fe25519_sq(radix, z);
+  let z9: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z2, 2), z);
+  let z11: unique Array&lt;Int, k&gt; = fe25519_mul(radix, z9, z2);
+  let z_5_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_sq(radix, z11), z9);
+  let z_10_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_5_0, 5), z_5_0);
+  let z_20_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_10_0, 10), z_10_0);
+  let z_40_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_20_0, 20), z_20_0);
+  let z_50_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_40_0, 10), z_10_0);
+  let z_100_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_50_0, 50), z_50_0);
+  let z_200_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_100_0, 100), z_100_0);
+  let z_250_0: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_200_0, 50), z_50_0);
+  let z_255_21: unique Array&lt;Int, k&gt; = fe25519_mul(radix, fe25519_pow2k(radix, z_250_0, 5), z11);
+  return fe25519_reduce_canonical(radix, z_255_21);
+}
+
+// Helper: checks canonical representation equals 1 for ANY radix.
+fn is_one(radix: unique Array&lt;Int, k&gt;, raw: unique Array&lt;Int, k&gt;) -&gt; Bool {
+  let c: unique Array&lt;Int, k&gt; = fe25519_reduce_canonical(radix, raw);
+  let k: Nat = radix.len();
+  let mut ok: Bool = c[0] == 1;
+  for i in 1..k {
+    if c[i] != 0 {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+// Live-evaluable zero-arg demo: verifies 9 * 9^-1 == 1 across ALL 3 radices using ONE math implementation!
+fn demo_multiarch_fe25519() -&gt; (Bool, Bool, Bool) {
+  let r51: unique Array&lt;Int, 5&gt; = radix_x86_64_u64();
+  let mut nine51: unique Array&lt;Int, 5&gt; = Array::fill(5, 0);
+  nine51 = nine51.set_inplace(0, 9);
+  let inv51: unique Array&lt;Int, 5&gt; = fe25519_inv(r51, nine51);
+  let ok51: Bool = is_one(r51, fe25519_mul(r51, nine51, inv51));
+
+  let r2625: unique Array&lt;Int, 10&gt; = radix_avx2_wasm32();
+  let mut nine2625: unique Array&lt;Int, 10&gt; = Array::fill(10, 0);
+  nine2625 = nine2625.set_inplace(0, 9);
+  let inv2625: unique Array&lt;Int, 10&gt; = fe25519_inv(r2625, nine2625);
+  let ok2625: Bool = is_one(r2625, fe25519_mul(r2625, nine2625, inv2625));
+
+  let r42: unique Array&lt;Int, 6&gt; = radix_6x42();
+  let mut nine42: unique Array&lt;Int, 6&gt; = Array::fill(6, 0);
+  nine42 = nine42.set_inplace(0, 9);
+  let inv42: unique Array&lt;Int, 6&gt; = fe25519_inv(r42, nine42);
+  let ok42: Bool = is_one(r42, fe25519_mul(r42, nine42, inv42));
+
+  return (ok51, ok2625, ok42);
+}
+
+// ONE vertical zoom edge proves algebraic correctness for ANY valid Radix summing to 255!
+// Architecture-specific lowering (`u64 5x51`, `AVX2 10x25.5 x4`, `IFMA 5x51 x4`, `4x64 ADX`)
+// inherits this proof without duplicating the mathematical specification.
+zoom Fe25519RadixPolymorphic : fe25519_mul &lt;=[TS] Field25519Spec {
+  sequential_bounded: true;
+  invariant valid_radix(radix) &amp;&amp; eval_radix(radix, acc) % P25519 == (eval_radix(radix, a) * eval_radix(radix, b)) % P25519;
+  witness field_elem := eval_radix(radix, acc) % P25519;
+  collapse mode acc: unique -&gt; pure;
+}
+</pre></section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,734 @@
+// Core-QME M3 Flagship Case Study: 4-Layer Colorless-Async Bounded FIFO Channel
+// Zoom Refinement Chain: `L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3` (`specs/async_channel_l3.md`)
+//
+// Demonstrates:
+//   - L0 Concrete Ring-Buffer Channel (`struct ChannelL0`, `enum SendResult`, `enum RecvResult`,
+//     `enum FiberAction`, Perceus `unique` in-place `buf[slot] = v;`, wrap-around indexing,
+//     non-losing closed rejection `SendResult::Closed(v)`, exact FIFO drain on `close_rx` per ADR-013,
+//     Tier-1 `qme-smt` (`oxiz` + Farkas kernel) discharged linear invariants, Grade-0 `obs { #probe(...); }`,
+//     and a runnable cooperative 2-fiber producer-consumer scheduler driver).
+//   - L1/L2 Colorless-Async Modal Layer (`effect Yield : LinearOneShot`, `effect Cancel : AbortiveOneShot`,
+//     nested per-binding lexical `defer` on `1 once unique Sender` & `1 once unique Receiver`,
+//     context-local `provide y : Cap<Yield>`).
+//   - L3 Concise Pure Functional Specification (`AsyncChannelL3`, <= 20 code lines).
+//   - Verified Semantic Zoom Chain (`ChannelL0ToL1 <=[TS]`, `ChannelL1ToL2 <=[LIVE]`,
+//     `ChannelL2ToL3 <=[LIVE]`, composite `AsyncChannelFullChain <=[LIVE]` via `ts_lifts_under_live`).
+
+// === LAYER L0 START ===
+struct ChannelL0 {
+  buf: Array<Int, cap>,
+  head: Nat,
+  tail: Nat,
+  count: Nat,
+  cap: Nat,
+  closed: Bool,
+  send_waiters: Nat,
+  recv_waiters: Nat,
+  total_sent: Nat,
+  total_recvd: Nat,
+}
+
+struct ChannelStats {
+  count: Nat,
+  cap: Nat,
+  closed: Bool,
+  send_waiters: Nat,
+  recv_waiters: Nat,
+  total_sent: Nat,
+  total_recvd: Nat,
+}
+
+enum SendResult {
+  Ok,
+  Full(Int),
+  Closed(Int),
+}
+
+enum RecvResult {
+  Some(Int),
+  Empty,
+  None,
+}
+
+enum FiberAction {
+  Sent(Int),
+  Recvd(Int),
+  ParkedSender(Int),
+  ParkedReceiver,
+  ClosedSend(Int),
+  Eof,
+}
+
+fn channel_l0_normalize_cap(cap: Nat) -> Nat {
+  if cap > 0 {
+    let valid_cap: Nat = cap;
+    proof {
+      assert valid_cap >= 1;
+    }
+    return valid_cap;
+  }
+  let fallback: Nat = 1;
+  proof {
+    assert fallback >= 1 && fallback == 1;
+  }
+  return fallback;
+}
+
+fn channel_l0_next_slot(idx: Nat, cap: Nat) -> Nat {
+  if cap > 0 {
+    if idx < cap {
+      let step: Nat = idx + 1;
+      proof {
+        assert step >= 1 && step <= cap;
+      }
+      if step == cap {
+        return 0;
+      }
+      return step;
+    }
+    let wrapped: { i: Nat | i < cap } = (idx + 1) % cap;
+    return wrapped;
+  }
+  return 0;
+}
+
+fn channel_l0_new(cap: Nat) -> unique ChannelL0 {
+  let safe_cap: Nat = channel_l0_normalize_cap(cap);
+  let buf: unique Array<Int, cap> = Array::fill(safe_cap, 0);
+  let init_count: Nat = 0;
+  if safe_cap > 0 {
+    proof {
+      assert init_count == 0 && init_count <= safe_cap && safe_cap >= 1;
+    }
+  }
+  obs { #probe(safe_cap, init_count); }
+  return ChannelL0 {
+    buf: buf,
+    head: 0,
+    tail: 0,
+    count: init_count,
+    cap: safe_cap,
+    closed: false,
+    send_waiters: 0,
+    recv_waiters: 0,
+    total_sent: 0,
+    total_recvd: 0,
+  };
+}
+
+fn channel_l0_is_full(ch: ChannelL0) -> Bool {
+  return ch.count >= ch.cap;
+}
+
+fn channel_l0_is_empty(ch: ChannelL0) -> Bool {
+  return ch.count == 0;
+}
+
+fn channel_l0_available_space(ch: ChannelL0) -> Nat {
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  if count <= cap {
+    let avail: Nat = cap - count;
+    proof {
+      assert avail >= 0 && avail <= cap && avail + count == cap;
+    }
+    return avail;
+  }
+  return 0;
+}
+
+fn channel_l0_stats(ch: ChannelL0) -> ChannelStats {
+  return ChannelStats {
+    count: ch.count,
+    cap: ch.cap,
+    closed: ch.closed,
+    send_waiters: ch.send_waiters,
+    recv_waiters: ch.recv_waiters,
+    total_sent: ch.total_sent,
+    total_recvd: ch.total_recvd,
+  };
+}
+
+fn channel_l0_peek_head(ch: ChannelL0) -> RecvResult {
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  let head: Nat = ch.head;
+  let closed: Bool = ch.closed;
+  if count > 0 && cap > 0 {
+    let slot: { i: Nat | i < cap } = head % cap;
+    let val: Int = ch.buf[slot];
+    obs { #probe(slot, val, count); }
+    return RecvResult::Some(val);
+  }
+  if closed {
+    return RecvResult::None;
+  }
+  return RecvResult::Empty;
+}
+
+fn channel_l0_send(ch: unique ChannelL0, v: Int) -> (unique ChannelL0, SendResult) {
+  let head: Nat = ch.head;
+  let tail: Nat = ch.tail;
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  let closed: Bool = ch.closed;
+  let send_waiters: Nat = ch.send_waiters;
+  let recv_waiters: Nat = ch.recv_waiters;
+  let total_sent: Nat = ch.total_sent;
+  let total_recvd: Nat = ch.total_recvd;
+  let mut buf: unique Array<Int, cap> = ch.buf;
+
+  if closed {
+    obs { #probe(count, cap, v); }
+    let kept: unique ChannelL0 = ChannelL0 {
+      buf: buf,
+      head: head,
+      tail: tail,
+      count: count,
+      cap: cap,
+      closed: true,
+      send_waiters: send_waiters,
+      recv_waiters: recv_waiters,
+      total_sent: total_sent,
+      total_recvd: total_recvd,
+    };
+    return (kept, SendResult::Closed(v));
+  }
+
+  if count < cap && cap > 0 {
+    let slot: { i: Nat | i < cap } = tail % cap;
+    let next_tail: { i: Nat | i < cap } = (tail + 1) % cap;
+    let next_count: Nat = count + 1;
+    let next_sent: Nat = total_sent + 1;
+    let mut next_sw: Nat = 0;
+    if send_waiters > 0 {
+      next_sw = send_waiters - 1;
+    }
+    let mut next_rw: Nat = 0;
+    if recv_waiters > 0 {
+      next_rw = recv_waiters - 1;
+    }
+
+    proof {
+      assert next_count <= cap && next_count >= 1 && next_count == count + 1;
+      assert next_sent == total_sent + 1 && next_sent >= 1;
+    }
+
+    buf[slot] = v;
+    obs { #probe(slot, next_tail, next_count, v); }
+
+    let updated: unique ChannelL0 = ChannelL0 {
+      buf: buf,
+      head: head,
+      tail: next_tail,
+      count: next_count,
+      cap: cap,
+      closed: false,
+      send_waiters: next_sw,
+      recv_waiters: next_rw,
+      total_sent: next_sent,
+      total_recvd: total_recvd,
+    };
+    return (updated, SendResult::Ok);
+  }
+
+  let next_sw: Nat = send_waiters + 1;
+  proof {
+    assert next_sw > send_waiters && next_sw >= 1;
+  }
+  obs { #probe(count, cap, next_sw); }
+  let parked: unique ChannelL0 = ChannelL0 {
+    buf: buf,
+    head: head,
+    tail: tail,
+    count: count,
+    cap: cap,
+    closed: false,
+    send_waiters: next_sw,
+    recv_waiters: recv_waiters,
+    total_sent: total_sent,
+    total_recvd: total_recvd,
+  };
+  return (parked, SendResult::Full(v));
+}
+
+fn channel_l0_recv(ch: unique ChannelL0) -> (unique ChannelL0, RecvResult) {
+  let head: Nat = ch.head;
+  let tail: Nat = ch.tail;
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  let closed: Bool = ch.closed;
+  let send_waiters: Nat = ch.send_waiters;
+  let recv_waiters: Nat = ch.recv_waiters;
+  let total_sent: Nat = ch.total_sent;
+  let total_recvd: Nat = ch.total_recvd;
+  let mut buf: unique Array<Int, cap> = ch.buf;
+
+  if count > 0 && cap > 0 {
+    let slot: { i: Nat | i < cap } = head % cap;
+    let val: Int = region r {
+      let view: local Array<Int, cap> = buf.borrow(r);
+      view.get(slot)
+    };
+    buf[slot] = 0;
+
+    let next_head: { i: Nat | i < cap } = (head + 1) % cap;
+    let next_count: Nat = count - 1;
+    let next_recvd: Nat = total_recvd + 1;
+    let mut next_sw: Nat = 0;
+    if send_waiters > 0 {
+      next_sw = send_waiters - 1;
+    }
+
+    proof {
+      assert next_count >= 0 && next_count < count && next_count + 1 == count;
+      assert next_recvd == total_recvd + 1 && next_recvd >= 1;
+    }
+    obs { #probe(slot, next_head, next_count, val); }
+
+    let updated: unique ChannelL0 = ChannelL0 {
+      buf: buf,
+      head: next_head,
+      tail: tail,
+      count: next_count,
+      cap: cap,
+      closed: closed,
+      send_waiters: next_sw,
+      recv_waiters: recv_waiters,
+      total_sent: total_sent,
+      total_recvd: next_recvd,
+    };
+    return (updated, RecvResult::Some(val));
+  }
+
+  if closed {
+    obs { #probe(head, count); }
+    let done_ch: unique ChannelL0 = ChannelL0 {
+      buf: buf,
+      head: head,
+      tail: tail,
+      count: 0,
+      cap: cap,
+      closed: true,
+      send_waiters: 0,
+      recv_waiters: 0,
+      total_sent: total_sent,
+      total_recvd: total_recvd,
+    };
+    return (done_ch, RecvResult::None);
+  }
+
+  let next_rw: Nat = recv_waiters + 1;
+  proof {
+    assert next_rw > recv_waiters && next_rw >= 1;
+  }
+  obs { #probe(head, next_rw); }
+  let waiting_ch: unique ChannelL0 = ChannelL0 {
+    buf: buf,
+    head: head,
+    tail: tail,
+    count: count,
+    cap: cap,
+    closed: false,
+    send_waiters: send_waiters,
+    recv_waiters: next_rw,
+    total_sent: total_sent,
+    total_recvd: total_recvd,
+  };
+  return (waiting_ch, RecvResult::Empty);
+}
+
+fn channel_l0_close_tx(ch: unique ChannelL0) -> unique ChannelL0 {
+  let head: Nat = ch.head;
+  let tail: Nat = ch.tail;
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  let send_waiters: Nat = ch.send_waiters;
+  let total_sent: Nat = ch.total_sent;
+  let total_recvd: Nat = ch.total_recvd;
+  let buf: unique Array<Int, cap> = ch.buf;
+
+  if count <= cap {
+    proof {
+      assert count >= 0 && count <= cap;
+    }
+  }
+  obs { #probe(head, tail, count); }
+
+  return ChannelL0 {
+    buf: buf,
+    head: head,
+    tail: tail,
+    count: count,
+    cap: cap,
+    closed: true,
+    send_waiters: send_waiters,
+    recv_waiters: 0,
+    total_sent: total_sent,
+    total_recvd: total_recvd,
+  };
+}
+
+fn channel_l0_close_rx(ch: unique ChannelL0) -> (unique ChannelL0, unique Array<Int, cap>, Nat) {
+  let head: Nat = ch.head;
+  let count: Nat = ch.count;
+  let cap: Nat = ch.cap;
+  let total_sent: Nat = ch.total_sent;
+  let total_recvd: Nat = ch.total_recvd;
+  let mut buf: unique Array<Int, cap> = ch.buf;
+  let safe_cap: Nat = channel_l0_normalize_cap(cap);
+  let mut drained: unique Array<Int, cap> = Array::fill(safe_cap, 0);
+
+  let mut drained_count: Nat = 0;
+  if cap > 0 && count <= cap {
+    for i in 0..count {
+      let slot: { k: Nat | k < cap } = (head + i) % cap;
+      let item: Int = region r {
+        let view: local Array<Int, cap> = buf.borrow(r);
+        view.get(slot)
+      };
+      drained[i] = item;
+      buf[slot] = 0;
+      drained_count = drained_count + 1;
+      obs { #probe(i, slot, item); }
+    }
+    proof {
+      assert count >= 0 && count <= cap;
+    }
+  }
+
+  let closed_ch: unique ChannelL0 = ChannelL0 {
+    buf: buf,
+    head: 0,
+    tail: 0,
+    count: 0,
+    cap: safe_cap,
+    closed: true,
+    send_waiters: 0,
+    recv_waiters: 0,
+    total_sent: total_sent,
+    total_recvd: total_recvd,
+  };
+  return (closed_ch, drained, drained_count);
+}
+
+fn channel_l0_producer_step(ch: unique ChannelL0, payload: Int) -> (unique ChannelL0, FiberAction) {
+  let (next_ch, res): (unique ChannelL0, SendResult) = channel_l0_send(ch, payload);
+  let action: FiberAction = match res {
+    SendResult::Ok => FiberAction::Sent(payload),
+    SendResult::Full(v) => FiberAction::ParkedSender(v),
+    SendResult::Closed(v) => FiberAction::ClosedSend(v),
+  };
+  return (next_ch, action);
+}
+
+fn channel_l0_consumer_step(ch: unique ChannelL0) -> (unique ChannelL0, FiberAction) {
+  let (next_ch, res): (unique ChannelL0, RecvResult) = channel_l0_recv(ch);
+  let action: FiberAction = match res {
+    RecvResult::Some(v) => FiberAction::Recvd(v),
+    RecvResult::Empty => FiberAction::ParkedReceiver,
+    RecvResult::None => FiberAction::Eof,
+  };
+  return (next_ch, action);
+}
+
+fn channel_l0_encode_item(idx: Nat) -> Int {
+  return (idx + 1) * 10 + (idx % 7);
+}
+
+fn channel_l0_run_batch(cap: Nat, n_items: Nat) -> (Int, Int, Bool) {
+  let safe_cap: Nat = channel_l0_normalize_cap(cap);
+  let mut ch: unique ChannelL0 = channel_l0_new(safe_cap);
+  let mut prod_idx: Nat = 0;
+  let mut cons_idx: Nat = 0;
+  let mut sent_sum: Int = 0;
+  let mut recv_sum: Int = 0;
+  let mut tx_closed: Bool = false;
+  let mut eof_seen: Bool = false;
+  let mut fifo_ok: Bool = true;
+  let mut turn: Nat = 0;
+  let max_steps: Nat = n_items * 6 + safe_cap * 4 + 16;
+
+  for step in 0..max_steps {
+    if !eof_seen {
+      if turn == 0 {
+        if prod_idx < n_items {
+          let payload: Int = channel_l0_encode_item(prod_idx);
+          let (ch1, act): (unique ChannelL0, FiberAction) = channel_l0_producer_step(ch, payload);
+          ch = ch1;
+          let progressed: Bool = match act {
+            FiberAction::Sent(v) => v == payload,
+            FiberAction::ParkedSender(v) => {
+              if v != payload {
+                fifo_ok = false;
+              }
+              false
+            }
+            FiberAction::ClosedSend(_) => {
+              fifo_ok = false;
+              false
+            }
+            _ => false,
+          };
+          if progressed {
+            sent_sum = sent_sum + payload;
+            prod_idx = prod_idx + 1;
+          }
+        } else {
+          if !tx_closed {
+            ch = channel_l0_close_tx(ch);
+            tx_closed = true;
+          }
+        }
+        turn = 1;
+      } else {
+        let (ch2, act2): (unique ChannelL0, FiberAction) = channel_l0_consumer_step(ch);
+        ch = ch2;
+        let mut got_item: Bool = false;
+        let mut got_val: Int = 0;
+        let mut saw_eof: Bool = false;
+        let tag: Int = match act2 {
+          FiberAction::Recvd(v) => {
+            got_val = v;
+            got_item = true;
+            1
+          }
+          FiberAction::ParkedReceiver => 0,
+          FiberAction::Eof => {
+            saw_eof = true;
+            2
+          }
+          _ => -1,
+        };
+        if got_item {
+          let expected: Int = channel_l0_encode_item(cons_idx);
+          if got_val != expected {
+            fifo_ok = false;
+          }
+          recv_sum = recv_sum + got_val;
+          cons_idx = cons_idx + 1;
+        }
+        if saw_eof {
+          eof_seen = true;
+        }
+        if tag < 0 {
+          fifo_ok = false;
+        }
+        turn = 0;
+      }
+      obs { #probe(step, prod_idx, cons_idx); }
+    }
+  }
+
+  let st: ChannelStats = channel_l0_stats(ch);
+  let all_ok: Bool = fifo_ok
+    && eof_seen
+    && tx_closed
+    && prod_idx == n_items
+    && cons_idx == n_items
+    && sent_sum == recv_sum
+    && st.count == 0
+    && st.closed
+    && st.total_sent == n_items
+    && st.total_recvd == n_items;
+  return (sent_sum, recv_sum, all_ok);
+}
+
+fn channel_l0_test_close_semantics(cap: Nat) -> Bool {
+  let safe_cap: Nat = channel_l0_normalize_cap(cap);
+  let mut ch: unique ChannelL0 = channel_l0_new(safe_cap);
+  let mut ok: Bool = true;
+
+  let (ch1, r1): (unique ChannelL0, SendResult) = channel_l0_send(ch, 101);
+  let (ch2, r2): (unique ChannelL0, SendResult) = channel_l0_send(ch1, 202);
+  let (ch3, r3): (unique ChannelL0, SendResult) = channel_l0_send(ch2, 303);
+  ch = ch3;
+  let push_ok: Bool = match (r1, r2, r3) {
+    (SendResult::Ok, SendResult::Ok, SendResult::Ok) => true,
+    _ => false,
+  };
+  if !push_ok {
+    ok = false;
+  }
+  let peek0: RecvResult = channel_l0_peek_head(ch);
+  let peek0_ok: Bool = match peek0 {
+    RecvResult::Some(v) => v == 101,
+    _ => false,
+  };
+  if !peek0_ok || channel_l0_available_space(ch) != safe_cap - 3 {
+    ok = false;
+  }
+  if channel_l0_next_slot(safe_cap - 1, safe_cap) != 0 {
+    ok = false;
+  }
+
+  // Pop one item to advance head, then push two more so tail wraps around!
+  let (ch4, p1): (unique ChannelL0, RecvResult) = channel_l0_recv(ch);
+  ch = ch4;
+  let p1_ok: Bool = match p1 {
+    RecvResult::Some(v) => v == 101,
+    _ => false,
+  };
+  if !p1_ok {
+    ok = false;
+  }
+
+  let (ch5, r4): (unique ChannelL0, SendResult) = channel_l0_send(ch, 404);
+  let (ch6, r5): (unique ChannelL0, SendResult) = channel_l0_send(ch5, 505);
+  ch = ch6;
+  let wrap_ok: Bool = match (r4, r5) {
+    (SendResult::Ok, SendResult::Ok) => true,
+    _ => false,
+  };
+  if !wrap_ok || !channel_l0_is_full(ch) {
+    ok = false;
+  }
+
+  // Close sender: subsequent send MUST reject with Closed(999) without losing payload!
+  ch = channel_l0_close_tx(ch);
+  let (ch7, rej): (unique ChannelL0, SendResult) = channel_l0_send(ch, 999);
+  ch = ch7;
+  let rej_ok: Bool = match rej {
+    SendResult::Closed(v) => v == 999,
+    _ => false,
+  };
+  if !rej_ok {
+    ok = false;
+  }
+
+  // Drain one item via recv after close_tx (must yield 202), then close_rx must drain [303, 404, 505] in exact FIFO order!
+  let (ch8, p2): (unique ChannelL0, RecvResult) = channel_l0_recv(ch);
+  ch = ch8;
+  let p2_ok: Bool = match p2 {
+    RecvResult::Some(v) => v == 202,
+    _ => false,
+  };
+  if !p2_ok {
+    ok = false;
+  }
+
+  let (ch9, drained, dlen): (unique ChannelL0, unique Array<Int, cap>, Nat) = channel_l0_close_rx(ch);
+  let st_final: ChannelStats = channel_l0_stats(ch9);
+  let drain_ok: Bool = dlen == 3
+    && drained[0] == 303
+    && drained[1] == 404
+    && drained[2] == 505
+    && st_final.count == 0
+    && st_final.closed;
+  if !drain_ok {
+    ok = false;
+  }
+
+  // Post-close_rx send must return Closed(777) and recv must return None.
+  let (ch10, rej2): (unique ChannelL0, SendResult) = channel_l0_send(ch9, 777);
+  let (ch11, eof): (unique ChannelL0, RecvResult) = channel_l0_recv(ch10);
+  let post_ok: Bool = match (rej2, eof) {
+    (SendResult::Closed(v), RecvResult::None) => v == 777 && channel_l0_is_empty(ch11),
+    _ => false,
+  };
+  return ok && post_ok;
+}
+
+fn demo_async_channel_l3() -> (Bool, Bool, Bool) {
+  let (s1, r1, ok1): (Int, Int, Bool) = channel_l0_run_batch(4, 24);
+  let (s2, r2, ok2): (Int, Int, Bool) = channel_l0_run_batch(1, 10);
+  let ok3: Bool = channel_l0_test_close_semantics(4);
+  obs { #probe(s1, r1, s2, r2, ok3); }
+  return (ok1 && s1 == r1, ok2 && s2 == r2, ok3);
+}
+// === LAYER L0 END ===
+
+// === LAYERS L1 & L2: COLORLESS-ASYNC MODAL & LINEAR HANDLE LAYER ===
+effect Yield  : LinearOneShot   { op yield() -> () }
+effect Cancel : AbortiveOneShot { op abort(code: Int) -> () }
+
+extern fn close_tx_handle(tx: 1 once unique Sender) -> ();
+extern fn close_rx_handle(rx: 1 once unique Receiver) -> ();
+extern fn park_until_ready(waiters: Nat) -> Bool;
+extern fn channel_is_cancelled() -> Bool;
+extern fn to_seq(buf: Array<Int, cap>, head: Nat, count: Nat, cap: Nat) -> Seq<Int>;
+extern fn lion_fair_channel_trace(completed: Bool, closed: Bool) -> Bool;
+
+fn channel_l1_owned_step(ch: unique ChannelL0, v: Int) -> (unique ChannelL0, SendResult) {
+  let ready: Bool = park_until_ready(ch.send_waiters);
+  obs { #probe(ready, v); }
+  return channel_l0_send(ch, v);
+}
+
+fn channel_l2_async_session(
+  tx: 1 once unique Sender,
+  rx: 1 once unique Receiver,
+  ch: unique ChannelL0,
+  v: Int,
+  c: Cap<Cancel>,
+) -> Bool ! Cancel {
+  let mut completed: Bool = false;
+  provide y : Cap<Yield> {
+    defer tx => close_tx_handle(tx) {
+      defer rx => close_rx_handle(rx) {
+        let (ch1, sr): (unique ChannelL0, SendResult) = channel_l1_owned_step(ch, v);
+        let _ = perform y.yield();
+        if channel_is_cancelled() {
+          let _ = perform c.abort(1);
+        }
+        let (ch2, rr): (unique ChannelL0, RecvResult) = channel_l0_recv(ch1);
+        let (ch3, _drained, _drained_n): (unique ChannelL0, unique Array<Int, cap>, Nat) =
+          channel_l0_close_rx(ch2);
+        obs { #probe(v); }
+        completed = match (sr, rr) {
+          (SendResult::Ok, RecvResult::Some(got)) => got == v && ch3.closed,
+          _ => ch3.closed,
+        };
+      }
+    }
+  };
+  close_tx_handle(tx);
+  close_rx_handle(rx);
+  return completed;
+}
+
+// === LAYER L3 START ===
+spec AsyncChannelL3 {
+  invariant capacity_bound && cap > 0 && buf.len() <= cap && fair_log_fulfilled;
+  op send(tx: 1 once unique Sender, v: Int) -> (1 once unique Sender, SendResult)
+    ensures (old(closed) => (buf == old(buf) && closed))
+         && (!old(closed) => (old(buf.len()) < cap && buf == old(buf).push_back(v)));
+  op recv(rx: 1 once unique Receiver) -> (1 once unique Receiver, RecvResult)
+    ensures (old(buf.len()) > 0 => (buf == old(buf).tail()))
+         && (old(buf.len()) == 0 => (old(closed) && buf == Seq::empty()));
+  op close_tx(tx: 1 once unique Sender) -> ()
+    ensures closed == true && buf == old(buf);
+  op close_rx(rx: 1 once unique Receiver) -> Seq<Int>
+    ensures closed == true && buf == Seq::empty() && res == old(buf);
+}
+// === LAYER L3 END ===
+
+// === VERIFIED SEMANTIC ZOOM CHAIN: L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3 ===
+zoom ChannelL0ToL1 : channel_l0_send <=[TS] channel_l1_owned_step {
+  sequential_bounded: true;
+  invariant cap > 0 && count <= cap && head < cap && tail < cap;
+  witness slot_idx := (tail + 1) % cap;
+  witness ring_seq := to_seq(buf, head, count, cap);
+  collapse mode ch: unique -> pure;
+}
+
+zoom ChannelL1ToL2 : channel_l1_owned_step <=[LIVE] channel_l2_async_session {
+  invariant ch.cap > 0 && ch.count <= ch.cap && ready == park_until_ready(ch.send_waiters);
+  witness buf_seq := to_seq(ch.buf, ch.head, ch.count, ch.cap);
+  collapse mode ch: unique -> pure;
+}
+
+zoom ChannelL2ToL3 : channel_l2_async_session <=[LIVE] AsyncChannelL3 {
+  invariant cap > 0 && buf.len() <= cap && fair_log_fulfilled && (completed => capacity_bound);
+  witness ghost_log := lion_fair_channel_trace(completed, closed);
+  collapse mode tx: once unique -> pure via lexical_defer;
+  collapse mode rx: once unique -> pure via lexical_defer;
+  collapse mode ch: unique -> pure;
+  collapse effect Yield via context_local;
+  preserve effect Cancel;
+}
+
+zoom_chain AsyncChannelFullChain <=[LIVE] {
+  edges: [ChannelL0ToL1, ChannelL1ToL2, ChannelL2ToL3];
+  allow_ts_lift: true;
+}

@@ -73,8 +73,12 @@ jobs:
           cargo test --release -p qme-core --test boxless_trees_oracle -- --nocapture
           cargo test --release -p qme-core --test m2_lang_features -- --nocapture
           cargo test --release -p qme-core --test m25_credibility_fixes -- --nocapture
+          cargo test --release -p qme-core --test m3_channel_oracle -- --nocapture
           cargo test --release -p qme-core --test tree_perf_bench -- --nocapture
           cargo test --release -p qme-core --test native_codegen_bench -- --nocapture
+      - name: Run Gate 3 Systems, Incremental Salsa & Semantic Zoom Benchmarks
+        run: |
+          cargo run --release -p qme-harness -- gate3
 
   gate2-lean-doppio:
     name: Gate 2 Lean 4 v4.37.0 + Comparator + Pinned Doppio

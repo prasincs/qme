@@ -54,3 +54,31 @@ verifies every theorem depends strictly on a subset of `{propext, Quot.sound, Cl
 #print axioms CoreQME.Metatheory.preservation
 #print axioms CoreQME.Metatheory.type_safety
 #print axioms CoreQME.Metatheory.obs0_erasure_equivalence
+
+-- M3 Bounded Channel L0 -> L3 Ring-Buffer Gluing Refinement
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_empty_wf
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_capacity_bound
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_glue_wf
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_send_wf
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_send_refines_l3
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_send_res_refines_l3
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_recv_wf
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_recv_refines_l3
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_close_tx_refines_l3
+#print axioms SemanticZoom.ChannelL0L3.ring_l0_close_rx_drains_exact
+
+-- M3 Cooperative Fair-Scheduler Liveness (`LIVE`) & 4-Layer L0..L3 WET Verification
+#print axioms SemanticZoom.FairLiveness.schedStep_wf
+#print axioms SemanticZoom.FairLiveness.runSched_wf
+#print axioms SemanticZoom.FairLiveness.fair_send_eventually_completes
+#print axioms SemanticZoom.FairLiveness.fair_recv_eventually_completes
+#print axioms SemanticZoom.FairLiveness.m3_channel_l0_to_l3_live_verified
+
+-- M3 Real QTT Context-Splitting Preservation & Non-Vacuity Bounds
+#print axioms SemanticZoom.QttSplitting.qtt_weakening_zero_at
+#print axioms SemanticZoom.QttSplitting.qtt_weakening_zero
+#print axioms SemanticZoom.QttSplitting.qtt_substitution_at
+#print axioms SemanticZoom.QttSplitting.qtt_substitution_preserves_grades
+#print axioms SemanticZoom.QttSplitting.qtt_no_grade_zero_use
+#print axioms SemanticZoom.QttSplitting.qtt_no_linear_drop
+#print axioms SemanticZoom.QttSplitting.qtt_no_linear_duplication

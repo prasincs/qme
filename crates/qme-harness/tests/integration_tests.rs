@@ -1,10 +1,12 @@
 //! End-to-end integration tests for `qme-harness`
-//! (`check-governance`, `demo`, `gate1`, `gate2`, and honest `gate3` preflight).
+//! (`check-governance`, `demo`, `gate1`, `gate2`, and `gate3`).
 
 #![forbid(unsafe_code)]
 
 use qme_harness::gate1::load_gate1_config;
 use qme_harness::gate2::{load_axiom_whitelist, load_gate2_targets};
+use qme_harness::gate3::{GateMetrics, load_gate3_config, load_jsonl_receipts};
+use qme_harness::governance::compute_file_sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,23 +73,125 @@ fn demo_runs_end_to_end_and_generates_valid_html_snapshot() {
 }
 
 #[test]
-fn gate3_reports_honest_preflight_and_exits_2() {
+fn gate3_runs_end_to_end_and_passes_all_frozen_thresholds() {
+    let root = repo_root();
+    let pid = std::process::id();
+    let tmp_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("qme_gate3_it_{pid}"));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let jsonl_path = tmp_dir.join("results.jsonl");
+    let scorecard_path = tmp_dir.join("scorecard.md");
+
+    // 1. Run real Gate 3 end-to-end on workspace with JSONL receipt + Markdown scorecard.
     let output = Command::new(harness_bin())
-        .arg("gate3")
-        .current_dir(repo_root())
+        .args(["gate3", "--label", "it-pass", "--record-jsonl"])
+        .arg(&jsonl_path)
+        .arg("--scorecard")
+        .arg(&scorecard_path)
+        .current_dir(&root)
         .output()
-        .expect("run gate3 preflight");
+        .expect("run gate3");
+
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "`gate3` must exit 2 until M3 so it never falsely reports PASS; stdout:\n{stdout}"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "qme-harness gate3 failed!\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(stdout.contains("STATUS: M0 PREFLIGHT ONLY"));
+    assert!(stdout.contains("GATE 3: PASS [KEEP]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("Frozen Integrity   : PASS (7/7"));
+
+    // Verify valid JSONL receipt written cleanly.
+    let rows: Vec<GateMetrics> = load_jsonl_receipts(&jsonl_path).expect("parse GateMetrics JSONL");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.passed);
+    assert_eq!(row.decision, "KEEP");
+    assert_eq!(row.label, "it-pass");
+    assert_eq!(row.frozen_specs_verified, 7);
+    assert_eq!(row.spurious_widget_reloads, 0);
+    assert!(row.incremental_check_latency_ms <= 250.0);
+    assert!(row.runtime_vs_rust_ratio > 0.0 && row.runtime_vs_rust_ratio <= 1.05);
+    assert!(row.oneshot_handler_resume_ns > 0.0 && row.oneshot_handler_resume_ns <= 15.0);
+    assert_eq!(row.grade0_binary_overhead_bytes, 0);
+    assert!(row.grade0_sha256_equal);
+    assert!(row.zoom_compression_ratio >= 10.0);
+    assert_eq!(row.explicit_liveness_badge_coverage, 1.0);
+    assert_eq!(row.l0_to_l1_badge, "TS");
+    assert_eq!(row.composite_badge, "LIVE");
+    assert!(row.smt_discharged > 0);
+    assert!(row.wet_closure_verified);
+    assert!(row.ti_laundering_blocked);
+
+    // Verify Markdown scorecard generated cleanly.
+    let scorecard = fs::read_to_string(&scorecard_path).expect("read scorecard");
+    assert!(scorecard.contains("# Core-QME Gate 3 Benchmark Scorecard"));
+    assert!(scorecard.contains("`it-pass`"));
+    assert!(scorecard.contains("**KEEP**"));
+
+    // 2. Fail-closed test: tampered/impossible threshold in an isolated workspace MUST exit 1!
+    let bad_ws = tmp_dir.join("impossible_threshold_ws");
+    fs::create_dir_all(&bad_ws).expect("create bad_ws");
+    fs::write(bad_ws.join("Cargo.toml"), "[workspace]\n").expect("write anchor Cargo.toml");
+    for rel in [
+        "specs/axiom_whitelist.toml",
+        "specs/core_qme_calculus.md",
+        "specs/semantic_zoom_contract.md",
+        "specs/async_channel_l3.md",
+        "benchmarks/frozen/challenge.ndjson",
+        "benchmarks/frozen/metatheory_challenges.lean",
+        "examples/async_channel_l3.qme",
+        "examples/sieve_of_eratosthenes.qme",
+    ] {
+        copy_file_into(&root, &bad_ws, rel);
+    }
+    let orig_targets = fs::read_to_string(root.join("benchmarks/frozen/benchmark_targets.toml"))
+        .expect("read benchmark_targets.toml");
+    let impossible_targets = orig_targets.replace(
+        "zoom_compression_ratio_min = 10.0",
+        "zoom_compression_ratio_min = 9999.0",
+    );
+    let targets_dst = bad_ws.join("benchmarks/frozen/benchmark_targets.toml");
+    fs::create_dir_all(targets_dst.parent().unwrap()).expect("create frozen dir");
+    fs::write(&targets_dst, impossible_targets).expect("write impossible targets");
+
+    // Recompute SHA256SUMS for the isolated workspace so Step 1 passes and Step 4 enforces the threshold.
+    let mut manifest = String::new();
+    for rel in [
+        "specs/axiom_whitelist.toml",
+        "specs/core_qme_calculus.md",
+        "specs/semantic_zoom_contract.md",
+        "specs/async_channel_l3.md",
+        "benchmarks/frozen/benchmark_targets.toml",
+        "benchmarks/frozen/challenge.ndjson",
+        "benchmarks/frozen/metatheory_challenges.lean",
+    ] {
+        let hex = compute_file_sha256_hex(&bad_ws.join(rel)).expect("sha256");
+        manifest.push_str(&format!("{hex}  {rel}\n"));
+    }
+    fs::write(bad_ws.join("specs/SHA256SUMS"), manifest).expect("write temp SHA256SUMS");
+
+    let bad_out = Command::new(harness_bin())
+        .arg("gate3")
+        .current_dir(&bad_ws)
+        .output()
+        .expect("run gate3 with impossible threshold");
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert_eq!(
+        bad_out.status.code(),
+        Some(1),
+        "gate3 MUST fail closed (exit 1) when an impossible threshold is violated; stderr:\n{bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("GATE 3: FAIL") && bad_stderr.contains("zoom_compression_ratio"),
+        "expected zoom_compression_ratio failure diagnostic; stderr:\n{bad_stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
-fn gate1_and_gate2_load_frozen_policies_accurately() {
+fn gate1_gate2_and_gate3_load_frozen_policies_accurately() {
     let root = repo_root();
 
     let g1 = load_gate1_config(&root).expect("load gate1 config");
@@ -117,6 +221,18 @@ fn gate1_and_gate2_load_frozen_policies_accurately() {
     assert!(g2.require_comparator_match);
     assert!(g2.require_doppio_sha256_pin);
     assert!(g2.require_tracer_pid_zero);
+
+    let g3 = load_gate3_config(&root).expect("load gate3 config");
+    assert_eq!(g3.incremental_check_latency_ms_max, 250.0);
+    assert_eq!(g3.prototype_loc_scale, 100_000);
+    assert_eq!(g3.spurious_widget_reloads_max, 0);
+    assert_eq!(g3.runtime_vs_rust_ratio_max, 1.05);
+    assert_eq!(g3.oneshot_handler_resume_ns_max, 15.0);
+    assert_eq!(g3.grade0_binary_overhead_bytes_max, 0);
+    assert_eq!(g3.zoom_compression_ratio_min, 10.0);
+    assert_eq!(g3.explicit_liveness_badge_coverage_min, 1.0);
+    assert!(g3.require_wet_closure);
+    assert!(g3.forbid_ti_under_live_laundering);
 }
 
 #[test]

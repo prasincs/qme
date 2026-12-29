@@ -300,3 +300,16 @@ Status legend:
   - Keep Grade-0 erasure (`erase_fn_grade0`) and pure `TS` `comptime` folding (`fold_comptime_program`) strictly frontend-side prior to backend dispatch so `codegen_rust.rs` and a future Cranelift dev-JIT / LLVM backend share the exact same erased Core-QME IR contract and `0 B` Grade-0 erasure proof obligation.
   - Adding `--backend cranelift` to `qme-harness compile` is purely additive; all M2.5 checker/SMT/zoom/string diagnostics live cleanly outside frozen `specs/` and `benchmarks/frozen/`.
 
+---
+
+## ADR-022: Milestone M3 Completion — 4-Layer `LIVE` Bounded Channel, Mechanized `proofs/SemanticZoom/`, & Active Gate 3 Runner
+- **Decision ID & Status:** `ADR-022` — **Accepted (M3 Complete; 3 Controlled Three-Gate `KEEP` Runs Logged in `bench/results.jsonl`)**
+- **Context & Tradeoff:** Completed all Milestone M3 deliverables while keeping frozen Stage A & Stage B manifests (`specs/SHA256SUMS` `7/7 OK`) untouched:
+  1. **4-Layer Colorless-Async Bounded Channel (`examples/async_channel_l3.qme` + `crates/qme-core/tests/m3_channel_oracle.rs`):** Implements concrete ring-buffer `L0` (`570` LOC) refining through owned `Seq` (`L1`, `TS`) and cooperative modal fibers (`L2`, `LIVE`, AST-verified `defer` on `once` `tx`/`rx` + context-local `provide` on `Yield`) to the `13`-LOC `L3` spec (`43.85x >= 10.0x` zoom compression, `13` `qme-smt` discharges, exact FIFO drain on `close_rx`, `0 B` Grade-0 erasure, verified across `eval.rs` and `-O3` native binaries).
+  2. **Additive Lean 4 Mechanization (`proofs/SemanticZoom/{ChannelL0L3,FairLiveness,QttSplitting}.lean`):** Added `22` genuine zero-sorry theorems (`57` total audited in `AxiomAudit.lean`, strictly within `{propext, Quot.sound, Classical.choice}`), proving circular ring-buffer-to-`List` send/recv refinement, exact `close_rx` drain, cooperative fair-scheduler send/recv liveness, 4-layer `TS -> LIVE` composition, and genuine QTT grade context-splitting preservation — passing `qme-harness gate2` (`con-ron --compare` against frozen `challenge.ndjson` + pinned `doppio verdict 0`).
+  3. **Real Fail-Closed Gate 3 (`crates/qme-harness/src/gate3.rs`, `bench/results.jsonl`, `bench/scorecard.md`, `walkthrough.md`):** Replaced the M0 Gate 3 preflight stub with live measurement of all frozen thresholds in `benchmarks/frozen/benchmark_targets.toml` across 3 controlled Three-Gate iterations (`15.54–16.89 ms` incremental at `100,734` LOC with `0` spurious reloads, `0.897x–0.918x` native `-O3` runtime vs. Rust, `3.28–3.39 ns` 1-shot resume, `0 B` Grade-0 `.text` overhead, `43.85x` `LIVE` zoom compression).
+- **Assumptions / Backtrack Triggers:**
+  1. Keeping `proofs/SemanticZoom/` additive over `proofs/CoreQME/` preserves Stage B `challenge.ndjson` compatibility (`35/35` axioms justified) while replacing toy stubs with real inductive channel & QTT splitting proofs.
+  2. Trigger to reverse: when Core-QME enters M4 (multi-file modules, real `<T>` generics, fixed-width primitives, and Cranelift dev-JIT), freeze a Stage C `challenge_m3.ndjson` manifest covering all `57+` theorems via an approved `/plan`.
+- **Backtrack / Migration Path:**
+  - `gate3.rs`, `proofs/SemanticZoom/`, `bench/results.jsonl`, and `artifacts/viz/` are purely additive; every threshold remains governed solely by frozen `benchmarks/frozen/benchmark_targets.toml`.

@@ -4,3 +4,6 @@ defaultTargets = ["CoreQME"]
 
 [[lean_lib]]
 name = "CoreQME"
+
+[[lean_lib]]
+name = "SemanticZoom"

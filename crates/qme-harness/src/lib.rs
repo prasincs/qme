@@ -6,6 +6,7 @@ pub mod acp;
 pub mod demo;
 pub mod gate1;
 pub mod gate2;
+pub mod gate3;
 pub mod governance;
 pub mod mcp;
 pub mod playground;
