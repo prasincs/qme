@@ -656,6 +656,8 @@ pub struct QmeSalsaDb {
     modules: BTreeMap<String, SourceModule>,
     def_inputs: BTreeMap<DefKey, DefinitionInput>,
     module_def_orders: BTreeMap<String, Vec<String>>,
+    cached_check_reports: Mutex<BTreeMap<String, Arc<CheckReport>>>,
+    cached_info_trees: Mutex<BTreeMap<String, Arc<ModuleInfoTree>>>,
 }
 
 impl Default for QmeSalsaDb {
@@ -671,6 +673,8 @@ impl QmeSalsaDb {
             modules: BTreeMap::new(),
             def_inputs: BTreeMap::new(),
             module_def_orders: BTreeMap::new(),
+            cached_check_reports: Mutex::new(BTreeMap::new()),
+            cached_info_trees: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -700,6 +704,8 @@ impl QmeSalsaDb {
 
         let mut order = Vec::with_capacity(parsed.defs.len());
         let mut present_names = BTreeMap::<String, DefinitionInput>::new();
+        let mut any_semantic_change = parsed.parse_error.is_some()
+            || !parsed.duplicate_diagnostics.is_empty();
 
         // Pass 1: ensure every parsed definition has a Salsa `DefinitionInput` handle,
         // mutating its canonical item & hash ONLY when its SHA-256 content hash changed.
@@ -710,6 +716,7 @@ impl QmeSalsaDb {
             let def_input = if let Some(&existing) = self.def_inputs.get(&key) {
                 let hash_changed = existing.content_hash(&self.salsa_db) != &entry.content_hash;
                 if hash_changed {
+                    any_semantic_change = true;
                     existing
                         .set_def_kind(&mut self.salsa_db)
                         .to(entry.def_kind);
@@ -722,6 +729,7 @@ impl QmeSalsaDb {
                 }
                 existing
             } else {
+                any_semantic_change = true;
                 let created = DefinitionInput::new(
                     &self.salsa_db,
                     module_path.to_string(),
@@ -754,19 +762,36 @@ impl QmeSalsaDb {
             }
 
             if def_input.direct_dep_names(&self.salsa_db) != &resolved_names {
+                any_semantic_change = true;
                 def_input
                     .set_direct_dep_names(&mut self.salsa_db)
                     .to(resolved_names);
             }
             if def_input.dep_inputs(&self.salsa_db) != &resolved_inputs {
+                any_semantic_change = true;
                 def_input
                     .set_dep_inputs(&mut self.salsa_db)
                     .to(resolved_inputs);
             }
         }
 
-        self.module_def_orders
-            .insert(module_path.to_string(), order);
+        let order_changed = self.module_def_orders.get(module_path) != Some(&order);
+        if order_changed {
+            any_semantic_change = true;
+            self.module_def_orders
+                .insert(module_path.to_string(), order);
+        }
+
+        // Always invalidate cached ModuleInfoTree for the edited module (live spans may shift).
+        if let Ok(mut it_cache) = self.cached_info_trees.lock() {
+            it_cache.remove(module_path);
+        }
+        // Invalidate cached CheckReport ONLY when semantic content/order/parse status changed.
+        if any_semantic_change
+            && let Ok(mut chk_cache) = self.cached_check_reports.lock()
+        {
+            chk_cache.remove(module_path);
+        }
     }
 
     /// Returns the ordered list of definition names currently parsed in `module_path`.
@@ -800,15 +825,21 @@ impl QmeSalsaDb {
         Some(tree.with_span(span))
     }
 
-    /// Incrementally checks an entire `.qme` module and assembles a `qme_core::lang::CheckReport`.
+    /// Incrementally checks an entire `.qme` module and returns a memoized `Arc<CheckReport>`.
     ///
-    /// Unaffected definitions hit Salsa's memoized [`check_definition`] results with 0 recomputation.
-    pub fn check_module(&self, module_path: &str) -> Option<CheckReport> {
+    /// Untouched modules return in O(1) without cloning or iterating unaffected definitions.
+    pub fn check_module_arc(&self, module_path: &str) -> Option<Arc<CheckReport>> {
+        if let Ok(cache) = self.cached_check_reports.lock()
+            && let Some(hit) = cache.get(module_path)
+        {
+            return Some(Arc::clone(hit));
+        }
+
         let &source_module = self.modules.get(module_path)?;
         let parsed = parse_module_index(&self.salsa_db, source_module);
 
-        if let Some(parse_err) = &parsed.parse_error {
-            return Some(CheckReport {
+        let report = if let Some(parse_err) = &parsed.parse_error {
+            CheckReport {
                 diagnostics: vec![parse_err.clone()],
                 expected_errors: Vec::new(),
                 effects: Vec::new(),
@@ -816,56 +847,77 @@ impl QmeSalsaDb {
                 verified_edges: Vec::new(),
                 verified_chains: Vec::new(),
                 debug_zooms: Vec::new(),
-            });
+            }
+        } else {
+            let mut diagnostics = parsed.duplicate_diagnostics.clone();
+            let mut effects = Vec::new();
+            let mut functions = Vec::new();
+            let mut verified_edges = Vec::new();
+            let mut verified_chains = Vec::new();
+            let mut debug_zooms = Vec::new();
+
+            for entry in &parsed.defs {
+                let key = DefKey::new(module_path, &entry.def_name);
+                let Some(&def_input) = self.def_inputs.get(&key) else {
+                    continue;
+                };
+                let summary = check_definition(&self.salsa_db, def_input);
+                diagnostics.extend(summary.diagnostics.iter().cloned());
+                if let Some(eff) = &summary.effect_label {
+                    effects.push(eff.clone());
+                }
+                if let Some(f) = &summary.checked_fn {
+                    functions.push(f.clone());
+                }
+                if let Some(edge) = &summary.verified_edge {
+                    verified_edges.push(edge.clone());
+                }
+                if let Some(chain) = &summary.verified_chain {
+                    verified_chains.push(chain.clone());
+                }
+                if let Some(dz) = &summary.debug_zoom {
+                    debug_zooms.push(dz.clone());
+                }
+            }
+
+            // Preserve BTreeMap effect ordering to match `qme_core::lang::check_program`.
+            effects.sort_by(|a, b| a.name.cmp(&b.name));
+
+            CheckReport {
+                diagnostics,
+                expected_errors: parsed.expected_errors.clone(),
+                effects,
+                functions,
+                verified_edges,
+                verified_chains,
+                debug_zooms,
+            }
+        };
+
+        let arc = Arc::new(report);
+        if let Ok(mut cache) = self.cached_check_reports.lock() {
+            cache.insert(module_path.to_string(), Arc::clone(&arc));
         }
-
-        let mut diagnostics = parsed.duplicate_diagnostics.clone();
-        let mut effects = Vec::new();
-        let mut functions = Vec::new();
-        let mut verified_edges = Vec::new();
-        let mut verified_chains = Vec::new();
-        let mut debug_zooms = Vec::new();
-
-        for entry in &parsed.defs {
-            let key = DefKey::new(module_path, &entry.def_name);
-            let Some(&def_input) = self.def_inputs.get(&key) else {
-                continue;
-            };
-            let summary = check_definition(&self.salsa_db, def_input);
-            diagnostics.extend(summary.diagnostics.iter().cloned());
-            if let Some(eff) = &summary.effect_label {
-                effects.push(eff.clone());
-            }
-            if let Some(f) = &summary.checked_fn {
-                functions.push(f.clone());
-            }
-            if let Some(edge) = &summary.verified_edge {
-                verified_edges.push(edge.clone());
-            }
-            if let Some(chain) = &summary.verified_chain {
-                verified_chains.push(chain.clone());
-            }
-            if let Some(dz) = &summary.debug_zoom {
-                debug_zooms.push(dz.clone());
-            }
-        }
-
-        // Preserve BTreeMap effect ordering to match `qme_core::lang::check_program`.
-        effects.sort_by(|a, b| a.name.cmp(&b.name));
-
-        Some(CheckReport {
-            diagnostics,
-            expected_errors: parsed.expected_errors.clone(),
-            effects,
-            functions,
-            verified_edges,
-            verified_chains,
-            debug_zooms,
-        })
+        Some(arc)
     }
 
-    /// Incrementally computes the complete content-addressed [`ModuleInfoTree`] for `module_path`.
-    pub fn module_info_tree(&self, module_path: &str) -> Option<ModuleInfoTree> {
+    /// Incrementally checks an entire `.qme` module and assembles a `qme_core::lang::CheckReport`.
+    ///
+    /// Unaffected definitions hit Salsa's memoized [`check_definition`] results with 0 recomputation.
+    pub fn check_module(&self, module_path: &str) -> Option<CheckReport> {
+        self.check_module_arc(module_path).map(|arc| (*arc).clone())
+    }
+
+    /// Incrementally computes the complete content-addressed [`ModuleInfoTree`] as a memoized `Arc`.
+    ///
+    /// Untouched modules return in O(1) without cloning or iterating unaffected definitions.
+    pub fn module_info_tree_arc(&self, module_path: &str) -> Option<Arc<ModuleInfoTree>> {
+        if let Ok(cache) = self.cached_info_trees.lock()
+            && let Some(hit) = cache.get(module_path)
+        {
+            return Some(Arc::clone(hit));
+        }
+
         let &source_module = self.modules.get(module_path)?;
         let parsed = parse_module_index(&self.salsa_db, source_module);
 
@@ -881,12 +933,22 @@ impl QmeSalsaDb {
             }
         }
 
-        Some(ModuleInfoTree {
+        let arc = Arc::new(ModuleInfoTree {
             module_path: module_path.to_string(),
             parse_error: parsed.parse_error.clone(),
             definition_order,
             definitions,
-        })
+        });
+        if let Ok(mut cache) = self.cached_info_trees.lock() {
+            cache.insert(module_path.to_string(), Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    /// Incrementally computes the complete content-addressed [`ModuleInfoTree`] for `module_path`.
+    pub fn module_info_tree(&self, module_path: &str) -> Option<ModuleInfoTree> {
+        self.module_info_tree_arc(module_path)
+            .map(|arc| (*arc).clone())
     }
 
     /// Returns a snapshot of all explicit execution counters and Salsa memoization events.
