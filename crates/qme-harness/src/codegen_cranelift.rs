@@ -1,0 +1,2510 @@
+//! Direct Native x86-64 Machine-Code Backend via `cranelift-object` (`#![forbid(unsafe_code)]`).
+//!
+//! Pipeline (ZERO `rustc` invocation):
+//! `parse_program` -> fail-closed `check_program` -> `fold_comptime_program`
+//! -> `erase_fn_grade0` -> Cranelift IR (`FunctionBuilder`)
+//! -> ELF `.o` object bytes (`ObjectModule`) -> `cc` link into standalone native executable.
+//!
+//! Key guarantees:
+//! - `#![forbid(unsafe_code)]`: zero `unsafe` blocks anywhere in this backend.
+//! - **0 B Grade-0 overhead**: `obs { ... }`, `proof { ... }`, `spec`, `zoom`, and grade-0
+//!   bindings are erased prior to Cranelift IR lowering, emitting zero Cranelift instructions
+//!   and byte-for-byte identical `.o` object files (identical size & SHA-256).
+//! - **Native hardware lowering**: IEEE-754 `f64` (`sqrt_f64` -> `sqrtsd`, `abs_f64` -> `fabs`),
+//!   multi-value register tuple returns, in-place `unique` array indexing/mutation, and
+//!   short-circuit boolean control flow.
+
+#![forbid(unsafe_code)]
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, Block as ClBlock, BlockArg, Function, InstBuilder, MemFlagsData, Signature,
+    StackSlotData, StackSlotKind, Type, Value, types,
+};
+use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use qme_core::lang::ast::{
+    BinOp, Block, Expr, FnDecl, Item, Program, Stmt, TypeExpr, TypeKind, UnOp,
+};
+use qme_core::lang::checker::check_program;
+use qme_core::lang::comptime::fold_comptime_program;
+use qme_core::lang::eval::erase_fn_grade0;
+use qme_core::lang::parser::parse_program;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+use target_lexicon::Triple;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Tiny C runtime shim linked once into a content-addressed `.o` cache file.
+/// Provides non-variadic allocation/cloning/printing helpers for standalone native binaries
+/// so linking a Cranelift `.o` only invokes `ld` via `cc` (zero C recompilation per build).
+const RUNTIME_SHIM_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    int64_t len;
+    int64_t elem_size;
+} QmeArrayHeader;
+
+void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
+    if (len < 0) len = 0;
+    if (elem_size <= 0) elem_size = 1;
+    size_t total = (size_t)sizeof(QmeArrayHeader) + (size_t)len * (size_t)elem_size;
+    QmeArrayHeader* hdr = (QmeArrayHeader*)calloc(1, total);
+    if (!hdr) abort();
+    hdr->len = len;
+    hdr->elem_size = elem_size;
+    return (void*)hdr;
+}
+
+void* qme_rt_array_fill_i64(int64_t len, int64_t val) {
+    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 8);
+    int64_t* data = (int64_t*)(hdr + 1);
+    for (int64_t i = 0; i < len; ++i) {
+        data[i] = val;
+    }
+    return (void*)hdr;
+}
+
+void* qme_rt_array_fill_f64(int64_t len, double val) {
+    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 8);
+    double* data = (double*)(hdr + 1);
+    for (int64_t i = 0; i < len; ++i) {
+        data[i] = val;
+    }
+    return (void*)hdr;
+}
+
+void* qme_rt_array_fill_i32(int64_t len, int32_t val) {
+    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 4);
+    int32_t* data = (int32_t*)(hdr + 1);
+    for (int64_t i = 0; i < len; ++i) {
+        data[i] = val;
+    }
+    return (void*)hdr;
+}
+
+void* qme_rt_array_fill_i8(int64_t len, int8_t val) {
+    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 1);
+    int8_t* data = (int8_t*)(hdr + 1);
+    if (len > 0) {
+        memset(data, (unsigned char)val, (size_t)len);
+    }
+    return (void*)hdr;
+}
+
+void* qme_rt_array_clone(void* src_ptr) {
+    QmeArrayHeader* src = (QmeArrayHeader*)src_ptr;
+    size_t total = (size_t)sizeof(QmeArrayHeader) + (size_t)src->len * (size_t)src->elem_size;
+    void* dst = malloc(total);
+    if (!dst) abort();
+    memcpy(dst, src, total);
+    return dst;
+}
+
+void qme_rt_print_i64(int64_t v) {
+    printf("%lld", (long long)v);
+}
+
+void qme_rt_print_u64(uint64_t v) {
+    printf("%llu", (unsigned long long)v);
+}
+
+void qme_rt_print_f64(double v) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.17g", v);
+    fputs(buf, stdout);
+    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')
+        && !strchr(buf, 'n') && !strchr(buf, 'i')) {
+        fputs(".0", stdout);
+    }
+}
+
+void qme_rt_print_bool(int8_t v) {
+    fputs(v ? "true" : "false", stdout);
+}
+
+void qme_rt_print_unit(void) {
+    fputs("()", stdout);
+}
+
+void qme_rt_print_lparen(void) {
+    putchar('(');
+}
+
+void qme_rt_print_rparen(void) {
+    putchar(')');
+}
+
+void qme_rt_print_comma(void) {
+    fputs(", ", stdout);
+}
+
+void qme_rt_print_nl(void) {
+    putchar('\n');
+}
+"#;
+
+/// Configuration options for the Cranelift direct native codegen backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraneliftOptions {
+    /// Entry function name to wrap in `main` when `emit_main` is true.
+    /// If `None`, auto-selects first zero-arg `demo_*`, then `main`, then first zero-arg fn.
+    pub entry: Option<String>,
+    /// Fold `comptime fn` calls before Cranelift IR lowering.
+    pub fold_comptime: bool,
+    /// Emit an exported `main` wrapper calling the entry function and printing its return value.
+    pub emit_main: bool,
+    /// Cranelift optimization level (`"none"`, `"speed"`, or `"speed_and_size"`).
+    pub opt_level: String,
+}
+
+impl Default for CraneliftOptions {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            fold_comptime: true,
+            emit_main: true,
+            opt_level: "none".to_string(),
+        }
+    }
+}
+
+/// Output artifact produced by lowering `.qme` source directly to an ELF `.o` object file.
+#[derive(Debug, Clone)]
+pub struct CraneliftObjectArtifact {
+    pub object_bytes: Vec<u8>,
+    pub sha256_hex: String,
+    pub erased_obs_stmts: usize,
+    pub folded_comptime_calls: usize,
+    pub compiled_functions: Vec<String>,
+    pub entry_fn: Option<String>,
+    pub compile_ms: f64,
+}
+
+/// Output artifact produced by compiling `.qme` source via Cranelift and linking with `cc`.
+#[derive(Debug, Clone)]
+pub struct CraneliftBinaryArtifact {
+    pub binary_path: PathBuf,
+    pub object_bytes_len: usize,
+    pub object_sha256_hex: String,
+    pub erased_obs_stmts: usize,
+    pub folded_comptime_calls: usize,
+    pub entry_fn: String,
+    pub compile_o_ms: f64,
+    pub link_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Execution result of compiling and running a `.qme` file with the Cranelift backend.
+#[derive(Debug, Clone)]
+pub struct CraneliftRunResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub entry_fn: String,
+    pub compile_o_ms: f64,
+    pub link_ms: f64,
+    pub run_ms: f64,
+}
+
+/// Compiles `.qme` source directly into native ELF `.o` object bytes using `cranelift-object`.
+pub fn compile_to_object(
+    source: &str,
+    opts: &CraneliftOptions,
+) -> Result<CraneliftObjectArtifact, String> {
+    let t0 = Instant::now();
+
+    // 1. Parse + fail-closed static check.
+    let program = parse_program(source)
+        .map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
+    let report = check_program(&program);
+    if !report.is_ok() {
+        let diag_lines: Vec<String> = report.diagnostics.iter().map(ToString::to_string).collect();
+        return Err(format!(
+            "static check failed ({} diagnostic(s)):\n{}",
+            diag_lines.len(),
+            diag_lines.join("\n")
+        ));
+    }
+
+    // 2. Count Grade-0 / Obs_0 / Prop_0 constructs before erasure.
+    let erased_obs_stmts = count_grade0_in_program(&program);
+
+    // 3. Optional `comptime` folding BEFORE erasing `proof { decreases ...; }`.
+    let (folded_program, folded_comptime_calls) = if opts.fold_comptime {
+        let fold_report = fold_comptime_program(&program);
+        if !fold_report.is_ok() {
+            let diag_lines: Vec<String> = fold_report
+                .diagnostics
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            return Err(format!(
+                "comptime folding failed ({} diagnostic(s)):\n{}",
+                diag_lines.len(),
+                diag_lines.join("\n")
+            ));
+        }
+        (fold_report.program, fold_report.folded_calls.len())
+    } else {
+        (program, 0)
+    };
+
+    // 4. Erase all Grade-0 constructs (`obs`, `proof`, grade-0 bindings) and drop non-Exec items.
+    let mut fns: Vec<FnDecl> = Vec::new();
+    for item in &folded_program.items {
+        match item {
+            Item::Fn(func) => {
+                if !func.ret_ty.is_view() {
+                    fns.push(erase_fn_grade0(func));
+                }
+            }
+            Item::Spec(_)
+            | Item::Zoom(_)
+            | Item::ZoomChain(_)
+            | Item::Effect(_)
+            | Item::ExternFn(_)
+            | Item::Struct(_)
+            | Item::Enum(_) => {}
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
+
+    // 5. Select entry function if `emit_main` is requested.
+    let entry_fn_name = if opts.emit_main {
+        let entry = select_entry_fn_from_slice(&fns, opts.entry.as_deref())?;
+        Some(entry.name.clone())
+    } else {
+        None
+    };
+
+    // 6. Initialize Cranelift target ISA & ObjectModule.
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", &opts.opt_level)
+        .map_err(|e| format!("invalid cranelift opt_level `{}`: {e}", opts.opt_level))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("failed setting cranelift is_pic: {e}"))?;
+    let isa_builder = cranelift_codegen::isa::lookup(Triple::host())
+        .map_err(|e| format!("unsupported host ISA: {e}"))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("failed finalizing target ISA: {e}"))?;
+    let call_conv = isa.default_call_conv();
+    let ptr_ty = isa.pointer_type();
+
+    let obj_builder = ObjectBuilder::new(
+        isa,
+        "qme_cranelift_module",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| format!("ObjectBuilder::new failed: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+
+    // 7. Declare runtime helper imports lazily via RuntimeImports.
+    let mut runtime = RuntimeImports::new(call_conv, ptr_ty);
+
+    // 8. Pre-declare all `.qme` functions with their Cranelift signatures.
+    let mut fn_sigs: BTreeMap<String, FnSigInfo> = BTreeMap::new();
+    for f in &fns {
+        let mut param_tys = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            param_tys.push(ClType::from_type_expr(&p.ty)?);
+        }
+        let ret_ty = ClType::from_type_expr(&f.ret_ty)?;
+        let mut ret_flat = Vec::new();
+        ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
+        let uses_sret = ret_flat.len() > 2;
+
+        let mut sig = Signature::new(call_conv);
+        if uses_sret {
+            sig.params.push(AbiParam::new(ptr_ty));
+        }
+        for pt in &param_tys {
+            let mut flat = Vec::new();
+            pt.flatten_ir_types(ptr_ty, &mut flat);
+            for t in flat {
+                sig.params.push(AbiParam::new(t));
+            }
+        }
+        if !uses_sret {
+            for t in &ret_flat {
+                sig.returns.push(AbiParam::new(*t));
+            }
+        }
+
+        let symbol = format!("qme_fn_{}", f.name);
+        let linkage = if opts.emit_main {
+            Linkage::Local
+        } else {
+            Linkage::Export
+        };
+        let func_id = module
+            .declare_function(&symbol, linkage, &sig)
+            .map_err(|e| format!("declare_function `{}` failed: {e}", f.name))?;
+
+        fn_sigs.insert(
+            f.name.clone(),
+            FnSigInfo {
+                func_id,
+                param_tys,
+                ret_ty,
+                uses_sret,
+            },
+        );
+    }
+
+    // 9. Compile every `.qme` function body into Cranelift IR and define it in the ObjectModule.
+    let mut ctx = module.make_context();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut compiled_functions = Vec::with_capacity(fns.len());
+
+    for f in &fns {
+        let sig_info = fn_sigs
+            .get(&f.name)
+            .ok_or_else(|| format!("missing declared signature for `{}`", f.name))?;
+        let mut sig = Signature::new(call_conv);
+        if sig_info.uses_sret {
+            sig.params.push(AbiParam::new(ptr_ty));
+        }
+        for pt in &sig_info.param_tys {
+            let mut flat = Vec::new();
+            pt.flatten_ir_types(ptr_ty, &mut flat);
+            for t in flat {
+                sig.params.push(AbiParam::new(t));
+            }
+        }
+        if !sig_info.uses_sret {
+            let mut ret_flat = Vec::new();
+            sig_info.ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
+            for t in ret_flat {
+                sig.returns.push(AbiParam::new(t));
+            }
+        }
+
+        ctx.func = Function::with_name_signature(
+            cranelift_codegen::ir::UserFuncName::user(0, sig_info.func_id.as_u32()),
+            sig,
+        );
+
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let mut lowerer = FnLowerer {
+                builder: &mut builder,
+                module: &mut module,
+                runtime: &mut runtime,
+                fn_sigs: &fn_sigs,
+                ptr_ty,
+                ret_ty: sig_info.ret_ty.clone(),
+                sret_ptr: None,
+                scopes: Vec::new(),
+                loop_stack: Vec::new(),
+                terminated: false,
+            };
+            lowerer.lower_fn(f, &sig_info.param_tys, sig_info.uses_sret)?;
+            builder.seal_all_blocks();
+            builder.finalize(module.isa().frontend_config());
+        }
+
+        module
+            .define_function(sig_info.func_id, &mut ctx)
+            .map_err(|e| format!("cranelift define_function `{}` failed: {e:?}", f.name))?;
+        module.clear_context(&mut ctx);
+        compiled_functions.push(f.name.clone());
+    }
+
+    // 10. If `emit_main`, emit exported C-ABI `main() -> i32` calling the entry function & printing its result.
+    if let Some(ref entry_name) = entry_fn_name {
+        emit_main_wrapper(
+            &mut module,
+            &mut ctx,
+            &mut fb_ctx,
+            &mut runtime,
+            &fn_sigs,
+            call_conv,
+            ptr_ty,
+            entry_name,
+        )?;
+    }
+
+    // 11. Emit ELF `.o` bytes and compute deterministic SHA-256.
+    let product = module.finish();
+    let object_bytes = product
+        .emit()
+        .map_err(|e| format!("cranelift object emit failed: {e}"))?;
+    let sha256_hex = sha256_hex(&object_bytes);
+    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(CraneliftObjectArtifact {
+        object_bytes,
+        sha256_hex,
+        erased_obs_stmts,
+        folded_comptime_calls,
+        compiled_functions,
+        entry_fn: entry_fn_name,
+        compile_ms,
+    })
+}
+
+/// Ensures the tiny C runtime shim `.o` is compiled once and cached in the temp directory.
+/// Uses atomic write-and-rename so parallel test invocations never race.
+pub fn ensure_runtime_shim_object() -> Result<PathBuf, String> {
+    let hash = &sha256_hex(RUNTIME_SHIM_C.as_bytes())[..16];
+    let cache_obj = std::env::temp_dir().join(format!("qme_cranelift_rt_{hash}.o"));
+    if cache_obj.is_file() {
+        return Ok(cache_obj);
+    }
+
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_c = std::env::temp_dir().join(format!("qme_cranelift_rt_{hash}_{pid}_{seq}.c"));
+    let tmp_o = std::env::temp_dir().join(format!("qme_cranelift_rt_{hash}_{pid}_{seq}.o"));
+
+    fs::write(&tmp_c, RUNTIME_SHIM_C)
+        .map_err(|e| format!("failed writing runtime shim `{}`: {e}", tmp_c.display()))?;
+
+    let out = Command::new("cc")
+        .arg("-O2")
+        .arg("-fPIC")
+        .arg("-c")
+        .arg(&tmp_c)
+        .arg("-o")
+        .arg(&tmp_o)
+        .output();
+    let _ = fs::remove_file(&tmp_c);
+
+    let out = out.map_err(|e| format!("failed spawning `cc` for runtime shim: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_o);
+        return Err(format!(
+            "cc runtime shim failed (exit {:?}):\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    // Atomic rename into shared cache path; if another process beat us, remove our temp copy.
+    if fs::rename(&tmp_o, &cache_obj).is_err() {
+        let _ = fs::remove_file(&tmp_o);
+    }
+    if cache_obj.is_file() {
+        Ok(cache_obj)
+    } else {
+        Err(format!(
+            "runtime shim cache `{}` missing after compile",
+            cache_obj.display()
+        ))
+    }
+}
+
+/// Compiles `.qme` source via `cranelift-object` and links a standalone native executable with `cc`
+/// (ZERO `rustc` invocation).
+pub fn compile_to_native_binary(
+    source: &str,
+    opts: &CraneliftOptions,
+    out_bin: &Path,
+) -> Result<CraneliftBinaryArtifact, String> {
+    let rt_obj = ensure_runtime_shim_object()?;
+    let t_total = Instant::now();
+
+    let mut obj_opts = opts.clone();
+    obj_opts.emit_main = true;
+    let obj = compile_to_object(source, &obj_opts)?;
+    let entry_fn = obj
+        .entry_fn
+        .clone()
+        .ok_or_else(|| "no entry function selected for native binary".to_string())?;
+
+    if let Some(parent) = out_bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating output dir `{}`: {e}", parent.display()))?;
+    }
+
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_o = std::env::temp_dir().join(format!("qme_cl_{pid}_{seq}.o"));
+    fs::write(&tmp_o, &obj.object_bytes)
+        .map_err(|e| format!("failed writing temp object `{}`: {e}", tmp_o.display()))?;
+
+    let t_link = Instant::now();
+    let mut link_cmd = Command::new("cc");
+    if Path::new("/usr/bin/ld.gold").is_file() {
+        link_cmd.arg("-fuse-ld=gold");
+    }
+    let link_out = link_cmd
+        .arg(&tmp_o)
+        .arg(&rt_obj)
+        .arg("-o")
+        .arg(out_bin)
+        .output();
+    let _ = fs::remove_file(&tmp_o);
+    let link_ms = t_link.elapsed().as_secs_f64() * 1000.0;
+
+    let link_out = link_out.map_err(|e| format!("failed spawning `cc` linker: {e}"))?;
+    if !link_out.status.success() {
+        return Err(format!(
+            "cc link failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+            link_out.status.code(),
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        ));
+    }
+
+    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    Ok(CraneliftBinaryArtifact {
+        binary_path: out_bin.to_path_buf(),
+        object_bytes_len: obj.object_bytes.len(),
+        object_sha256_hex: obj.sha256_hex,
+        erased_obs_stmts: obj.erased_obs_stmts,
+        folded_comptime_calls: obj.folded_comptime_calls,
+        entry_fn,
+        compile_o_ms: obj.compile_ms,
+        link_ms,
+        total_ms,
+    })
+}
+
+/// Compiles `.qme` source with Cranelift to a temporary executable, runs it, and cleans up.
+pub fn compile_and_run_cranelift(
+    source: &str,
+    entry: Option<&str>,
+) -> Result<CraneliftRunResult, String> {
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_bin = std::env::temp_dir().join(format!("qme_cl_run_{pid}_{seq}"));
+
+    let opts = CraneliftOptions {
+        entry: entry.map(ToString::to_string),
+        ..CraneliftOptions::default()
+    };
+    let bin = compile_to_native_binary(source, &opts, &tmp_bin)?;
+
+    let t_run = Instant::now();
+    let output = Command::new(&tmp_bin).output();
+    let run_ms = t_run.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_file(&tmp_bin);
+
+    let output = output.map_err(|e| format!("failed executing compiled binary: {e}"))?;
+    Ok(CraneliftRunResult {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: output.status.code().unwrap_or(1),
+        entry_fn: bin.entry_fn,
+        compile_o_ms: bin.compile_o_ms,
+        link_ms: bin.link_ms,
+        run_ms,
+    })
+}
+
+// ============================================================================
+// Internal Types, Signatures, & Runtime Imports
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClType {
+    Unit,
+    Bool,
+    U8,
+    U32,
+    U64,
+    Int,
+    Float,
+    Array(Box<ClType>),
+    Tuple(Vec<ClType>),
+}
+
+impl ClType {
+    fn from_type_expr(ty: &TypeExpr) -> Result<Self, String> {
+        match &ty.kind {
+            TypeKind::Unit => Ok(Self::Unit),
+            TypeKind::Bool => Ok(Self::Bool),
+            TypeKind::U8 => Ok(Self::U8),
+            TypeKind::U32 => Ok(Self::U32),
+            TypeKind::U64 => Ok(Self::U64),
+            TypeKind::Int | TypeKind::I64 | TypeKind::Nat | TypeKind::Usize => Ok(Self::Int),
+            TypeKind::Float => Ok(Self::Float),
+            TypeKind::Refined { base, .. } => Self::from_type_expr(base),
+            TypeKind::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(Self::from_type_expr(e)?);
+                }
+                Ok(Self::Tuple(out))
+            }
+            TypeKind::Named {
+                name, type_args, ..
+            } if name == "Array" => {
+                let elem = match type_args.first() {
+                    Some(t) => Self::from_type_expr(t)?,
+                    None => Self::Int,
+                };
+                Ok(Self::Array(Box::new(elem)))
+            }
+            other => Err(format!(
+                "unsupported type `{other:?}` in Cranelift backend"
+            )),
+        }
+    }
+
+    fn is_int_like(&self) -> bool {
+        matches!(self, Self::Int | Self::U8 | Self::U32 | Self::U64)
+    }
+
+    fn is_unsigned(&self) -> bool {
+        matches!(self, Self::U8 | Self::U32 | Self::U64)
+    }
+
+    fn ir_scalar_type(&self, ptr_ty: Type) -> Result<Type, String> {
+        match self {
+            Self::Bool | Self::U8 => Ok(types::I8),
+            Self::U32 => Ok(types::I32),
+            Self::Int | Self::U64 => Ok(types::I64),
+            Self::Float => Ok(types::F64),
+            Self::Array(_) => Ok(ptr_ty),
+            Self::Unit | Self::Tuple(_) => {
+                Err(format!("type `{self:?}` is not a single Cranelift scalar"))
+            }
+        }
+    }
+
+    fn flatten_ir_types(&self, ptr_ty: Type, out: &mut Vec<Type>) {
+        match self {
+            Self::Unit => {}
+            Self::Bool | Self::U8 => out.push(types::I8),
+            Self::U32 => out.push(types::I32),
+            Self::Int | Self::U64 => out.push(types::I64),
+            Self::Float => out.push(types::F64),
+            Self::Array(_) => out.push(ptr_ty),
+            Self::Tuple(elems) => {
+                for e in elems {
+                    e.flatten_ir_types(ptr_ty, out);
+                }
+            }
+        }
+    }
+
+    fn elem_size_bytes(&self) -> i64 {
+        match self {
+            Self::Unit | Self::Bool | Self::U8 => 1,
+            Self::U32 => 4,
+            Self::Int | Self::U64 | Self::Float | Self::Array(_) => 8,
+            Self::Tuple(_) => 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ClVal {
+    Unit,
+    Scalar(Value),
+    Tuple(Vec<ClVal>),
+}
+
+impl ClVal {
+    fn as_scalar(&self) -> Result<Value, String> {
+        match self {
+            Self::Scalar(v) => Ok(*v),
+            other => Err(format!("expected scalar Cranelift value, got {other:?}")),
+        }
+    }
+
+    fn flatten_values(&self, out: &mut Vec<Value>) {
+        match self {
+            Self::Unit => {}
+            Self::Scalar(v) => out.push(*v),
+            Self::Tuple(elems) => {
+                for e in elems {
+                    e.flatten_values(out);
+                }
+            }
+        }
+    }
+
+    fn unflatten(ty: &ClType, flat: &[Value], cursor: &mut usize) -> Result<Self, String> {
+        match ty {
+            ClType::Unit => Ok(Self::Unit),
+            ClType::Bool
+            | ClType::U8
+            | ClType::U32
+            | ClType::U64
+            | ClType::Int
+            | ClType::Float
+            | ClType::Array(_) => {
+                let v = *flat
+                    .get(*cursor)
+                    .ok_or_else(|| "missing flattened Cranelift value".to_string())?;
+                *cursor += 1;
+                Ok(Self::Scalar(v))
+            }
+            ClType::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(Self::unflatten(e, flat, cursor)?);
+                }
+                Ok(Self::Tuple(out))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VarSlot {
+    Unit,
+    Scalar(Variable),
+    Tuple(Vec<VarSlot>),
+}
+
+#[derive(Debug, Clone)]
+struct FnSigInfo {
+    func_id: FuncId,
+    param_tys: Vec<ClType>,
+    ret_ty: ClType,
+    uses_sret: bool,
+}
+
+struct RuntimeImports {
+    call_conv: CallConv,
+    ptr_ty: Type,
+    cache: BTreeMap<&'static str, FuncId>,
+}
+
+impl RuntimeImports {
+    fn new(call_conv: CallConv, ptr_ty: Type) -> Self {
+        Self {
+            call_conv,
+            ptr_ty,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    fn get_or_declare(
+        &mut self,
+        module: &mut ObjectModule,
+        name: &'static str,
+        params: &[Type],
+        returns: &[Type],
+    ) -> Result<FuncId, String> {
+        if let Some(&id) = self.cache.get(name) {
+            return Ok(id);
+        }
+        let mut sig = Signature::new(self.call_conv);
+        for &p in params {
+            sig.params.push(AbiParam::new(p));
+        }
+        for &r in returns {
+            sig.returns.push(AbiParam::new(r));
+        }
+        let id = module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| format!("declare runtime import `{name}` failed: {e}"))?;
+        self.cache.insert(name, id);
+        Ok(id)
+    }
+
+    fn array_alloc(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_alloc",
+            &[types::I64, types::I64],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_fill_i64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_fill_i64",
+            &[types::I64, types::I64],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_fill_f64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_fill_f64",
+            &[types::I64, types::F64],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_fill_i32(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_fill_i32",
+            &[types::I64, types::I32],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_fill_i8(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_fill_i8",
+            &[types::I64, types::I8],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_clone(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_array_clone", &[self.ptr_ty], &[self.ptr_ty])
+    }
+
+    fn print_i64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_i64", &[types::I64], &[])
+    }
+
+    fn print_u64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_u64", &[types::I64], &[])
+    }
+
+    fn print_f64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_f64", &[types::F64], &[])
+    }
+
+    fn print_bool(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_bool", &[types::I8], &[])
+    }
+
+    fn print_unit(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_unit", &[], &[])
+    }
+
+    fn print_lparen(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_lparen", &[], &[])
+    }
+
+    fn print_rparen(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_rparen", &[], &[])
+    }
+
+    fn print_comma(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_comma", &[], &[])
+    }
+
+    fn print_nl(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_print_nl", &[], &[])
+    }
+}
+
+// ============================================================================
+// Function Lowering (AST -> Cranelift IR)
+// ============================================================================
+
+struct FnLowerer<'a, 'b> {
+    builder: &'a mut FunctionBuilder<'b>,
+    module: &'a mut ObjectModule,
+    runtime: &'a mut RuntimeImports,
+    fn_sigs: &'a BTreeMap<String, FnSigInfo>,
+    ptr_ty: Type,
+    ret_ty: ClType,
+    sret_ptr: Option<Value>,
+    scopes: Vec<BTreeMap<String, (ClType, VarSlot)>>,
+    loop_stack: Vec<(ClBlock, ClBlock)>,
+    terminated: bool,
+}
+
+impl FnLowerer<'_, '_> {
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(ClType, VarSlot)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    fn alloc_slot(&mut self, ty: &ClType) -> Result<VarSlot, String> {
+        match ty {
+            ClType::Unit => Ok(VarSlot::Unit),
+            ClType::Bool
+            | ClType::U8
+            | ClType::U32
+            | ClType::U64
+            | ClType::Int
+            | ClType::Float
+            | ClType::Array(_) => {
+                let ir_ty = ty.ir_scalar_type(self.ptr_ty)?;
+                let var = self.builder.declare_var(ir_ty);
+                Ok(VarSlot::Scalar(var))
+            }
+            ClType::Tuple(elems) => {
+                let mut slots = Vec::with_capacity(elems.len());
+                for e in elems {
+                    slots.push(self.alloc_slot(e)?);
+                }
+                Ok(VarSlot::Tuple(slots))
+            }
+        }
+    }
+
+    fn write_slot(&mut self, slot: &VarSlot, val: &ClVal) -> Result<(), String> {
+        match (slot, val) {
+            (VarSlot::Unit, ClVal::Unit) => Ok(()),
+            (VarSlot::Scalar(var), ClVal::Scalar(v)) => {
+                self.builder.def_var(*var, *v);
+                Ok(())
+            }
+            (VarSlot::Tuple(slots), ClVal::Tuple(vals)) if slots.len() == vals.len() => {
+                for (s, v) in slots.iter().zip(vals.iter()) {
+                    self.write_slot(s, v)?;
+                }
+                Ok(())
+            }
+            _ => Err(format!(
+                "variable slot/value mismatch: slot={slot:?}, val={val:?}"
+            )),
+        }
+    }
+
+    fn read_slot(&mut self, slot: &VarSlot) -> ClVal {
+        match slot {
+            VarSlot::Unit => ClVal::Unit,
+            VarSlot::Scalar(var) => ClVal::Scalar(self.builder.use_var(*var)),
+            VarSlot::Tuple(slots) => {
+                ClVal::Tuple(slots.iter().map(|s| self.read_slot(s)).collect())
+            }
+        }
+    }
+
+    fn declare_binding(
+        &mut self,
+        name: &str,
+        ty: ClType,
+        val: &ClVal,
+    ) -> Result<(), String> {
+        if name == "_" {
+            return Ok(());
+        }
+        let slot = self.alloc_slot(&ty)?;
+        self.write_slot(&slot, val)?;
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), (ty, slot));
+        }
+        Ok(())
+    }
+
+    fn emit_return_val(&mut self, val: &ClVal) {
+        let mut flat = Vec::new();
+        val.flatten_values(&mut flat);
+        if let Some(sret) = self.sret_ptr {
+            for (i, v) in flat.iter().enumerate() {
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), *v, sret, (i as i32) * 8);
+            }
+            self.builder.ins().return_(&[]);
+        } else {
+            self.builder.ins().return_(&flat);
+        }
+        self.terminated = true;
+    }
+
+    fn lower_fn(
+        &mut self,
+        f: &FnDecl,
+        param_tys: &[ClType],
+        uses_sret: bool,
+    ) -> Result<(), String> {
+        let entry_block = self.builder.create_block();
+        self.builder
+            .append_block_params_for_function_params(entry_block);
+        self.builder.switch_to_block(entry_block);
+        self.builder.seal_block(entry_block);
+        self.terminated = false;
+
+        self.push_scope();
+
+        // Bind function parameters from entry block params (skipping hidden sret pointer if present).
+        let block_params: Vec<Value> = self.builder.block_params(entry_block).to_vec();
+        let mut cursor = 0usize;
+        if uses_sret {
+            self.sret_ptr = Some(block_params[0]);
+            cursor = 1;
+        }
+        for (p, p_ty) in f.params.iter().zip(param_tys.iter()) {
+            let val = ClVal::unflatten(p_ty, &block_params, &mut cursor)?;
+            self.declare_binding(&p.name, p_ty.clone(), &val)?;
+        }
+
+        let tail = self.lower_block(&f.body, Some(&self.ret_ty.clone()))?;
+        if !self.terminated {
+            if let Some((t_ty, t_val)) = tail {
+                let coerced = self.coerce_val(t_val, &t_ty, &self.ret_ty.clone())?;
+                self.emit_return_val(&coerced);
+            } else if self.ret_ty == ClType::Unit {
+                self.builder.ins().return_(&[]);
+                self.terminated = true;
+            } else {
+                // Fallback default return on unreachable fallthrough after `while true`.
+                let zero_val = self.emit_default_val(&self.ret_ty.clone())?;
+                self.emit_return_val(&zero_val);
+            }
+        }
+
+        self.pop_scope();
+        Ok(())
+    }
+
+    fn emit_default_val(&mut self, ty: &ClType) -> Result<ClVal, String> {
+        match ty {
+            ClType::Unit => Ok(ClVal::Unit),
+            ClType::Bool | ClType::U8 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I8, 0))),
+            ClType::U32 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I32, 0))),
+            ClType::Int | ClType::U64 => {
+                Ok(ClVal::Scalar(self.builder.ins().iconst(types::I64, 0)))
+            }
+            ClType::Float => Ok(ClVal::Scalar(self.builder.ins().f64const(0.0))),
+            ClType::Array(_) => Ok(ClVal::Scalar(self.builder.ins().iconst(self.ptr_ty, 0))),
+            ClType::Tuple(elems) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    out.push(self.emit_default_val(e)?);
+                }
+                Ok(ClVal::Tuple(out))
+            }
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        block: &Block,
+        expected_tail_ty: Option<&ClType>,
+    ) -> Result<Option<(ClType, ClVal)>, String> {
+        self.push_scope();
+        for stmt in &block.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(stmt)?;
+        }
+        let result = if !self.terminated {
+            if let Some(tail) = &block.tail_expr {
+                Some(self.lower_expr(tail, expected_tail_ty)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.pop_scope();
+        Ok(result)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {
+                // Grade-0 erasure guarantee: emit ZERO Cranelift instructions.
+                Ok(())
+            }
+            Stmt::Let {
+                name,
+                grade,
+                ty,
+                value,
+                ..
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(TypeExpr::is_view) {
+                    return Ok(());
+                }
+                let hint = match ty {
+                    Some(t) => Some(ClType::from_type_expr(t)?),
+                    None => None,
+                };
+                let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
+                let target_ty = hint.unwrap_or_else(|| val_ty.clone());
+                let coerced = self.coerce_val(val, &val_ty, &target_ty)?;
+                self.declare_binding(name, target_ty, &coerced)
+            }
+            Stmt::LetTuple {
+                bindings,
+                grade,
+                ty,
+                value,
+                ..
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(TypeExpr::is_view) {
+                    return Ok(());
+                }
+                let hint = match ty {
+                    Some(t) => Some(ClType::from_type_expr(t)?),
+                    None => None,
+                };
+                let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
+                let (elem_tys, elem_vals) = match (val_ty, val) {
+                    (ClType::Tuple(ts), ClVal::Tuple(vs)) if ts.len() == bindings.len() => (ts, vs),
+                    (other_ty, _) => {
+                        return Err(format!(
+                            "let-tuple expected {}-element tuple, got `{other_ty:?}`",
+                            bindings.len()
+                        ));
+                    }
+                };
+                for ((b, et), ev) in bindings.iter().zip(elem_tys).zip(elem_vals) {
+                    self.declare_binding(&b.name, et, &ev)?;
+                }
+                Ok(())
+            }
+            Stmt::Assign { name, value, .. } => {
+                let (var_ty, slot) = self
+                    .lookup_var(name)
+                    .ok_or_else(|| format!("assign to unknown variable `{name}`"))?;
+                let (val_ty, val) = self.lower_expr(value, Some(&var_ty))?;
+                let coerced = self.coerce_val(val, &val_ty, &var_ty)?;
+                self.write_slot(&slot, &coerced)
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let (arr_ty, slot) = self
+                    .lookup_var(target)
+                    .ok_or_else(|| format!("index assign to unknown array `{target}`"))?;
+                let elem_ty = match &arr_ty {
+                    ClType::Array(et) => (**et).clone(),
+                    other => {
+                        return Err(format!(
+                            "index assign target `{target}` is not an Array (got {other:?})"
+                        ));
+                    }
+                };
+                let arr_ptr = self.read_slot(&slot).as_scalar()?;
+                let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
+                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
+                let (val_ty, val) = self.lower_expr(value, Some(&elem_ty))?;
+                let coerced = self.coerce_val(val, &val_ty, &elem_ty)?;
+                self.emit_array_store(arr_ptr, idx_i64, &elem_ty, coerced.as_scalar()?)
+            }
+            Stmt::Return { value, .. } => {
+                let target_ret = self.ret_ty.clone();
+                let (val_ty, val) = self.lower_expr(value, Some(&target_ret))?;
+                let coerced = self.coerce_val(val, &val_ty, &target_ret)?;
+                self.emit_return_val(&coerced);
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let (cond_ty, cond_val) = self.lower_expr(cond, Some(&ClType::Bool))?;
+                let cond_i8 = self.coerce_to_bool(cond_val.as_scalar()?, &cond_ty)?;
+
+                let then_cl = self.builder.create_block();
+                let else_cl = self.builder.create_block();
+                let merge_cl = self.builder.create_block();
+
+                self.builder
+                    .ins()
+                    .brif(cond_i8, then_cl, &[], else_cl, &[]);
+                self.builder.seal_block(then_cl);
+                self.builder.seal_block(else_cl);
+
+                // Lower `then` branch.
+                self.builder.switch_to_block(then_cl);
+                self.terminated = false;
+                let _ = self.lower_block(then_block, None)?;
+                let then_falls = !self.terminated;
+                if then_falls {
+                    self.builder.ins().jump(merge_cl, &[]);
+                }
+
+                // Lower `else` branch.
+                self.builder.switch_to_block(else_cl);
+                self.terminated = false;
+                if let Some(eb) = else_block {
+                    let _ = self.lower_block(eb, None)?;
+                }
+                let else_falls = !self.terminated;
+                if else_falls {
+                    self.builder.ins().jump(merge_cl, &[]);
+                }
+
+                self.builder.seal_block(merge_cl);
+                if then_falls || else_falls {
+                    self.builder.switch_to_block(merge_cl);
+                    self.terminated = false;
+                } else {
+                    self.terminated = true;
+                }
+                Ok(())
+            }
+            Stmt::While { cond, body, .. } => {
+                let header_cl = self.builder.create_block();
+                let body_cl = self.builder.create_block();
+                let exit_cl = self.builder.create_block();
+
+                self.builder.ins().jump(header_cl, &[]);
+
+                self.builder.switch_to_block(header_cl);
+                self.terminated = false;
+                let (cond_ty, cond_val) = self.lower_expr(cond, Some(&ClType::Bool))?;
+                let cond_i8 = self.coerce_to_bool(cond_val.as_scalar()?, &cond_ty)?;
+                self.builder
+                    .ins()
+                    .brif(cond_i8, body_cl, &[], exit_cl, &[]);
+                self.builder.seal_block(body_cl);
+
+                self.builder.switch_to_block(body_cl);
+                self.terminated = false;
+                self.loop_stack.push((header_cl, exit_cl));
+                let body_res = self.lower_block(body, None);
+                self.loop_stack.pop();
+                let _ = body_res?;
+                if !self.terminated {
+                    self.builder.ins().jump(header_cl, &[]);
+                }
+
+                self.builder.seal_block(header_cl);
+                self.builder.seal_block(exit_cl);
+                self.builder.switch_to_block(exit_cl);
+                self.terminated = false;
+                Ok(())
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                let (start_ty, start_val) = self.lower_expr(start, Some(&ClType::Int))?;
+                let start_i64 = self.coerce_int(start_val.as_scalar()?, &start_ty, &ClType::Int)?;
+                let (end_ty, end_val) = self.lower_expr(end, Some(&ClType::Int))?;
+                let end_i64 = self.coerce_int(end_val.as_scalar()?, &end_ty, &ClType::Int)?;
+
+                let iter_var = self.builder.declare_var(types::I64);
+                self.builder.def_var(iter_var, start_i64);
+
+                let header_cl = self.builder.create_block();
+                let body_cl = self.builder.create_block();
+                let step_cl = self.builder.create_block();
+                let exit_cl = self.builder.create_block();
+
+                self.builder.ins().jump(header_cl, &[]);
+
+                self.builder.switch_to_block(header_cl);
+                self.terminated = false;
+                let cur = self.builder.use_var(iter_var);
+                let cc = if *inclusive {
+                    IntCC::SignedLessThanOrEqual
+                } else {
+                    IntCC::SignedLessThan
+                };
+                let cond = self.builder.ins().icmp(cc, cur, end_i64);
+                self.builder.ins().brif(cond, body_cl, &[], exit_cl, &[]);
+                self.builder.seal_block(body_cl);
+
+                self.builder.switch_to_block(body_cl);
+                self.terminated = false;
+                self.push_scope();
+                if var != "_"
+                    && let Some(scope) = self.scopes.last_mut()
+                {
+                    scope.insert(var.clone(), (ClType::Int, VarSlot::Scalar(iter_var)));
+                }
+                self.loop_stack.push((step_cl, exit_cl));
+                let body_res = self.lower_block(body, None);
+                self.loop_stack.pop();
+                self.pop_scope();
+                let _ = body_res?;
+
+                if !self.terminated {
+                    self.builder.ins().jump(step_cl, &[]);
+                }
+                self.builder.seal_block(step_cl);
+                self.builder.switch_to_block(step_cl);
+                self.terminated = false;
+                let cur_end = self.builder.use_var(iter_var);
+                let next = self.builder.ins().iadd_imm_s(cur_end, 1);
+                self.builder.def_var(iter_var, next);
+                self.builder.ins().jump(header_cl, &[]);
+
+                self.builder.seal_block(header_cl);
+                self.builder.seal_block(exit_cl);
+                self.builder.switch_to_block(exit_cl);
+                self.terminated = false;
+                Ok(())
+            }
+            Stmt::Loop { body, .. } => {
+                let header_cl = self.builder.create_block();
+                let exit_cl = self.builder.create_block();
+                self.builder.ins().jump(header_cl, &[]);
+
+                self.builder.switch_to_block(header_cl);
+                self.terminated = false;
+                self.loop_stack.push((header_cl, exit_cl));
+                let body_res = self.lower_block(body, None);
+                self.loop_stack.pop();
+                let _ = body_res?;
+                if !self.terminated {
+                    self.builder.ins().jump(header_cl, &[]);
+                }
+
+                self.builder.seal_block(header_cl);
+                self.builder.seal_block(exit_cl);
+                self.builder.switch_to_block(exit_cl);
+                self.terminated = false;
+                Ok(())
+            }
+            Stmt::Break { .. } => {
+                let Some(&(_, break_blk)) = self.loop_stack.last() else {
+                    return Err("`break` outside loop in Cranelift backend".to_string());
+                };
+                self.builder.ins().jump(break_blk, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+            Stmt::Continue { .. } => {
+                let Some(&(cont_blk, _)) = self.loop_stack.last() else {
+                    return Err("`continue` outside loop in Cranelift backend".to_string());
+                };
+                self.builder.ins().jump(cont_blk, &[]);
+                self.terminated = true;
+                Ok(())
+            }
+            Stmt::Defer { body, cleanup, .. } => {
+                let _ = self.lower_block(body, None)?;
+                if !self.terminated {
+                    let _ = self.lower_expr(cleanup, None)?;
+                }
+                Ok(())
+            }
+            Stmt::Expr { expr, .. } => {
+                let _ = self.lower_expr(expr, None)?;
+                Ok(())
+            }
+            other => Err(format!(
+                "unsupported statement `{other:?}` in Cranelift backend"
+            )),
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        match expr {
+            Expr::Unit(_)
+            | Expr::ObsProbe { .. }
+            | Expr::ObsDiagram { .. }
+            | Expr::DefEq { .. } => Ok((ClType::Unit, ClVal::Unit)),
+            Expr::Bool(b, _) => {
+                let v = self.builder.ins().iconst(types::I8, i64::from(*b));
+                Ok((ClType::Bool, ClVal::Scalar(v)))
+            }
+            Expr::Int(n, _) => {
+                let target_ty = match hint {
+                    Some(t) if t.is_int_like() => t.clone(),
+                    _ => ClType::Int,
+                };
+                let ir_ty = target_ty.ir_scalar_type(self.ptr_ty)?;
+                let v = self.builder.ins().iconst(ir_ty, *n as i64);
+                Ok((target_ty, ClVal::Scalar(v)))
+            }
+            Expr::Float(s, _) => {
+                let f: f64 = s
+                    .parse()
+                    .map_err(|e| format!("invalid float literal `{s}`: {e}"))?;
+                let v = self.builder.ins().f64const(f);
+                Ok((ClType::Float, ClVal::Scalar(v)))
+            }
+            Expr::Var(name, _) => {
+                let (ty, slot) = self
+                    .lookup_var(name)
+                    .ok_or_else(|| format!("unknown variable `{name}` in Cranelift lowering"))?;
+                let val = self.read_slot(&slot);
+                Ok((ty, val))
+            }
+            Expr::Unary { op, operand, .. } => {
+                let (ty, val) = self.lower_expr(operand, hint)?;
+                let s = val.as_scalar()?;
+                match op {
+                    UnOp::Neg => {
+                        if ty == ClType::Float {
+                            Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fneg(s))))
+                        } else if ty.is_int_like() {
+                            Ok((ty, ClVal::Scalar(self.builder.ins().ineg(s))))
+                        } else {
+                            Err(format!("cannot negate type `{ty:?}`"))
+                        }
+                    }
+                    UnOp::Not => {
+                        if ty == ClType::Bool {
+                            Ok((ClType::Bool, ClVal::Scalar(self.builder.ins().bxor_imm_s(s, 1))))
+                        } else if ty.is_int_like() {
+                            Ok((ty, ClVal::Scalar(self.builder.ins().bnot(s))))
+                        } else {
+                            Err(format!("cannot apply `!` to type `{ty:?}`"))
+                        }
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => Err(format!("unsupported unary op `{op:?}` in Cranelift backend")),
+                }
+            }
+            Expr::Binary { op, lhs, rhs, .. } => self.lower_binary(*op, lhs, rhs, hint),
+            Expr::Call { callee, args, .. } => self.lower_call(callee, args, hint),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => self.lower_method_call(receiver, method, args),
+            Expr::Index { base, index, .. } => {
+                let (base_ty, base_val) = self.lower_expr(base, None)?;
+                let elem_ty = match base_ty {
+                    ClType::Array(et) => *et,
+                    other => {
+                        return Err(format!(
+                            "cannot index into non-Array type `{other:?}` in Cranelift backend"
+                        ));
+                    }
+                };
+                let arr_ptr = base_val.as_scalar()?;
+                let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
+                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
+                let loaded = self.emit_array_load(arr_ptr, idx_i64, &elem_ty)?;
+                Ok((elem_ty, ClVal::Scalar(loaded)))
+            }
+            Expr::Tuple(elems, _) => {
+                let hint_elems = match hint {
+                    Some(ClType::Tuple(ts)) if ts.len() == elems.len() => Some(ts.as_slice()),
+                    _ => None,
+                };
+                let mut tys = Vec::with_capacity(elems.len());
+                let mut vals = Vec::with_capacity(elems.len());
+                for (i, e) in elems.iter().enumerate() {
+                    let eh = hint_elems.map(|ts| &ts[i]);
+                    let (t, v) = self.lower_expr(e, eh)?;
+                    tys.push(t);
+                    vals.push(v);
+                }
+                Ok((ClType::Tuple(tys), ClVal::Tuple(vals)))
+            }
+            Expr::Field { base, field, .. } => {
+                let (base_ty, base_val) = self.lower_expr(base, None)?;
+                match (base_ty, base_val) {
+                    (ClType::Tuple(ts), ClVal::Tuple(vs)) => {
+                        let idx: usize = field.parse().map_err(|_| {
+                            format!("invalid tuple field `.{field}` in Cranelift backend")
+                        })?;
+                        if idx >= ts.len() || idx >= vs.len() {
+                            return Err(format!(
+                                "tuple field `.{idx}` out of bounds (len {})",
+                                ts.len()
+                            ));
+                        }
+                        Ok((ts[idx].clone(), vs[idx].clone()))
+                    }
+                    (other, _) => Err(format!(
+                        "unsupported field access `.{field}` on `{other:?}` in Cranelift backend"
+                    )),
+                }
+            }
+            Expr::ArrayLit(elems, _) => {
+                let elem_hint = match hint {
+                    Some(ClType::Array(et)) => Some((**et).clone()),
+                    _ => None,
+                };
+                let mut lowered = Vec::with_capacity(elems.len());
+                let mut elem_ty = elem_hint.clone();
+                for e in elems {
+                    let (t, v) = self.lower_expr(e, elem_ty.as_ref())?;
+                    if elem_ty.is_none() {
+                        elem_ty = Some(t.clone());
+                    }
+                    let target = elem_ty.clone().unwrap_or(ClType::Int);
+                    let cv = self.coerce_val(v, &t, &target)?;
+                    lowered.push(cv.as_scalar()?);
+                }
+                let final_elem_ty = elem_ty.unwrap_or(ClType::Int);
+                let len_val = self.builder.ins().iconst(types::I64, elems.len() as i64);
+                let esz_val = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, final_elem_ty.elem_size_bytes());
+                let alloc_id = self.runtime.array_alloc(self.module)?;
+                let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
+                let call = self.builder.ins().call(alloc_ref, &[len_val, esz_val]);
+                let arr_ptr = self.builder.inst_results(call)[0];
+                for (i, val) in lowered.into_iter().enumerate() {
+                    let idx_v = self.builder.ins().iconst(types::I64, i as i64);
+                    self.emit_array_store(arr_ptr, idx_v, &final_elem_ty, val)?;
+                }
+                Ok((ClType::Array(Box::new(final_elem_ty)), ClVal::Scalar(arr_ptr)))
+            }
+            Expr::Region { body, .. } | Expr::Block(body) => {
+                match self.lower_block(body, hint)? {
+                    Some(pair) => Ok(pair),
+                    None => Ok((ClType::Unit, ClVal::Unit)),
+                }
+            }
+            Expr::Provide { .. } => Err(
+                "effect handler `provide` expressions are not lowered by the Cranelift compute backend"
+                    .to_string(),
+            ),
+            other => Err(format!(
+                "unsupported expression `{other:?}` in Cranelift backend"
+            )),
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        // Short-circuit boolean operators (`&&`, `||`, `=>`).
+        match op {
+            BinOp::And => {
+                let (lt, lv) = self.lower_expr(lhs, Some(&ClType::Bool))?;
+                let l_i8 = self.coerce_to_bool(lv.as_scalar()?, &lt)?;
+                let rhs_blk = self.builder.create_block();
+                let merge_blk = self.builder.create_block();
+                self.builder.append_block_param(merge_blk, types::I8);
+                let zero = self.builder.ins().iconst(types::I8, 0);
+                self.builder
+                    .ins()
+                    .brif(l_i8, rhs_blk, &[], merge_blk, &[BlockArg::Value(zero)]);
+                self.builder.seal_block(rhs_blk);
+
+                self.builder.switch_to_block(rhs_blk);
+                self.terminated = false;
+                let (rt, rv) = self.lower_expr(rhs, Some(&ClType::Bool))?;
+                let r_i8 = self.coerce_to_bool(rv.as_scalar()?, &rt)?;
+                self.builder
+                    .ins()
+                    .jump(merge_blk, &[BlockArg::Value(r_i8)]);
+                self.builder.seal_block(merge_blk);
+
+                self.builder.switch_to_block(merge_blk);
+                self.terminated = false;
+                let res = self.builder.block_params(merge_blk)[0];
+                return Ok((ClType::Bool, ClVal::Scalar(res)));
+            }
+            BinOp::Or => {
+                let (lt, lv) = self.lower_expr(lhs, Some(&ClType::Bool))?;
+                let l_i8 = self.coerce_to_bool(lv.as_scalar()?, &lt)?;
+                let rhs_blk = self.builder.create_block();
+                let merge_blk = self.builder.create_block();
+                self.builder.append_block_param(merge_blk, types::I8);
+                let one = self.builder.ins().iconst(types::I8, 1);
+                self.builder
+                    .ins()
+                    .brif(l_i8, merge_blk, &[BlockArg::Value(one)], rhs_blk, &[]);
+                self.builder.seal_block(rhs_blk);
+
+                self.builder.switch_to_block(rhs_blk);
+                self.terminated = false;
+                let (rt, rv) = self.lower_expr(rhs, Some(&ClType::Bool))?;
+                let r_i8 = self.coerce_to_bool(rv.as_scalar()?, &rt)?;
+                self.builder
+                    .ins()
+                    .jump(merge_blk, &[BlockArg::Value(r_i8)]);
+                self.builder.seal_block(merge_blk);
+
+                self.builder.switch_to_block(merge_blk);
+                self.terminated = false;
+                let res = self.builder.block_params(merge_blk)[0];
+                return Ok((ClType::Bool, ClVal::Scalar(res)));
+            }
+            BinOp::Implies => {
+                let (lt, lv) = self.lower_expr(lhs, Some(&ClType::Bool))?;
+                let l_i8 = self.coerce_to_bool(lv.as_scalar()?, &lt)?;
+                let not_l = self.builder.ins().bxor_imm_s(l_i8, 1);
+                let (rt, rv) = self.lower_expr(rhs, Some(&ClType::Bool))?;
+                let r_i8 = self.coerce_to_bool(rv.as_scalar()?, &rt)?;
+                let res = self.builder.ins().bor(not_l, r_i8);
+                return Ok((ClType::Bool, ClVal::Scalar(res)));
+            }
+            _ => {}
+        }
+
+        let op_hint = match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => None,
+            _ => hint.filter(|t| t.is_int_like() || **t == ClType::Float),
+        };
+        let (lt, lv) = self.lower_expr(lhs, op_hint)?;
+        let rhs_hint = if lt.is_int_like() || lt == ClType::Float || lt == ClType::Bool {
+            Some(&lt)
+        } else {
+            op_hint
+        };
+        let (rt, rv) = self.lower_expr(rhs, rhs_hint)?;
+
+        let l_s = lv.as_scalar()?;
+        let r_s = rv.as_scalar()?;
+
+        // Floating-point arithmetic and comparisons.
+        if lt == ClType::Float || rt == ClType::Float {
+            let lf = self.coerce_to_f64(l_s, &lt)?;
+            let rf = self.coerce_to_f64(r_s, &rt)?;
+            return match op {
+                BinOp::Add => Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fadd(lf, rf)))),
+                BinOp::Sub => Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fsub(lf, rf)))),
+                BinOp::Mul => Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fmul(lf, rf)))),
+                BinOp::Div => Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fdiv(lf, rf)))),
+                BinOp::Eq => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::Equal, lf, rf)),
+                )),
+                BinOp::Ne => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::NotEqual, lf, rf)),
+                )),
+                BinOp::Lt => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::LessThan, lf, rf)),
+                )),
+                BinOp::Le => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::LessThanOrEqual, lf, rf)),
+                )),
+                BinOp::Gt => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::GreaterThan, lf, rf)),
+                )),
+                BinOp::Ge => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lf, rf)),
+                )),
+                _ => Err(format!("unsupported float binary op `{op:?}`")),
+            };
+        }
+
+        // Boolean equality / inequality.
+        if lt == ClType::Bool && rt == ClType::Bool {
+            return match op {
+                BinOp::Eq => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(IntCC::Equal, l_s, r_s)),
+                )),
+                BinOp::Ne => Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(IntCC::NotEqual, l_s, r_s)),
+                )),
+                _ => Err(format!("unsupported bool binary op `{op:?}`")),
+            };
+        }
+
+        // Integer arithmetic, bitwise, and comparisons.
+        let common = common_int_type(&lt, &rt)?;
+        let li = self.coerce_int(l_s, &lt, &common)?;
+        let ri = self.coerce_int(r_s, &rt, &common)?;
+        let unsigned = common.is_unsigned();
+
+        match op {
+            BinOp::Add => Ok((common, ClVal::Scalar(self.builder.ins().iadd(li, ri)))),
+            BinOp::Sub => Ok((common, ClVal::Scalar(self.builder.ins().isub(li, ri)))),
+            BinOp::Mul => Ok((common, ClVal::Scalar(self.builder.ins().imul(li, ri)))),
+            BinOp::Div => {
+                let res = if unsigned {
+                    self.builder.ins().udiv(li, ri)
+                } else {
+                    self.builder.ins().sdiv(li, ri)
+                };
+                Ok((common, ClVal::Scalar(res)))
+            }
+            BinOp::Rem => {
+                let res = if unsigned {
+                    self.builder.ins().urem(li, ri)
+                } else {
+                    self.builder.ins().srem(li, ri)
+                };
+                Ok((common, ClVal::Scalar(res)))
+            }
+            BinOp::BitAnd => Ok((common, ClVal::Scalar(self.builder.ins().band(li, ri)))),
+            BinOp::BitOr => Ok((common, ClVal::Scalar(self.builder.ins().bor(li, ri)))),
+            BinOp::BitXor => Ok((common, ClVal::Scalar(self.builder.ins().bxor(li, ri)))),
+            BinOp::Shl => Ok((common, ClVal::Scalar(self.builder.ins().ishl(li, ri)))),
+            BinOp::Shr => {
+                let res = if unsigned {
+                    self.builder.ins().ushr(li, ri)
+                } else {
+                    self.builder.ins().sshr(li, ri)
+                };
+                Ok((common, ClVal::Scalar(res)))
+            }
+            BinOp::Eq => Ok((
+                ClType::Bool,
+                ClVal::Scalar(self.builder.ins().icmp(IntCC::Equal, li, ri)),
+            )),
+            BinOp::Ne => Ok((
+                ClType::Bool,
+                ClVal::Scalar(self.builder.ins().icmp(IntCC::NotEqual, li, ri)),
+            )),
+            BinOp::Lt => {
+                let cc = if unsigned {
+                    IntCC::UnsignedLessThan
+                } else {
+                    IntCC::SignedLessThan
+                };
+                Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(cc, li, ri)),
+                ))
+            }
+            BinOp::Le => {
+                let cc = if unsigned {
+                    IntCC::UnsignedLessThanOrEqual
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                };
+                Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(cc, li, ri)),
+                ))
+            }
+            BinOp::Gt => {
+                let cc = if unsigned {
+                    IntCC::UnsignedGreaterThan
+                } else {
+                    IntCC::SignedGreaterThan
+                };
+                Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(cc, li, ri)),
+                ))
+            }
+            BinOp::Ge => {
+                let cc = if unsigned {
+                    IntCC::UnsignedGreaterThanOrEqual
+                } else {
+                    IntCC::SignedGreaterThanOrEqual
+                };
+                Ok((
+                    ClType::Bool,
+                    ClVal::Scalar(self.builder.ins().icmp(cc, li, ri)),
+                ))
+            }
+            _ => Err(format!("unsupported binary op `{op:?}` in Cranelift backend")),
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        // Builtin intrinsics.
+        match (callee, args.len()) {
+            ("sqrt_f64", 1) => {
+                let (t, v) = self.lower_expr(&args[0], Some(&ClType::Float))?;
+                let f = self.coerce_to_f64(v.as_scalar()?, &t)?;
+                return Ok((ClType::Float, ClVal::Scalar(self.builder.ins().sqrt(f))));
+            }
+            ("abs_f64", 1) => {
+                let (t, v) = self.lower_expr(&args[0], Some(&ClType::Float))?;
+                let f = self.coerce_to_f64(v.as_scalar()?, &t)?;
+                return Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fabs(f))));
+            }
+            ("int_to_float", 1) => {
+                let (t, v) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let f = self.coerce_to_f64(v.as_scalar()?, &t)?;
+                return Ok((ClType::Float, ClVal::Scalar(f)));
+            }
+            ("float_to_int", 1) => {
+                let (t, v) = self.lower_expr(&args[0], Some(&ClType::Float))?;
+                let f = self.coerce_to_f64(v.as_scalar()?, &t)?;
+                let i = self.builder.ins().fcvt_to_sint_sat(types::I64, f);
+                return Ok((ClType::Int, ClVal::Scalar(i)));
+            }
+            ("declassify_ct", 1) => {
+                return self.lower_expr(&args[0], hint);
+            }
+            ("Array::fill", 2) => {
+                let (len_ty, len_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let len_i64 = self.coerce_int(len_val.as_scalar()?, &len_ty, &ClType::Int)?;
+                let elem_hint = match hint {
+                    Some(ClType::Array(et)) => Some((**et).clone()),
+                    _ => None,
+                };
+                let (init_ty, init_val) = self.lower_expr(&args[1], elem_hint.as_ref())?;
+                let target_elem_ty = elem_hint.unwrap_or_else(|| init_ty.clone());
+                let coerced_init = self.coerce_val(init_val, &init_ty, &target_elem_ty)?;
+                let init_s = coerced_init.as_scalar()?;
+
+                let fill_id = match target_elem_ty {
+                    ClType::Int | ClType::U64 => self.runtime.array_fill_i64(self.module)?,
+                    ClType::Float => self.runtime.array_fill_f64(self.module)?,
+                    ClType::U32 => self.runtime.array_fill_i32(self.module)?,
+                    ClType::Bool | ClType::U8 => self.runtime.array_fill_i8(self.module)?,
+                    ref other => {
+                        return Err(format!(
+                            "Array::fill unsupported element type `{other:?}`"
+                        ));
+                    }
+                };
+                let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
+                let ptr = self.builder.inst_results(call)[0];
+                return Ok((ClType::Array(Box::new(target_elem_ty)), ClVal::Scalar(ptr)));
+            }
+            ("Array::len", 1) => {
+                let (arr_ty, arr_val) = self.lower_expr(&args[0], None)?;
+                if !matches!(arr_ty, ClType::Array(_)) {
+                    return Err(format!("Array::len expected Array, got `{arr_ty:?}`"));
+                }
+                let ptr = arr_val.as_scalar()?;
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), ptr, 0);
+                return Ok((ClType::Int, ClVal::Scalar(len)));
+            }
+            ("Array::clone", 1) => {
+                let (arr_ty, arr_val) = self.lower_expr(&args[0], hint)?;
+                if !matches!(arr_ty, ClType::Array(_)) {
+                    return Err(format!("Array::clone expected Array, got `{arr_ty:?}`"));
+                }
+                let ptr = arr_val.as_scalar()?;
+                let clone_id = self.runtime.array_clone(self.module)?;
+                let clone_ref = self.module.declare_func_in_func(clone_id, self.builder.func);
+                let call = self.builder.ins().call(clone_ref, &[ptr]);
+                let cloned = self.builder.inst_results(call)[0];
+                return Ok((arr_ty, ClVal::Scalar(cloned)));
+            }
+            ("carry_split", 2) => {
+                let (xt, xv) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let x_i64 = self.coerce_int(xv.as_scalar()?, &xt, &ClType::Int)?;
+                let (wt, wv) = self.lower_expr(&args[1], Some(&ClType::Int))?;
+                let w_i64 = self.coerce_int(wv.as_scalar()?, &wt, &ClType::Int)?;
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let shifted = self.builder.ins().ishl(one, w_i64);
+                let mask = self.builder.ins().isub(shifted, one);
+                let lo = self.builder.ins().band(x_i64, mask);
+                let hi = self.builder.ins().sshr(x_i64, w_i64);
+                return Ok((
+                    ClType::Tuple(vec![ClType::Int, ClType::Int]),
+                    ClVal::Tuple(vec![ClVal::Scalar(lo), ClVal::Scalar(hi)]),
+                ));
+            }
+            _ => {}
+        }
+
+        // User-defined function call.
+        let sig_info = self
+            .fn_sigs
+            .get(callee)
+            .ok_or_else(|| format!("unknown function `{callee}` in Cranelift backend"))?
+            .clone();
+        if sig_info.param_tys.len() != args.len() {
+            return Err(format!(
+                "function `{callee}` expects {} arg(s), got {}",
+                sig_info.param_tys.len(),
+                args.len()
+            ));
+        }
+
+        let mut flat_args = Vec::new();
+        let mut sret_addr_and_types: Option<(Value, Vec<Type>)> = None;
+        if sig_info.uses_sret {
+            let mut ret_flat = Vec::new();
+            sig_info.ret_ty.flatten_ir_types(self.ptr_ty, &mut ret_flat);
+            let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (ret_flat.len() as u32) * 8,
+                3,
+            ));
+            let addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+            flat_args.push(addr);
+            sret_addr_and_types = Some((addr, ret_flat));
+        }
+        for (arg_expr, param_ty) in args.iter().zip(sig_info.param_tys.iter()) {
+            let (at, av) = self.lower_expr(arg_expr, Some(param_ty))?;
+            let coerced = self.coerce_val(av, &at, param_ty)?;
+            coerced.flatten_values(&mut flat_args);
+        }
+
+        let callee_ref = self
+            .module
+            .declare_func_in_func(sig_info.func_id, self.builder.func);
+        let call = self.builder.ins().call(callee_ref, &flat_args);
+        let results: Vec<Value> = if let Some((addr, ret_flat)) = sret_addr_and_types {
+            ret_flat
+                .iter()
+                .enumerate()
+                .map(|(i, &ir_ty)| {
+                    self.builder
+                        .ins()
+                        .load(ir_ty, MemFlagsData::new(), addr, (i as i32) * 8)
+                })
+                .collect()
+        } else {
+            self.builder.inst_results(call).to_vec()
+        };
+        let mut cursor = 0usize;
+        let ret_val = ClVal::unflatten(&sig_info.ret_ty, &results, &mut cursor)?;
+        Ok((sig_info.ret_ty, ret_val))
+    }
+
+    fn lower_method_call(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<(ClType, ClVal), String> {
+        let (recv_ty, recv_val) = self.lower_expr(receiver, None)?;
+        match (&recv_ty, method) {
+            (ClType::Array(_), "len") if args.is_empty() => {
+                let ptr = recv_val.as_scalar()?;
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::new(), ptr, 0);
+                Ok((ClType::Int, ClVal::Scalar(len)))
+            }
+            (ClType::Array(_), "borrow") => Ok((recv_ty, recv_val)),
+            (ClType::Array(elem_ty), "get") if args.len() == 1 => {
+                let ptr = recv_val.as_scalar()?;
+                let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
+                let loaded = self.emit_array_load(ptr, idx_i64, elem_ty)?;
+                Ok(((**elem_ty).clone(), ClVal::Scalar(loaded)))
+            }
+            (ClType::Array(elem_ty), "set_inplace") if args.len() == 2 => {
+                let ptr = recv_val.as_scalar()?;
+                let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
+                let (val_ty, val) = self.lower_expr(&args[1], Some(elem_ty))?;
+                let coerced = self.coerce_val(val, &val_ty, elem_ty)?;
+                self.emit_array_store(ptr, idx_i64, elem_ty, coerced.as_scalar()?)?;
+                Ok((recv_ty, ClVal::Scalar(ptr)))
+            }
+            _ => Err(format!(
+                "unsupported method `.{method}` on `{recv_ty:?}` in Cranelift backend"
+            )),
+        }
+    }
+
+    fn emit_array_elem_addr(
+        &mut self,
+        arr_ptr: Value,
+        idx_i64: Value,
+        elem_ty: &ClType,
+    ) -> Value {
+        let esz = elem_ty.elem_size_bytes();
+        let byte_off = if esz == 1 {
+            idx_i64
+        } else {
+            self.builder.ins().imul_imm_s(idx_i64, esz)
+        };
+        let data_ptr = self.builder.ins().iadd_imm_s(arr_ptr, 16);
+        self.builder.ins().iadd(data_ptr, byte_off)
+    }
+
+    fn emit_array_load(
+        &mut self,
+        arr_ptr: Value,
+        idx_i64: Value,
+        elem_ty: &ClType,
+    ) -> Result<Value, String> {
+        let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
+        let ir_ty = elem_ty.ir_scalar_type(self.ptr_ty)?;
+        Ok(self.builder.ins().load(ir_ty, MemFlagsData::new(), addr, 0))
+    }
+
+    fn emit_array_store(
+        &mut self,
+        arr_ptr: Value,
+        idx_i64: Value,
+        elem_ty: &ClType,
+        val: Value,
+    ) -> Result<(), String> {
+        let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
+        self.builder.ins().store(MemFlagsData::new(), val, addr, 0);
+        Ok(())
+    }
+
+    fn coerce_val(&mut self, val: ClVal, from: &ClType, to: &ClType) -> Result<ClVal, String> {
+        if from == to {
+            return Ok(val);
+        }
+        match (from, to) {
+            (a, b) if a.is_int_like() && b.is_int_like() => {
+                let v = self.coerce_int(val.as_scalar()?, a, b)?;
+                Ok(ClVal::Scalar(v))
+            }
+            (ClType::Tuple(fs), ClType::Tuple(ts)) if fs.len() == ts.len() => {
+                let ClVal::Tuple(vs) = val else {
+                    return Err("expected tuple value during coercion".to_string());
+                };
+                let mut out = Vec::with_capacity(vs.len());
+                for ((v, f), t) in vs.into_iter().zip(fs.iter()).zip(ts.iter()) {
+                    out.push(self.coerce_val(v, f, t)?);
+                }
+                Ok(ClVal::Tuple(out))
+            }
+            (ClType::Array(_), ClType::Array(_)) => Ok(val),
+            _ => Err(format!(
+                "cannot coerce Cranelift value from `{from:?}` to `{to:?}`"
+            )),
+        }
+    }
+
+    fn coerce_int(&mut self, val: Value, from: &ClType, to: &ClType) -> Result<Value, String> {
+        let from_ty = from.ir_scalar_type(self.ptr_ty)?;
+        let to_ty = to.ir_scalar_type(self.ptr_ty)?;
+        if from_ty == to_ty {
+            return Ok(val);
+        }
+        if to_ty.bits() > from_ty.bits() {
+            if from.is_unsigned() {
+                Ok(self.builder.ins().uextend(to_ty, val))
+            } else {
+                Ok(self.builder.ins().sextend(to_ty, val))
+            }
+        } else {
+            Ok(self.builder.ins().ireduce(to_ty, val))
+        }
+    }
+
+    fn coerce_to_bool(&mut self, val: Value, from: &ClType) -> Result<Value, String> {
+        if *from == ClType::Bool {
+            return Ok(val);
+        }
+        if from.is_int_like() {
+            let zero = self
+                .builder
+                .ins()
+                .iconst(from.ir_scalar_type(self.ptr_ty)?, 0);
+            return Ok(self.builder.ins().icmp(IntCC::NotEqual, val, zero));
+        }
+        Err(format!("expected Bool condition, got `{from:?}`"))
+    }
+
+    fn coerce_to_f64(&mut self, val: Value, from: &ClType) -> Result<Value, String> {
+        match from {
+            ClType::Float => Ok(val),
+            ClType::Int => Ok(self.builder.ins().fcvt_from_sint(types::F64, val)),
+            ClType::U64 => Ok(self.builder.ins().fcvt_from_uint(types::F64, val)),
+            ClType::U32 | ClType::U8 => {
+                let wide = self.builder.ins().uextend(types::I64, val);
+                Ok(self.builder.ins().fcvt_from_uint(types::F64, wide))
+            }
+            other => Err(format!("cannot convert `{other:?}` to Float")),
+        }
+    }
+}
+
+fn common_int_type(a: &ClType, b: &ClType) -> Result<ClType, String> {
+    if !a.is_int_like() || !b.is_int_like() {
+        return Err(format!("expected integer operands, got `{a:?}` and `{b:?}`"));
+    }
+    if a == b {
+        return Ok(a.clone());
+    }
+    if matches!(a, ClType::Int) || matches!(b, ClType::Int) {
+        return Ok(ClType::Int);
+    }
+    if matches!(a, ClType::U64) || matches!(b, ClType::U64) {
+        return Ok(ClType::U64);
+    }
+    if matches!(a, ClType::U32) || matches!(b, ClType::U32) {
+        return Ok(ClType::U32);
+    }
+    Ok(ClType::U8)
+}
+
+// ============================================================================
+// Exported `main() -> i32` Wrapper Emission
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn emit_main_wrapper(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    runtime: &mut RuntimeImports,
+    fn_sigs: &BTreeMap<String, FnSigInfo>,
+    call_conv: CallConv,
+    ptr_ty: Type,
+    entry_name: &str,
+) -> Result<(), String> {
+    let entry_info = fn_sigs
+        .get(entry_name)
+        .ok_or_else(|| format!("entry function `{entry_name}` not found"))?
+        .clone();
+    if !entry_info.param_tys.is_empty() {
+        return Err(format!(
+            "entry function `{entry_name}` takes {} param(s); native executable requires 0 params",
+            entry_info.param_tys.len()
+        ));
+    }
+
+    let mut main_sig = Signature::new(call_conv);
+    main_sig.returns.push(AbiParam::new(types::I32));
+    let main_id = module
+        .declare_function("main", Linkage::Export, &main_sig)
+        .map_err(|e| format!("declare_function `main` failed: {e}"))?;
+
+    ctx.func = Function::with_name_signature(
+        cranelift_codegen::ir::UserFuncName::user(0, main_id.as_u32()),
+        main_sig,
+    );
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry_blk = builder.create_block();
+        builder.switch_to_block(entry_blk);
+        builder.seal_block(entry_blk);
+
+        let callee_ref = module.declare_func_in_func(entry_info.func_id, builder.func);
+        let results: Vec<Value> = if entry_info.uses_sret {
+            let mut ret_flat = Vec::new();
+            entry_info.ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (ret_flat.len() as u32) * 8,
+                3,
+            ));
+            let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
+            builder.ins().call(callee_ref, &[addr]);
+            ret_flat
+                .iter()
+                .enumerate()
+                .map(|(i, &ir_ty)| {
+                    builder
+                        .ins()
+                        .load(ir_ty, MemFlagsData::new(), addr, (i as i32) * 8)
+                })
+                .collect()
+        } else {
+            let call = builder.ins().call(callee_ref, &[]);
+            builder.inst_results(call).to_vec()
+        };
+        let mut cursor = 0usize;
+        let ret_val = ClVal::unflatten(&entry_info.ret_ty, &results, &mut cursor)?;
+
+        if entry_info.ret_ty != ClType::Unit {
+            emit_print_value(
+                &mut builder,
+                module,
+                runtime,
+                ptr_ty,
+                &entry_info.ret_ty,
+                &ret_val,
+            )?;
+            let nl_id = runtime.print_nl(module)?;
+            let nl_ref = module.declare_func_in_func(nl_id, builder.func);
+            builder.ins().call(nl_ref, &[]);
+        }
+
+        let zero = builder.ins().iconst(types::I32, 0);
+        builder.ins().return_(&[zero]);
+        builder.seal_all_blocks();
+        builder.finalize(module.isa().frontend_config());
+    }
+
+    module
+        .define_function(main_id, ctx)
+        .map_err(|e| format!("cranelift define_function `main` failed: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+fn emit_print_value(
+    builder: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    runtime: &mut RuntimeImports,
+    _ptr_ty: Type,
+    ty: &ClType,
+    val: &ClVal,
+) -> Result<(), String> {
+    match (ty, val) {
+        (ClType::Unit, _) => {
+            let id = runtime.print_unit(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[]);
+            Ok(())
+        }
+        (ClType::Int, ClVal::Scalar(v)) => {
+            let id = runtime.print_i64(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[*v]);
+            Ok(())
+        }
+        (ClType::U64, ClVal::Scalar(v)) => {
+            let id = runtime.print_u64(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[*v]);
+            Ok(())
+        }
+        (ClType::U32 | ClType::U8, ClVal::Scalar(v)) => {
+            let wide = builder.ins().uextend(types::I64, *v);
+            let id = runtime.print_u64(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[wide]);
+            Ok(())
+        }
+        (ClType::Float, ClVal::Scalar(v)) => {
+            let id = runtime.print_f64(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[*v]);
+            Ok(())
+        }
+        (ClType::Bool, ClVal::Scalar(v)) => {
+            let id = runtime.print_bool(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[*v]);
+            Ok(())
+        }
+        (ClType::Tuple(elem_tys), ClVal::Tuple(elem_vals)) => {
+            let lp_id = runtime.print_lparen(module)?;
+            let lp_ref = module.declare_func_in_func(lp_id, builder.func);
+            builder.ins().call(lp_ref, &[]);
+            for (i, (et, ev)) in elem_tys.iter().zip(elem_vals.iter()).enumerate() {
+                if i > 0 {
+                    let c_id = runtime.print_comma(module)?;
+                    let c_ref = module.declare_func_in_func(c_id, builder.func);
+                    builder.ins().call(c_ref, &[]);
+                }
+                emit_print_value(builder, module, runtime, _ptr_ty, et, ev)?;
+            }
+            let rp_id = runtime.print_rparen(module)?;
+            let rp_ref = module.declare_func_in_func(rp_id, builder.func);
+            builder.ins().call(rp_ref, &[]);
+            Ok(())
+        }
+        (ClType::Array(_), ClVal::Scalar(ptr)) => {
+            // Print array length as fallback when an entry fn returns an Array directly.
+            let len = builder.ins().load(types::I64, MemFlagsData::new(), *ptr, 0);
+            let id = runtime.print_i64(module)?;
+            let r = module.declare_func_in_func(id, builder.func);
+            builder.ins().call(r, &[len]);
+            Ok(())
+        }
+        _ => Err(format!("cannot print value of type `{ty:?}`")),
+    }
+}
+
+// ============================================================================
+// Helpers: Entry Selection, Grade-0 Counter, SHA-256
+// ============================================================================
+
+/// Selects a zero-argument entry function from a parsed program (shared by `compile` and `run`).
+pub fn select_entry_fn<'a>(
+    program: &'a Program,
+    requested: Option<&str>,
+) -> Result<&'a FnDecl, String> {
+    let fns: Vec<&FnDecl> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) if !f.ret_ty.is_view() => Some(f),
+            _ => None,
+        })
+        .collect();
+
+    if let Some(name) = requested {
+        let Some(found) = fns.iter().copied().find(|f| f.name == name) else {
+            return Err(format!("entry function `{name}` not found"));
+        };
+        if !found.params.is_empty() {
+            return Err(format!(
+                "entry function `{name}` takes {} parameter(s); expected a zero-argument entry function",
+                found.params.len()
+            ));
+        }
+        return Ok(found);
+    }
+
+    if let Some(demo) = fns
+        .iter()
+        .copied()
+        .find(|f| f.params.is_empty() && f.name.starts_with("demo_"))
+    {
+        return Ok(demo);
+    }
+    if let Some(main_fn) = fns
+        .iter()
+        .copied()
+        .find(|f| f.params.is_empty() && f.name == "main")
+    {
+        return Ok(main_fn);
+    }
+    if let Some(first_zero) = fns.iter().copied().find(|f| f.params.is_empty()) {
+        return Ok(first_zero);
+    }
+
+    Err(
+        "no zero-argument `demo_*`, `main`, or entry function found; specify `--entry <fn_name>`"
+            .to_string(),
+    )
+}
+
+fn select_entry_fn_from_slice<'a>(
+    fns: &'a [FnDecl],
+    requested: Option<&str>,
+) -> Result<&'a FnDecl, String> {
+    if let Some(name) = requested {
+        let Some(found) = fns.iter().find(|f| f.name == name) else {
+            return Err(format!("entry function `{name}` not found"));
+        };
+        if !found.params.is_empty() {
+            return Err(format!(
+                "entry function `{name}` takes {} parameter(s); expected a zero-argument entry function",
+                found.params.len()
+            ));
+        }
+        return Ok(found);
+    }
+
+    if let Some(demo) = fns
+        .iter()
+        .find(|f| f.params.is_empty() && f.name.starts_with("demo_"))
+    {
+        return Ok(demo);
+    }
+    if let Some(main_fn) = fns
+        .iter()
+        .find(|f| f.params.is_empty() && f.name == "main")
+    {
+        return Ok(main_fn);
+    }
+    if let Some(first_zero) = fns.iter().find(|f| f.params.is_empty()) {
+        return Ok(first_zero);
+    }
+
+    Err(
+        "no zero-argument `demo_*`, `main`, or entry function found; specify `--entry <fn_name>`"
+            .to_string(),
+    )
+}
+
+fn count_grade0_in_program(program: &Program) -> usize {
+    let mut count = 0usize;
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            count += count_grade0_in_block(&f.body);
+        }
+    }
+    count
+}
+
+fn count_grade0_in_block(block: &Block) -> usize {
+    let mut count = 0usize;
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {
+                count += 1;
+            }
+            Stmt::Let {
+                grade, ty, value, ..
+            }
+            | Stmt::LetTuple {
+                grade, ty, value, ..
+            } => {
+                if grade.is_erased() || ty.as_ref().is_some_and(TypeExpr::is_view) {
+                    count += 1;
+                } else {
+                    count += count_grade0_in_expr(value);
+                }
+            }
+            Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+                count += count_grade0_in_expr(value);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                count += count_grade0_in_expr(index) + count_grade0_in_expr(value);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                count += count_grade0_in_expr(cleanup) + count_grade0_in_block(body);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                count += count_grade0_in_expr(start)
+                    + count_grade0_in_expr(end)
+                    + count_grade0_in_block(body);
+            }
+            Stmt::While { cond, body, .. } => {
+                count += count_grade0_in_expr(cond) + count_grade0_in_block(body);
+            }
+            Stmt::Loop { body, .. } => {
+                count += count_grade0_in_block(body);
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                count += count_grade0_in_expr(cond) + count_grade0_in_block(then_block);
+                if let Some(eb) = else_block {
+                    count += count_grade0_in_block(eb);
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                count += count_grade0_in_expr(expr);
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        count += count_grade0_in_expr(tail);
+    }
+    count
+}
+
+fn count_grade0_in_expr(expr: &Expr) -> usize {
+    match expr {
+        Expr::ObsProbe { .. } | Expr::ObsDiagram { .. } | Expr::DefEq { .. } => 1,
+        Expr::Binary { lhs, rhs, .. } => count_grade0_in_expr(lhs) + count_grade0_in_expr(rhs),
+        Expr::Unary { operand, .. } => count_grade0_in_expr(operand),
+        Expr::Call { args, .. } => args.iter().map(count_grade0_in_expr).sum(),
+        Expr::MethodCall { receiver, args, .. } => {
+            count_grade0_in_expr(receiver) + args.iter().map(count_grade0_in_expr).sum::<usize>()
+        }
+        Expr::Field { base, .. } => count_grade0_in_expr(base),
+        Expr::Index { base, index, .. } => count_grade0_in_expr(base) + count_grade0_in_expr(index),
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
+            elems.iter().map(count_grade0_in_expr).sum()
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => count_grade0_in_block(body),
+        Expr::Provide { body, .. } => count_grade0_in_block(body),
+        _ => 0,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}

@@ -5,9 +5,9 @@
 //! transitive callees).
 
 use crate::lang::ast::{
-    Block, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param, Program, ProofStmt, Span,
-    SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl, StructField, TypeExpr, TypeKind,
-    WitnessDecl, ZoomDecl,
+    Block, EnumDecl, EnumVariant, Expr, FnDecl, HandlerOpClause, Item, MatchArm, Param, Program,
+    ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl, StructField, TypeExpr,
+    TypeKind, WitnessDecl, ZoomDecl,
 };
 use crate::lang::checker::Diagnostic;
 use crate::lang::debug_zoom::infer_debug_zoom;
@@ -151,7 +151,9 @@ fn block_has_effect_ops(block: &Block) -> bool {
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. } => expr_has_effect_ops(value),
+            Stmt::Break { .. } | Stmt::Continue { .. } => false,
             Stmt::IndexAssign { index, value, .. } => {
                 expr_has_effect_ops(index) || expr_has_effect_ops(value)
             }
@@ -212,9 +214,11 @@ fn expr_has_effect_ops(expr: &Expr) -> bool {
         | Expr::Thunk { body: operand, .. }
         | Expr::Forall { body: operand, .. }
         | Expr::Exists { body: operand, .. } => expr_has_effect_ops(operand),
-        Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
-            args.iter().any(expr_has_effect_ops)
+        Expr::Call { callee, args, .. } => {
+            matches!(callee.as_str(), "read_file" | "write_file")
+                || args.iter().any(expr_has_effect_ops)
         }
+        Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => args.iter().any(expr_has_effect_ops),
         Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_effect_ops(v)),
         Expr::Match {
             scrutinee, arms, ..
@@ -241,7 +245,9 @@ fn collect_block_callees(block: &Block, out: &mut BTreeSet<String>) {
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. } => collect_expr_callees(value, out),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_expr_callees(index, out);
                 collect_expr_callees(value, out);
@@ -332,7 +338,13 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_callees(base, out);
             collect_expr_callees(index, out);
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            collect_block_callees(body, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                collect_block_callees(&c.body, out);
+            }
             collect_block_callees(body, out);
         }
         Expr::Unit(_)
@@ -626,6 +638,23 @@ impl ComptimeFolder {
                         span: *span,
                     }
                 }
+                Stmt::FieldAssign {
+                    target,
+                    field,
+                    value,
+                    span,
+                } => {
+                    let f_val = self.fold_expr(value, &inner_env);
+                    inner_env.remove(target);
+                    Stmt::FieldAssign {
+                        target: target.clone(),
+                        field: field.clone(),
+                        value: f_val,
+                        span: *span,
+                    }
+                }
+                Stmt::Break { span } => Stmt::Break { span: *span },
+                Stmt::Continue { span } => Stmt::Continue { span: *span },
                 Stmt::Return { value, span } => Stmt::Return {
                     value: self.fold_expr(value, &inner_env),
                     span: *span,
@@ -879,13 +908,35 @@ impl ComptimeFolder {
             Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 span,
             } => {
+                let folded_clauses = clauses
+                    .iter()
+                    .map(|c| {
+                        let mut c_env = const_env.clone();
+                        for p in &c.params {
+                            c_env.remove(&p.name);
+                        }
+                        HandlerOpClause {
+                            name: c.name.clone(),
+                            params: c
+                                .params
+                                .iter()
+                                .map(|p| self.fold_param(p, const_env))
+                                .collect(),
+                            ret_ty: c.ret_ty.as_ref().map(|t| self.fold_type(t, const_env)),
+                            body: self.fold_block(&c.body, &mut c_env),
+                            span: c.span,
+                        }
+                    })
+                    .collect();
                 let mut b_env = const_env.clone();
                 Expr::Provide {
                     cap_name: cap_name.clone(),
                     effect_name: effect_name.clone(),
+                    clauses: folded_clauses,
                     body: self.fold_block(body, &mut b_env),
                     span: *span,
                 }

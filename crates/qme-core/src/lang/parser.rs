@@ -5,10 +5,10 @@
 
 use crate::effects::ControlFlowLinearity;
 use crate::lang::ast::{
-    BinOp, Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl, Item,
-    MatchArm, Param, Pattern, Program, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt,
-    StructDecl, StructField, TupleBinding, TypeExpr, TypeKind, UnOp, WitnessDecl, ZoomChainDecl,
-    ZoomDecl, ZoomEffectRule, ZoomModeRule, mode_with_overrides,
+    BinOp, Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl,
+    HandlerOpClause, Item, MatchArm, Param, Pattern, Program, ProofStmt, Span, SpecDecl, SpecOp,
+    SpecPredicate, Stmt, StructDecl, StructField, TupleBinding, TypeExpr, TypeKind, UnOp,
+    WitnessDecl, ZoomChainDecl, ZoomDecl, ZoomEffectRule, ZoomModeRule, mode_with_overrides,
 };
 use crate::lang::lexer::{Token, TokenKind, lex};
 use crate::modes::{Linearity, Locality, Mode, Uniqueness};
@@ -1090,6 +1090,14 @@ impl Parser {
             {
                 let is_comptime = self.eat_kw("comptime");
                 stmts.push(self.parse_let_stmt(is_comptime)?);
+            } else if self.is_kw("break") {
+                let b_span = self.expect_kw("break")?;
+                self.eat(&TokenKind::Semi);
+                stmts.push(Stmt::Break { span: b_span });
+            } else if self.is_kw("continue") {
+                let c_span = self.expect_kw("continue")?;
+                self.eat(&TokenKind::Semi);
+                stmts.push(Stmt::Continue { span: c_span });
             } else if self.is_kw("return") {
                 let r_span = self.expect_kw("return")?;
                 let value = if matches!(self.peek().kind, TokenKind::Semi | TokenKind::RBrace) {
@@ -1144,6 +1152,23 @@ impl Parser {
                                 self.no_struct_literal = prev_no_struct;
                                 return Err(ParseError {
                                     message: "index assignment target must be an array variable"
+                                        .to_string(),
+                                    span,
+                                });
+                            }
+                        }
+                        Expr::Field { base, field, span } => {
+                            if let Expr::Var(target, _) = *base {
+                                stmts.push(Stmt::FieldAssign {
+                                    target,
+                                    field,
+                                    value,
+                                    span,
+                                });
+                            } else {
+                                self.no_struct_literal = prev_no_struct;
+                                return Err(ParseError {
+                                    message: "field assignment target must be a struct variable"
                                         .to_string(),
                                     span,
                                 });
@@ -1729,6 +1754,7 @@ impl Parser {
         }
 
         // `provide cap : Cap<Eff> { ... }`
+        // or `provide cap : Cap<Eff> with { op name(params) [-> RetTy] { ... } } in { ... }`
         if self.eat_kw("provide") {
             let (cap_name, _) = self.expect_ident()?;
             self.expect(TokenKind::Colon)?;
@@ -1740,10 +1766,37 @@ impl Parser {
                     span,
                 })?
                 .to_string();
+            let mut clauses = Vec::new();
+            if self.eat_kw("with") {
+                self.expect(TokenKind::LBrace)?;
+                while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                    let op_span = self.expect_kw("op")?;
+                    let (op_name, _) = self.expect_ident()?;
+                    let op_params = self.parse_param_list()?;
+                    let op_ret_ty = if self.eat(&TokenKind::Arrow) {
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    let op_body = self.parse_block()?;
+                    clauses.push(HandlerOpClause {
+                        name: op_name,
+                        params: op_params,
+                        ret_ty: op_ret_ty,
+                        body: op_body,
+                        span: op_span,
+                    });
+                    self.eat(&TokenKind::Comma);
+                    self.eat(&TokenKind::Semi);
+                }
+                self.expect(TokenKind::RBrace)?;
+                let _ = self.eat_kw("in");
+            }
             let body = self.parse_block()?;
             return Ok(Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 span,
             });

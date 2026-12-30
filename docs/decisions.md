@@ -354,4 +354,24 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Every Wave 2 soundness check (`E-SMT-Unproved`, `E-SMT-RefinementFailed`, `E-SMT-BoundsViolation`, `E-Zoom-UnusedEffect`) is strictly fail-closed and verified by `231/231` workspace tests and `65/65` `.qme` suite.
 
+---
+
+## ADR-025: Milestone M4 Wave 3 — User-Defined Algebraic Effect Handlers, Direct `cranelift-object` Native ELF Backend, `std.io`/Blood Apps, & Honest Gate 3
+- **Decision ID & Status:** `ADR-025` — **Accepted (M4 Wave 3 Complete & 10/10 Verified; Wave 4 Hardening Queued from Roast #4)**
+- **Context & Tradeoff:** Transformed Core-QME from a pure compute prototype into a fast, useful systems language with real user-defined handlers, direct native machine-code generation, real file/string/Vec I/O, and honest Gate 3 measurement — all under `#![forbid(unsafe_code)]` with `specs/SHA256SUMS` (`7/7 OK`) untouched:
+  1. **Real User-Defined Effect Handlers, Ergonomics, & `std.io` (`crates/qme-core/`):**
+     - Added `provide h : Cap<Eff> with { op name(params) -> Ret { body } } in { ... }` across parser/AST/checker/`eval.rs`/`codegen_rust.rs` supporting multiple distinct handlers per effect, stateful mutable captures, custom non-primitive `AbortiveOneShot` returns with LIFO `defer`, and real branching `Multishot` (`resume(true) / resume(false)`, verified on `multishot_branch_search.qme` for `{0,3,5,8}=true`, `{4,7}=false`).
+     - Upgraded `examples/effect_handler_bench.qme` to a real user-defined stateful handler hitting **`1.29–1.31 ns/resume`** (`0.998x` vs. Rust, 50/50 x86-64 insns, `0 B` Grade-0 `.text` diff).
+     - Added `break`/`continue`, mutable struct field assignment (`s.field = expr`), `read_file`/`write_file`, `str_{len,byte_at,slice,concat,eq}`, `vec_{new,push,pop,len,get,set}`, and real file-I/O Blood-class apps (`examples/blood_json_parser.qme`, `examples/blood_bgrep.qme`, `examples/user_handlers_demo.qme`).
+  2. **Pure-Rust `cranelift-object 0.135` Direct Native ELF Backend (`crates/qme-harness/src/codegen_cranelift.rs`):**
+     - Emits x86-64 ELF `.o` object files directly from Grade-0-erased Core-QME AST (`#![forbid(unsafe_code)]`, zero `rustc` middleman) and links via `cc`, achieving **`31–57 ms`** compile+link latency (**`4.1x–8.5x` faster than `rustc -O0`**, **`5.3x–26.6x` faster than `rustc -O3`**), bit-exact `eval.rs` parity on 6/6 real `.qme` benchmarks, and **`0 B` Grade-0 `.o` overhead** (identical `.o` SHA-256).
+     - Added `qme-harness compile --backend cranelift|rust` and `qme-harness run --backend eval|cranelift|rust` CLI UX.
+  3. **Honest Gate 3 & Full `async_channel_l3.qme` Compilation (`crates/qme-harness/src/{gate3.rs, wasm_bench.rs}`, `examples/async_channel_l3.qme`):**
+     - Moved test/demo drivers outside `L0 END` (honest `L0=382 / L3=13 = 29.38x >= 10.0x`), removed L0 amputation in both `gate3.rs` and `wasm_bench.rs`, deleted hardcoded `ONESHOT_YIELD_HANDLER_BENCH_RS` in favor of compiled `effect_handler_bench.qme` (`1.29 ns/resume`), and replaced noisy 7 ms single-shot sieve timing with steady-state `sieve_inplace(100_000)x150` (`1.002x–1.025x`).
+- **Assumptions / Backtrack Triggers:**
+  1. Roast #4 (`#94`) empirically uncovered Wave 3 soundness cracks (`A1–A6`), Blood app string-indexing/inlining overhead (`A7`: `1.71x`/`1.28x` -> target `<= 1.05x`), Cranelift correctness/speed bugs (`B1–B5`: tail `if`, unsigned `U64`, abort-only `defer`, bounds checks, `free`, `opt_level="speed"`), and Gate 3/Wasm L1/L2 non-DCE + `results.jsonl` refresh (`C1–C4`); Wave 4 immediately closes all of them.
+- **Backtrack / Migration Path:**
+  - `codegen_cranelift.rs` lives cleanly in `qme-harness` alongside `codegen_rust.rs` in `qme-core`, sharing the identical frontend `check -> fold_comptime -> erase_fn_grade0` pipeline.
+
+
 

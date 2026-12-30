@@ -2,7 +2,8 @@
 //!
 //! Subcommands:
 //! - `check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]`
-//! - `compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]`
+//! - `compile <file.qme> [--backend rust|cranelift] [--emit-rust <out.rs>] [--emit-obj <out.o>] [-o|--out <bin>] [--int-width i64|i128] [--entry <fn_name>]`
+//! - `run <file.qme> [--backend eval|cranelift|rust] [--entry <fn_name>] [--int-width i64|i128]`
 //! - `repl`
 //! - `suite [<dir>]`
 //! - `demo [--html <path>]`
@@ -16,7 +17,14 @@
 #![forbid(unsafe_code)]
 
 use qme_core::codegen_rust::IntWidth;
+use qme_core::lang::{
+    build_fn_tables, check_program, eval_zero_arg_in_program, fold_comptime_program, parse_program,
+};
 use qme_harness::acp::{run_acp_stdio_bridge, run_acp_subprocess_probe};
+use qme_harness::codegen_cranelift::{
+    CraneliftOptions, compile_and_run_cranelift, compile_to_native_binary, compile_to_object,
+    select_entry_fn,
+};
 use qme_harness::demo::run_demo;
 use qme_harness::gate1::run_gate1;
 use qme_harness::gate2::run_gate2;
@@ -28,8 +36,12 @@ use qme_harness::playground::{
 };
 use qme_harness::wasm_bench::{WasmBenchOptions, run_wasm_bench_cli};
 use std::env;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RUN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn find_repo_root() -> PathBuf {
     let cur = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -48,8 +60,10 @@ fn print_help() {
     println!("Usage:");
     println!("  qme-harness check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & statically check a `.qme` file");
-    println!("  qme-harness compile <file.qme> [--emit-rust <out.rs>] [--out <bin>] [--int-width i64|i128] [--entry <fn_name>]");
-    println!("                                      Emit Grade-0-erased Rust and/or compile native `-O3` binary");
+    println!("  qme-harness compile <file.qme> [--backend rust|cranelift] [--emit-rust <out.rs>] [--emit-obj <out.o>] [-o|--out <bin>] [--int-width i64|i128] [--entry <fn_name>]");
+    println!("                                      Compile Grade-0-erased `.qme` via Rust (`-O3`) or direct Cranelift x86-64 ELF `.o` + `cc`");
+    println!("  qme-harness run <file.qme> [--backend eval|cranelift|rust] [--entry <fn_name>] [--int-width i64|i128]");
+    println!("                                      Compile/evaluate and execute a `.qme` entrypoint in one command");
     println!("  qme-harness repl                    Start interactive `.qme` playground REPL");
     println!("  qme-harness suite [<dir>]           Run `.qme` examples & adversarial soundness suite");
     println!("  qme-harness demo [--html <path>]    Run live qme-hooks + Core-QME demos & emit HTML/SVG snapshot");
@@ -62,6 +76,180 @@ fn print_help() {
     println!("  qme-harness gate3 [--record-jsonl <path>] [--label <name>] [--decision KEEP|DISCARD] [--scorecard <path>]");
     println!("                                      Run Gate 3 systems, incremental-latency, & Semantic Zoom benchmarks");
     println!("  qme-harness wasm-bench [--json]     Run M4 real `wasm32-unknown-unknown` binary size & `0 B` Grade-0 Wasm bench");
+}
+
+fn run_compile_cranelift_cli(
+    file_path: &Path,
+    entry: Option<String>,
+    emit_obj: Option<PathBuf>,
+    out_bin: Option<PathBuf>,
+) -> Result<bool, String> {
+    let source = fs::read_to_string(file_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", file_path.display()))?;
+    println!("=== Core-QME Compile (Cranelift x86-64): {} ===", file_path.display());
+
+    if let Some(obj_path) = &emit_obj {
+        let opts = CraneliftOptions {
+            entry: entry.clone(),
+            emit_main: false,
+            ..CraneliftOptions::default()
+        };
+        let obj = compile_to_object(&source, &opts)?;
+        if let Some(parent) = obj_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating dir `{}`: {e}", parent.display()))?;
+        }
+        fs::write(obj_path, &obj.object_bytes)
+            .map_err(|e| format!("failed writing `{}`: {e}", obj_path.display()))?;
+        println!(
+            "[OBJ]  Wrote Grade-0-erased ELF object ({} bytes, {:.2} ms) to {}",
+            obj.object_bytes.len(),
+            obj.compile_ms,
+            obj_path.display()
+        );
+        println!(
+            "  backend=cranelift | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
+        );
+    }
+
+    if let Some(bin_path) = &out_bin {
+        let opts = CraneliftOptions {
+            entry: entry.clone(),
+            emit_main: true,
+            ..CraneliftOptions::default()
+        };
+        let art = compile_to_native_binary(&source, &opts, bin_path)?;
+        println!(
+            "[BIN]  Compiled native binary directly via Cranelift + cc to {} (entry={}())",
+            art.binary_path.display(),
+            art.entry_fn
+        );
+        println!(
+            "  backend=cranelift | obj_bytes={} | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            art.object_bytes_len,
+            art.erased_obs_stmts,
+            art.folded_comptime_calls,
+            art.object_sha256_hex
+        );
+        println!(
+            "  latency: cranelift_o={:.2} ms | cc_link={:.2} ms | total={:.2} ms",
+            art.compile_o_ms, art.link_ms, art.total_ms
+        );
+    }
+
+    if emit_obj.is_none() && out_bin.is_none() {
+        let opts = CraneliftOptions {
+            entry,
+            emit_main: false,
+            ..CraneliftOptions::default()
+        };
+        let obj = compile_to_object(&source, &opts)?;
+        println!(
+            "[OK]   Compiled Grade-0-erased Cranelift ELF object ({} bytes, {:.2} ms; pass `-o <bin>` or `--emit-obj <out.o>` to write artifacts)",
+            obj.object_bytes.len(),
+            obj.compile_ms
+        );
+        println!(
+            "  backend=cranelift | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
+        );
+    }
+
+    Ok(true)
+}
+
+fn run_qme_file_cli(
+    file_path: &Path,
+    backend: &str,
+    entry: Option<String>,
+    int_width: IntWidth,
+) -> Result<ExitCode, String> {
+    let source = fs::read_to_string(file_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", file_path.display()))?;
+
+    match backend {
+        "eval" => {
+            let program = parse_program(&source)
+                .map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
+            let report = check_program(&program);
+            if !report.is_ok() {
+                let lines: Vec<String> = report.diagnostics.iter().map(ToString::to_string).collect();
+                return Err(format!(
+                    "static check failed ({} diagnostic(s)):\n{}",
+                    lines.len(),
+                    lines.join("\n")
+                ));
+            }
+            let folded = fold_comptime_program(&program);
+            if !folded.is_ok() {
+                let lines: Vec<String> = folded.diagnostics.iter().map(ToString::to_string).collect();
+                return Err(format!(
+                    "comptime folding failed ({} diagnostic(s)):\n{}",
+                    lines.len(),
+                    lines.join("\n")
+                ));
+            }
+            let entry_fn = select_entry_fn(&folded.program, entry.as_deref())?;
+            let (_orig_fns, erased_fns) = build_fn_tables(&folded.program);
+            let erased_entry = erased_fns
+                .get(&entry_fn.name)
+                .ok_or_else(|| format!("missing erased entry `{}`", entry_fn.name))?;
+            let val = eval_zero_arg_in_program(erased_entry, &erased_fns)
+                .map_err(|e| format!("eval error: {e}"))?;
+            println!("{val}");
+            Ok(ExitCode::SUCCESS)
+        }
+        "cranelift" => {
+            let res = compile_and_run_cranelift(&source, entry.as_deref())?;
+            if !res.stdout.is_empty() {
+                print!("{}", res.stdout);
+            }
+            if !res.stderr.is_empty() {
+                eprint!("{}", res.stderr);
+            }
+            if res.exit_code == 0 {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(res.exit_code as u8))
+            }
+        }
+        "rust" => {
+            let pid = std::process::id();
+            let seq = RUN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_bin = std::env::temp_dir().join(format!("qme_rust_run_{pid}_{seq}"));
+            let opts = CompileOptions {
+                emit_rust: None,
+                out_bin: Some(tmp_bin.clone()),
+                int_width,
+                entry,
+            };
+            let ok = run_compile_file(file_path, &opts)?;
+            if !ok {
+                let _ = fs::remove_file(&tmp_bin);
+                return Ok(ExitCode::FAILURE);
+            }
+            let out = Command::new(&tmp_bin).output();
+            let _ = fs::remove_file(&tmp_bin);
+            let out = out.map_err(|e| format!("failed executing compiled Rust binary: {e}"))?;
+            if !out.stdout.is_empty() {
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+            }
+            if !out.stderr.is_empty() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
+            if out.status.success() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(out.status.code().unwrap_or(1) as u8))
+            }
+        }
+        other => Err(format!(
+            "unsupported `--backend` value `{other}` for `run` (expected `eval`, `cranelift`, or `rust`)"
+        )),
+    }
 }
 
 fn main() -> ExitCode {
@@ -125,10 +313,28 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             let file_path = PathBuf::from(file_arg);
+            let mut backend = "rust".to_string();
+            let mut emit_obj: Option<PathBuf> = None;
             let mut opts = CompileOptions::default();
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--backend" => {
+                        let Some(b) = args.get(i + 1) else {
+                            eprintln!(
+                                "qme-harness error: `--backend` requires `rust` or `cranelift`"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        if b != "rust" && b != "cranelift" {
+                            eprintln!(
+                                "qme-harness error: unsupported `--backend` value `{b}` (expected `rust` or `cranelift`)"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                        backend = b.clone();
+                        i += 2;
+                    }
                     "--emit-rust" => {
                         let Some(out) = args.get(i + 1) else {
                             eprintln!("qme-harness error: `--emit-rust` requires an output `.rs` path");
@@ -137,9 +343,17 @@ fn main() -> ExitCode {
                         opts.emit_rust = Some(PathBuf::from(out));
                         i += 2;
                     }
-                    "--out" => {
+                    "--emit-obj" => {
                         let Some(out) = args.get(i + 1) else {
-                            eprintln!("qme-harness error: `--out` requires an output binary path");
+                            eprintln!("qme-harness error: `--emit-obj` requires an output `.o` path");
+                            return ExitCode::FAILURE;
+                        };
+                        emit_obj = Some(PathBuf::from(out));
+                        i += 2;
+                    }
+                    "--out" | "-o" => {
+                        let Some(out) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `-o`/`--out` requires an output binary path");
                             return ExitCode::FAILURE;
                         };
                         opts.out_bin = Some(PathBuf::from(out));
@@ -176,11 +390,95 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            match run_compile_file(&file_path, &opts) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::FAILURE,
+            if backend == "cranelift" {
+                if opts.emit_rust.is_some() {
+                    eprintln!(
+                        "qme-harness error: `--emit-rust` is only valid with `--backend rust`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                match run_compile_cranelift_cli(&file_path, opts.entry, emit_obj, opts.out_bin) {
+                    Ok(true) => ExitCode::SUCCESS,
+                    Ok(false) => ExitCode::FAILURE,
+                    Err(err) => {
+                        eprintln!("qme-harness compile (cranelift) error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            } else {
+                if emit_obj.is_some() {
+                    eprintln!(
+                        "qme-harness error: `--emit-obj` is only valid with `--backend cranelift`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                match run_compile_file(&file_path, &opts) {
+                    Ok(true) => ExitCode::SUCCESS,
+                    Ok(false) => ExitCode::FAILURE,
+                    Err(err) => {
+                        eprintln!("qme-harness compile error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+        "run" => {
+            let Some(file_arg) = args.get(1) else {
+                eprintln!("qme-harness error: `run` requires a `.qme` file path");
+                return ExitCode::FAILURE;
+            };
+            let file_path = PathBuf::from(file_arg);
+            let mut backend = "eval".to_string();
+            let mut entry: Option<String> = None;
+            let mut int_width = IntWidth::I64;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--backend" => {
+                        let Some(b) = args.get(i + 1) else {
+                            eprintln!(
+                                "qme-harness error: `--backend` requires `eval`, `cranelift`, or `rust`"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        backend = b.clone();
+                        i += 2;
+                    }
+                    "--entry" => {
+                        let Some(fn_name) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--entry` requires a function name");
+                            return ExitCode::FAILURE;
+                        };
+                        entry = Some(fn_name.clone());
+                        i += 2;
+                    }
+                    "--int-width" => {
+                        let Some(width) = args.get(i + 1) else {
+                            eprintln!("qme-harness error: `--int-width` requires `i64` or `i128`");
+                            return ExitCode::FAILURE;
+                        };
+                        int_width = match width.as_str() {
+                            "i64" => IntWidth::I64,
+                            "i128" => IntWidth::I128,
+                            other => {
+                                eprintln!(
+                                    "qme-harness error: unsupported `--int-width` value `{other}` (expected `i64` or `i128`)"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("qme-harness error: unknown flag `{other}` for `run`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            match run_qme_file_cli(&file_path, &backend, entry, int_width) {
+                Ok(code) => code,
                 Err(err) => {
-                    eprintln!("qme-harness compile error: {err}");
+                    eprintln!("qme-harness run error: {err}");
                     ExitCode::FAILURE
                 }
             }

@@ -1,7 +1,8 @@
-// Core-QME M4 Benchmark: Compiled One-Shot Lexical Algebraic Effect Handler
+// Core-QME M4 Benchmark: Compiled User-Defined Stateful Algebraic Effect Handler
 // Demonstrates:
 // - Real `effect Yield : LinearOneShot { op step(acc: Int) -> Int }`
-// - Direct-style lexical `provide y : Cap<Yield> { ... perform y.step(...) ... }`
+// - Real user-defined stateful handler clause (`provide y : Cap<Yield> with { op step(x: Int) -> Int { ... } } in { ... }`)
+// - Zero-allocation mutable state capture (`turn = turn ^ 1`) monomorphized directly on the stack
 // - Cross-function monomorphized capability passing (`fn yield_step_once(acc: Int, y: Cap<Yield>) -> Int ! Yield`)
 // - Non-periodic data-dependent mixing loop preventing LLVM O(1) closed-form folding across 10,000,000 resumes
 // - Grade-0 `obs { #probe(...); }` inside the hot effect loop (erased to `0 B` native `.text` overhead)
@@ -16,7 +17,13 @@ fn yield_step_once(acc: Int, y: Cap<Yield>) -> Int ! Yield {
 
 fn run_effect_bench(n: Int) -> Int {
   let mut acc: Int = 1;
-  provide y : Cap<Yield> {
+  let mut turn: Int = 0;
+  provide y : Cap<Yield> with {
+    op step(x: Int) -> Int {
+      turn = turn ^ 1;
+      return x + turn;
+    }
+  } in {
     for i in 0..n {
       let mixed: Int = ((acc * 3 + 1) ^ i) & 1073741823;
       acc = perform y.step(mixed);
@@ -28,7 +35,13 @@ fn run_effect_bench(n: Int) -> Int {
 
 fn run_effect_bench_passed(n: Int) -> Int {
   let mut acc: Int = 1;
-  provide y : Cap<Yield> {
+  let mut turn: Int = 0;
+  provide y : Cap<Yield> with {
+    op step(x: Int) -> Int {
+      turn = turn ^ 1;
+      return x + turn;
+    }
+  } in {
     for i in 0..n {
       let mixed: Int = ((acc * 3 + 1) ^ i) & 1073741823;
       acc = yield_step_once(mixed, y);

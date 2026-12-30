@@ -24,8 +24,8 @@
 
 use crate::effects::ControlFlowLinearity;
 use crate::lang::ast::{
-    BinOp, Block, EffectDecl, EnumDecl, Expr, ExternFnDecl, FnDecl, Item, MatchArm, Pattern,
-    Program, Stmt, StructDecl, TypeExpr, TypeKind, UnOp,
+    BinOp, Block, EffectDecl, EnumDecl, Expr, ExternFnDecl, FnDecl, HandlerOpClause, Item,
+    MatchArm, Pattern, Program, Stmt, StructDecl, TypeExpr, TypeKind, UnOp,
 };
 use crate::lang::checker::check_program;
 use crate::lang::comptime::fold_comptime_program;
@@ -217,9 +217,12 @@ fn count_grade0_in_block(block: &Block) -> usize {
                     count += count_grade0_in_expr(value);
                 }
             }
-            Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+            Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. } => {
                 count += count_grade0_in_expr(value);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 count += count_grade0_in_expr(index) + count_grade0_in_expr(value);
             }
@@ -298,8 +301,13 @@ fn count_grade0_in_expr(expr: &Expr) -> usize {
                     })
                     .sum::<usize>()
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
-            count_grade0_in_block(body)
+        Expr::Region { body, .. } | Expr::Block(body) => count_grade0_in_block(body),
+        Expr::Provide { clauses, body, .. } => {
+            clauses
+                .iter()
+                .map(|c| count_grade0_in_block(&c.body))
+                .sum::<usize>()
+                + count_grade0_in_block(body)
         }
     }
 }
@@ -446,6 +454,24 @@ struct FnSig {
     params: Vec<(String, LoweredTy, ParamPassMode)>,
     ret_ty: LoweredTy,
     can_abort: bool,
+    multishot_effect: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CaptureKind {
+    Local,
+    /// `&'__qme_h mut T` field on a local LinearOneShot handler struct (`(*self.x)`).
+    SelfMutRef,
+    /// Read-only `T` (Copy) field on a local LinearOneShot handler struct (`self.x`).
+    SelfVal,
+    /// Read-only `&'__qme_h T` field on a local LinearOneShot handler struct (`(*self.x)`).
+    SelfRef,
+    /// `&'__qme_h std::cell::RefCell<T>` field on a local LinearOneShot handler struct.
+    SelfCell,
+    /// Local `std::cell::RefCell<T>` inside a `provide` body when shared with handler clauses.
+    LocalCell(String),
+    /// `&mut T` field on a Multishot runner state struct (`(*__qme_st.x)`).
+    StateMutRef,
 }
 
 #[derive(Debug, Clone)]
@@ -453,6 +479,7 @@ struct VarInfo {
     ty: LoweredTy,
     is_borrowed: bool,
     is_cap_ref: bool,
+    capture: CaptureKind,
 }
 
 impl VarInfo {
@@ -461,6 +488,7 @@ impl VarInfo {
             ty,
             is_borrowed: false,
             is_cap_ref: false,
+            capture: CaptureKind::Local,
         }
     }
 
@@ -469,6 +497,7 @@ impl VarInfo {
             ty,
             is_borrowed: true,
             is_cap_ref: false,
+            capture: CaptureKind::Local,
         }
     }
 
@@ -477,6 +506,7 @@ impl VarInfo {
             ty: LoweredTy::Cap(eff),
             is_borrowed: false,
             is_cap_ref: true,
+            capture: CaptureKind::Local,
         }
     }
 
@@ -485,6 +515,16 @@ impl VarInfo {
             ty: LoweredTy::Cap(eff),
             is_borrowed: false,
             is_cap_ref: false,
+            capture: CaptureKind::Local,
+        }
+    }
+
+    fn captured(ty: LoweredTy, capture: CaptureKind) -> Self {
+        Self {
+            ty,
+            is_borrowed: false,
+            is_cap_ref: false,
+            capture,
         }
     }
 }
@@ -598,7 +638,19 @@ fn add_expr_reads(expr: &Expr, out: &mut LiveSet) {
             let block_in = liveness_block(body, &LiveSet::new());
             out.extend(block_in);
         }
-        Expr::Provide { cap_name, body, .. } => {
+        Expr::Provide {
+            cap_name,
+            clauses,
+            body,
+            ..
+        } => {
+            for c in clauses {
+                let mut c_in = liveness_block(&c.body, &LiveSet::new());
+                for p in &c.params {
+                    kill_var(&mut c_in, &p.name);
+                }
+                out.extend(c_in);
+            }
             let mut block_in = liveness_block(body, &LiveSet::new());
             kill_var(&mut block_in, cap_name);
             out.extend(block_in);
@@ -627,7 +679,10 @@ fn liveness_block(block: &Block, live_out: &LiveSet) -> LiveSet {
 
 fn liveness_stmt(stmt: &Stmt, live_after: &LiveSet) -> LiveSet {
     match stmt {
-        Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => live_after.clone(),
+        Stmt::ObsBlock { .. }
+        | Stmt::ProofBlock { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => live_after.clone(),
         Stmt::Return { value, .. } => {
             // `return` diverges: nothing after it in the block executes.
             let mut out = LiveSet::new();
@@ -661,6 +716,12 @@ fn liveness_stmt(stmt: &Stmt, live_after: &LiveSet) -> LiveSet {
             let mut out = live_after.clone();
             out.insert(LivePlace::Whole(target.clone()));
             add_expr_reads(index, &mut out);
+            add_expr_reads(value, &mut out);
+            out
+        }
+        Stmt::FieldAssign { target, value, .. } => {
+            let mut out = live_after.clone();
+            out.insert(LivePlace::Whole(target.clone()));
             add_expr_reads(value, &mut out);
             out
         }
@@ -788,6 +849,17 @@ struct DeferFrame {
     env: BTreeMap<String, VarInfo>,
 }
 
+#[derive(Debug, Clone)]
+enum CodegenResume {
+    LinearOneShot,
+    Multishot {
+        effect_name: String,
+        op_name: String,
+        runner_fn: String,
+        extra_arg_names: Vec<String>,
+    },
+}
+
 struct RustEmitter<'a> {
     program: &'a Program,
     opts: &'a RustCodegenOptions,
@@ -804,6 +876,8 @@ struct RustEmitter<'a> {
     active_type_params: RefCell<BTreeSet<String>>,
     active_ret_ty: RefCell<LoweredTy>,
     active_fn_can_abort: RefCell<bool>,
+    active_multishot_effect: RefCell<Option<String>>,
+    active_resume: RefCell<Option<CodegenResume>>,
     abort_targets: RefCell<Vec<AbortTarget>>,
     active_defers: RefCell<Vec<DeferFrame>>,
 }
@@ -862,6 +936,8 @@ impl<'a> RustEmitter<'a> {
             active_type_params: RefCell::new(BTreeSet::new()),
             active_ret_ty: RefCell::new(LoweredTy::Unit),
             active_fn_can_abort: RefCell::new(false),
+            active_multishot_effect: RefCell::new(None),
+            active_resume: RefCell::new(None),
             abort_targets: RefCell::new(Vec::new()),
             active_defers: RefCell::new(Vec::new()),
         }
@@ -962,7 +1038,6 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn emit_abort_fallback(&self, ty: &LoweredTy, ab_var: &str) -> String {
-        let it = self.int_ty();
         match ty {
             LoweredTy::Unit | LoweredTy::Unknown => "()".to_string(),
             LoweredTy::Bool => "false".to_string(),
@@ -988,14 +1063,18 @@ impl<'a> RustEmitter<'a> {
                     format!("({})", parts.join(", "))
                 }
             }
-            _ => {
-                let _ = it;
-                format!("panic!(\"abortive provide fallback unsupported for non-primitive type: {{:?}}\", {ab_var})")
-            }
+            _ => self.emit_default_value_expr_depth(ty, 0),
         }
     }
 
     fn emit_default_value_expr(&self, ty: &LoweredTy) -> String {
+        self.emit_default_value_expr_depth(ty, 0)
+    }
+
+    fn emit_default_value_expr_depth(&self, ty: &LoweredTy, depth: usize) -> String {
+        if depth > 8 {
+            return "Default::default()".to_string();
+        }
         let it = self.int_ty();
         match ty {
             LoweredTy::Unit | LoweredTy::Unknown => "()".to_string(),
@@ -1013,13 +1092,79 @@ impl<'a> RustEmitter<'a> {
                 if elems.is_empty() {
                     "()".to_string()
                 } else if elems.len() == 1 {
-                    format!("({},)", self.emit_default_value_expr(&elems[0]))
+                    format!("({},)", self.emit_default_value_expr_depth(&elems[0], depth + 1))
                 } else {
                     let parts: Vec<String> = elems
                         .iter()
-                        .map(|e| self.emit_default_value_expr(e))
+                        .map(|e| self.emit_default_value_expr_depth(e, depth + 1))
                         .collect();
                     format!("({})", parts.join(", "))
+                }
+            }
+            LoweredTy::Struct(sname, targs) => {
+                if let Some(st) = self.structs.get(sname) {
+                    let subst: BTreeMap<String, LoweredTy> = st
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(targs.iter().cloned())
+                        .collect();
+                    let tps: BTreeSet<String> = st.type_params.iter().cloned().collect();
+                    let fields: Vec<String> = st
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            let raw_fty = lower_type_expr(&f.ty, &self.structs, &self.enums, &tps);
+                            let fty = subst_lowered_ty(&raw_fty, &subst);
+                            format!(
+                                "{}: {}",
+                                escape_ident(&f.name),
+                                self.emit_default_value_expr_depth(&fty, depth + 1)
+                            )
+                        })
+                        .collect();
+                    format!("{} {{ {} }}", escape_ident(sname), fields.join(", "))
+                } else {
+                    "Default::default()".to_string()
+                }
+            }
+            LoweredTy::Enum(ename, targs) => {
+                if let Some(en) = self.enums.get(ename)
+                    && let Some(first_v) = en.variants.first()
+                {
+                    let subst: BTreeMap<String, LoweredTy> = en
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(targs.iter().cloned())
+                        .collect();
+                    let tps: BTreeSet<String> = en.type_params.iter().cloned().collect();
+                    let boxed = self
+                        .boxed_enum_fields
+                        .get(&(ename.clone(), first_v.name.clone()));
+                    let path = format!("{}::{}", escape_ident(ename), escape_ident(&first_v.name));
+                    if first_v.fields.is_empty() {
+                        path
+                    } else {
+                        let args: Vec<String> = first_v
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, ft)| {
+                                let raw_fty = lower_type_expr(ft, &self.structs, &self.enums, &tps);
+                                let fty = subst_lowered_ty(&raw_fty, &subst);
+                                let def = self.emit_default_value_expr_depth(&fty, depth + 1);
+                                if boxed.and_then(|b| b.get(i).copied()).unwrap_or(false) {
+                                    format!("Box::new({def})")
+                                } else {
+                                    def
+                                }
+                            })
+                            .collect();
+                        format!("{path}({})", args.join(", "))
+                    }
+                } else {
+                    "Default::default()".to_string()
                 }
             }
             _ => "Default::default()".to_string(),
@@ -1081,6 +1226,32 @@ impl<'a> RustEmitter<'a> {
         let it = self.int_ty();
         let ename = &eff.name;
         let is_abortive = eff.cfl == ControlFlowLinearity::AbortiveOneShot;
+        let is_multishot = eff.cfl == ControlFlowLinearity::Multishot;
+
+        if is_multishot {
+            let _ = writeln!(out, "#[derive(Debug, Clone)]\npub enum QmeRes_{ename} {{");
+            for op in &eff.ops {
+                let rty = self.lower_type(&op.ret_ty).to_owned_rust(it);
+                let _ = writeln!(out, "    {}({rty}),", escape_ident(&op.name));
+            }
+            out.push_str("}\n\n");
+
+            let _ = writeln!(out, "#[derive(Debug, Clone)]\npub enum QmeSusp_{ename} {{");
+            for op in &eff.ops {
+                let ptys: Vec<String> = op
+                    .params
+                    .iter()
+                    .map(|p| self.lower_type(&p.ty).to_owned_rust(it))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "    {}({}),",
+                    escape_ident(&op.name),
+                    ptys.join(", ")
+                );
+            }
+            out.push_str("}\n\n");
+        }
 
         let _ = writeln!(out, "pub trait QmeCap_{ename} {{");
         for op in &eff.ops {
@@ -1093,6 +1264,8 @@ impl<'a> RustEmitter<'a> {
             let rty = self.lower_type(&op.ret_ty).to_owned_rust(it);
             let ret_sig = if is_abortive {
                 format!(" -> Result<{rty}, QmeAbort>")
+            } else if is_multishot {
+                format!(" -> Result<{rty}, QmeSusp_{ename}>")
             } else if rty == "()" {
                 String::new()
             } else {
@@ -1134,6 +1307,8 @@ impl<'a> RustEmitter<'a> {
             let rty = ret_lty.to_owned_rust(it);
             let ret_sig = if is_abortive {
                 format!(" -> Result<{rty}, QmeAbort>")
+            } else if is_multishot {
+                format!(" -> Result<{rty}, QmeSusp_{ename}>")
             } else if rty == "()" {
                 String::new()
             } else {
@@ -1162,11 +1337,9 @@ impl<'a> RustEmitter<'a> {
             } else {
                 let _ = writeln!(out, "        self.resumes = self.resumes.wrapping_add(1_{it});");
                 let _ = writeln!(out, "        self.fair_turn ^= 1_{it};");
-                match &ret_lty {
-                    LoweredTy::Unit | LoweredTy::Unknown => {}
-                    LoweredTy::Bool => {
-                        let _ = writeln!(out, "        self.fair_turn != 0_{it}");
-                    }
+                let val_expr = match &ret_lty {
+                    LoweredTy::Unit | LoweredTy::Unknown => "()".to_string(),
+                    LoweredTy::Bool => format!("self.fair_turn != 0_{it}"),
                     LoweredTy::Int => {
                         if let Some((p0, lty)) = lowered_params.first()
                             && lty.is_any_int()
@@ -1176,9 +1349,9 @@ impl<'a> RustEmitter<'a> {
                             } else {
                                 format!("({p0} as {it})")
                             };
-                            let _ = writeln!(out, "        ({p0_i}).wrapping_add(self.fair_turn)");
+                            format!("({p0_i}).wrapping_add(self.fair_turn)")
                         } else {
-                            out.push_str("        self.resumes\n");
+                            "self.resumes".to_string()
                         }
                     }
                     t if t.is_fixed_int() => {
@@ -1186,26 +1359,69 @@ impl<'a> RustEmitter<'a> {
                         if let Some((p0, lty)) = lowered_params.first()
                             && lty.is_any_int()
                         {
-                            let _ = writeln!(
-                                out,
-                                "        (({p0} as {trs})).wrapping_add(self.fair_turn as {trs})"
-                            );
+                            format!("(({p0} as {trs})).wrapping_add(self.fair_turn as {trs})")
                         } else {
-                            let _ = writeln!(out, "        (self.resumes as {trs})");
+                            format!("(self.resumes as {trs})")
                         }
                     }
-                    LoweredTy::Float => {
-                        out.push_str("        (self.resumes as f64)\n");
-                    }
-                    other => {
-                        let def = self.emit_default_value_expr(other);
-                        let _ = writeln!(out, "        {def}");
-                    }
+                    LoweredTy::Float => "(self.resumes as f64)".to_string(),
+                    other => self.emit_default_value_expr(other),
+                };
+                if is_multishot {
+                    let _ = writeln!(out, "        Ok({val_expr})");
+                } else if !matches!(ret_lty, LoweredTy::Unit | LoweredTy::Unknown) {
+                    let _ = writeln!(out, "        {val_expr}");
                 }
             }
             out.push_str("    }\n");
         }
         out.push_str("}\n\n");
+
+        if is_multishot {
+            let _ = writeln!(
+                out,
+                "pub struct QmeReplayHandler_{ename}<'__qme_r> {{\n    pub prefix: &'__qme_r [QmeRes_{ename}],\n    pub step: usize,\n}}\n"
+            );
+            let _ = writeln!(
+                out,
+                "impl<'__qme_r> QmeCap_{ename} for QmeReplayHandler_{ename}<'__qme_r> {{"
+            );
+            for op in &eff.ops {
+                let op_ident = &op.name;
+                let op_variant = escape_ident(&op.name);
+                let mut params = vec!["&mut self".to_string()];
+                let mut arg_names = Vec::with_capacity(op.params.len());
+                for p in &op.params {
+                    let pty = self.lower_type(&p.ty).to_owned_rust(it);
+                    let pident = escape_ident(&p.name);
+                    params.push(format!("{pident}: {pty}"));
+                    arg_names.push(pident);
+                }
+                let rty = self.lower_type(&op.ret_ty).to_owned_rust(it);
+                out.push_str("    #[inline(always)]\n");
+                let _ = writeln!(
+                    out,
+                    "    fn op_{op_ident}({}) -> Result<{rty}, QmeSusp_{ename}> {{",
+                    params.join(", ")
+                );
+                out.push_str("        if self.step < self.prefix.len() {\n");
+                let _ = writeln!(
+                    out,
+                    "            let __qme_v = match &self.prefix[self.step] {{\n                QmeRes_{ename}::{op_variant}(__x) => __x.clone(),\n                #[allow(unreachable_patterns)]\n                _ => unreachable!(\"multishot replay op mismatch\"),\n            }};"
+                );
+                out.push_str("            self.step += 1;\n");
+                out.push_str("            Ok(__qme_v)\n");
+                out.push_str("        } else {\n");
+                let _ = writeln!(
+                    out,
+                    "            Err(QmeSusp_{ename}::{op_variant}({}))",
+                    arg_names.join(", ")
+                );
+                out.push_str("        }\n");
+                out.push_str("    }\n");
+            }
+            out.push_str("}\n\n");
+        }
     }
 
     fn emit_extern_fn(&self, ef: &ExternFnDecl, out: &mut String) -> Result<(), String> {
@@ -1360,6 +1576,12 @@ impl<'a> RustEmitter<'a> {
         *self.active_type_params.borrow_mut() = func.type_params.iter().cloned().collect();
         *self.active_ret_ty.borrow_mut() = sig.ret_ty.clone();
         *self.active_fn_can_abort.borrow_mut() = sig.can_abort;
+        *self.active_multishot_effect.borrow_mut() = if sig.can_abort {
+            None
+        } else {
+            sig.multishot_effect.clone()
+        };
+        let returns_result = sig.can_abort || sig.multishot_effect.is_some();
         self.active_defers.borrow_mut().clear();
         if sig.can_abort {
             self.abort_targets.borrow_mut().push(AbortTarget::FnReturn);
@@ -1449,6 +1671,8 @@ impl<'a> RustEmitter<'a> {
         let ret_rust = sig.ret_ty.to_owned_rust(it);
         let ret_sig = if sig.can_abort {
             format!(" -> Result<{ret_rust}, QmeAbort>")
+        } else if let Some(ref ms_eff) = sig.multishot_effect {
+            format!(" -> Result<{ret_rust}, QmeSusp_{ms_eff}>")
         } else if sig.ret_ty == LoweredTy::Unit {
             String::new()
         } else {
@@ -1479,13 +1703,13 @@ impl<'a> RustEmitter<'a> {
             &mut env,
             &live_out,
             true,
-            sig.can_abort,
+            returns_result,
             1,
             &mut tmp_counter,
             out,
         );
         if res.is_ok()
-            && sig.can_abort
+            && returns_result
             && body_to_emit.tail_expr.is_none()
             && sig.ret_ty == LoweredTy::Unit
             && !matches!(body_to_emit.stmts.last(), Some(Stmt::Return { .. }))
@@ -1499,6 +1723,7 @@ impl<'a> RustEmitter<'a> {
         self.active_type_params.borrow_mut().clear();
         *self.active_ret_ty.borrow_mut() = LoweredTy::Unit;
         *self.active_fn_can_abort.borrow_mut() = false;
+        *self.active_multishot_effect.borrow_mut() = None;
         res?;
         out.push_str("}\n\n");
         Ok(())
@@ -1541,13 +1766,24 @@ impl<'a> RustEmitter<'a> {
                 } = &block.stmts[idx + 1]
             {
                 let forward_rhs = match &block.stmts[idx] {
-                    Stmt::Assign { name, value, .. } if name == ret_var => {
+                    Stmt::Assign { name, value, .. }
+                        if name == ret_var
+                            && local_env
+                                .get(name)
+                                .is_none_or(|info| info.capture == CaptureKind::Local) =>
+                    {
                         let is_self_set = matches!(
                             value,
                             Expr::MethodCall { receiver, method, args, .. }
                             if method == "set_inplace"
                                 && args.len() == 2
                                 && matches!(receiver.as_ref(), Expr::Var(rv, _) if rv == name)
+                        ) || matches!(
+                            value,
+                            Expr::Call { callee, args, .. }
+                            if (callee == "vec_push" && args.len() == 2
+                                || callee == "vec_set" && args.len() == 3)
+                                && matches!(args.first(), Some(Expr::Var(rv, _)) if rv == name)
                         );
                         if is_self_set { None } else { Some(value) }
                     }
@@ -1565,7 +1801,9 @@ impl<'a> RustEmitter<'a> {
                     let val_s = self.emit_expr_owned(rhs, &local_env, &empty, tmp_counter)?;
                     let ret_ty = self.active_ret_ty.borrow().clone();
                     let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
-                    if *self.active_fn_can_abort.borrow() {
+                    if *self.active_fn_can_abort.borrow()
+                        || self.active_multishot_effect.borrow().is_some()
+                    {
                         let _ = writeln!(out, "{pad}return Ok({val_s});");
                     } else {
                         let _ = writeln!(out, "{pad}return {val_s};");
@@ -1641,6 +1879,82 @@ impl<'a> RustEmitter<'a> {
                     escape_ident(arr)
                 );
                 idx += 3;
+                continue;
+            }
+
+            // Tail `defer` expression when this is the final statement of a value-producing block.
+            if idx + 1 == block.stmts.len()
+                && block.tail_expr.is_none()
+                && tail_wants_owned
+                && let Stmt::Defer { cleanup, body, .. } = &block.stmts[idx]
+                && block_produces_value(body)
+            {
+                let pad = "    ".repeat(indent);
+                let mut live_after_body = live_out.clone();
+                add_expr_reads(cleanup, &mut live_after_body);
+                self.active_defers.borrow_mut().push(DeferFrame {
+                    cleanup: cleanup.clone(),
+                    env: local_env.clone(),
+                });
+                let _ = writeln!(out, "{pad}{{");
+                let emit_res = self.emit_block_contents(
+                    body,
+                    &mut local_env,
+                    &live_after_body,
+                    true,
+                    wrap_tail_ok,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                );
+                self.active_defers.borrow_mut().pop();
+                emit_res?;
+                let _ = writeln!(out, "{pad}}}");
+                idx += 1;
+                continue;
+            }
+
+            // Tail `if ... { e1 } else { e2 }` expression when this is the final statement of a value-producing block.
+            if idx + 1 == block.stmts.len()
+                && block.tail_expr.is_none()
+                && tail_wants_owned
+                && let Stmt::If {
+                    cond,
+                    then_block,
+                    else_block: Some(eb),
+                    ..
+                } = &block.stmts[idx]
+                && block_produces_value(then_block)
+                && block_produces_value(eb)
+            {
+                let pad = "    ".repeat(indent);
+                let mut live_after_cond = liveness_block(then_block, live_out);
+                live_after_cond.extend(liveness_block(eb, live_out));
+                let cond_s = self.emit_expr(cond, &local_env, &live_after_cond, tmp_counter)?;
+                let _ = writeln!(out, "{pad}if {cond_s} {{");
+                self.emit_block_contents(
+                    then_block,
+                    &mut local_env,
+                    live_out,
+                    true,
+                    wrap_tail_ok,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                let _ = writeln!(out, "{pad}}} else {{");
+                self.emit_block_contents(
+                    eb,
+                    &mut local_env,
+                    live_out,
+                    true,
+                    wrap_tail_ok,
+                    indent + 1,
+                    tmp_counter,
+                    out,
+                )?;
+                let _ = writeln!(out, "{pad}}}");
+                idx += 1;
                 continue;
             }
 
@@ -1801,6 +2115,7 @@ impl<'a> RustEmitter<'a> {
             Stmt::Let {
                 name,
                 mutable,
+                mode,
                 ty,
                 value,
                 ..
@@ -1814,10 +2129,11 @@ impl<'a> RustEmitter<'a> {
                     .map(|t| self.lower_type(t))
                     .unwrap_or_else(|| self.infer_expr_ty(value, env));
 
-                let mut_kw = if *mutable { "mut " } else { "" };
+                let needs_mut = *mutable || mode.uniqueness == Uniqueness::Unique;
+                let mut_kw = if needs_mut { "mut " } else { "" };
                 let ident = escape_ident(name);
 
-                if is_borrow_init && !*mutable {
+                if is_borrow_init && !needs_mut {
                     let rhs_s = self.emit_borrow_expr(value, env, &live_after_rhs, tmp_counter)?;
                     let _ = writeln!(out, "{pad}let {ident} = {rhs_s};");
                     env.insert(name.clone(), VarInfo::borrowed(inferred_ty));
@@ -1915,6 +2231,55 @@ impl<'a> RustEmitter<'a> {
                         out,
                     );
                 }
+                // Fast-path in-place Vec ops:
+                //   `v = vec_push(v, x);` -> `v.push(x);`
+                //   `v = vec_set(v, i, x);` -> `v[i as usize] = x;`
+                if let Expr::Call { callee, args, .. } = value {
+                    if callee == "vec_push"
+                        && args.len() == 2
+                        && matches!(&args[0], Expr::Var(rv, _) if rv == name)
+                    {
+                        let mut live_after_val = live_after.clone();
+                        live_after_val.insert(LivePlace::Whole(name.clone()));
+                        let val_ty = self.infer_expr_ty(&args[1], env);
+                        let val_s =
+                            self.emit_expr_owned(&args[1], env, &live_after_val, tmp_counter)?;
+                        let val_s = if let Some(VarInfo {
+                            ty: LoweredTy::Array(elem_ty),
+                            ..
+                        }) = env.get(name)
+                        {
+                            self.coerce_int_str(val_s, &val_ty, elem_ty)
+                        } else {
+                            val_s
+                        };
+                        let lhs = self.emit_var_lhs(name, env);
+                        let mut rhs_reads = LiveSet::new();
+                        add_expr_reads(&args[1], &mut rhs_reads);
+                        if is_var_live(&rhs_reads, name) {
+                            let vtmp = next_tmp(tmp_counter, "pval");
+                            let _ = writeln!(out, "{pad}{{ let {vtmp} = {val_s}; {lhs}.push({vtmp}); }}");
+                        } else {
+                            let _ = writeln!(out, "{pad}{lhs}.push({val_s});");
+                        }
+                        return Ok(());
+                    }
+                    if callee == "vec_set"
+                        && args.len() == 3
+                        && matches!(&args[0], Expr::Var(rv, _) if rv == name)
+                    {
+                        return self.emit_index_assign_stmt(
+                            name,
+                            &args[1],
+                            &args[2],
+                            env,
+                            live_after,
+                            indent,
+                            tmp_counter,
+                            out,
+                        );
+                    }
+                }
 
                 let mut live_after_rhs = live_after.clone();
                 kill_var(&mut live_after_rhs, name);
@@ -1925,7 +2290,16 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     rhs_s
                 };
-                let _ = writeln!(out, "{pad}{} = {rhs_s};", escape_ident(name));
+                let lhs = self.emit_var_lhs(name, env);
+                let is_cell = env.get(name).is_some_and(|i| {
+                    matches!(i.capture, CaptureKind::SelfCell | CaptureKind::LocalCell(_))
+                });
+                if is_cell {
+                    let vtmp = next_tmp(tmp_counter, "cval");
+                    let _ = writeln!(out, "{pad}{{ let {vtmp} = {rhs_s}; {lhs} = {vtmp}; }}");
+                } else {
+                    let _ = writeln!(out, "{pad}{lhs} = {rhs_s};");
+                }
                 Ok(())
             }
             Stmt::IndexAssign {
@@ -1943,13 +2317,62 @@ impl<'a> RustEmitter<'a> {
                 tmp_counter,
                 out,
             ),
+            Stmt::FieldAssign {
+                target,
+                field,
+                value,
+                ..
+            } => {
+                let mut live_after_val = live_after.clone();
+                live_after_val.insert(LivePlace::Whole(target.clone()));
+                let val_ty = self.infer_expr_ty(value, env);
+                let val_s = self.emit_expr_owned(value, env, &live_after_val, tmp_counter)?;
+                let field_ty = env
+                    .get(target)
+                    .map(|info| match &info.ty {
+                        LoweredTy::Struct(sname, targs) => {
+                            self.lookup_struct_field_ty(sname, targs, field)
+                        }
+                        _ => LoweredTy::Unknown,
+                    })
+                    .unwrap_or(LoweredTy::Unknown);
+                let val_s = self.coerce_int_str(val_s, &val_ty, &field_ty);
+                let lhs = self.emit_var_lhs(target, env);
+                let fident = escape_field(field);
+                let mut rhs_reads = LiveSet::new();
+                add_expr_reads(value, &mut rhs_reads);
+                if is_var_live(&rhs_reads, target)
+                    || env.get(target).is_some_and(|i| {
+                        matches!(i.capture, CaptureKind::SelfCell | CaptureKind::LocalCell(_))
+                    })
+                {
+                    let vtmp = next_tmp(tmp_counter, "fval");
+                    let _ = writeln!(
+                        out,
+                        "{pad}{{ let {vtmp} = {val_s}; {lhs}.{fident} = {vtmp}; }}"
+                    );
+                } else {
+                    let _ = writeln!(out, "{pad}{lhs}.{fident} = {val_s};");
+                }
+                Ok(())
+            }
+            Stmt::Break { .. } => {
+                let _ = writeln!(out, "{pad}break;");
+                Ok(())
+            }
+            Stmt::Continue { .. } => {
+                let _ = writeln!(out, "{pad}continue;");
+                Ok(())
+            }
             Stmt::Return { value, .. } => {
                 let empty = LiveSet::new();
                 let val_ty = self.infer_expr_ty(value, env);
                 let val_s = self.emit_expr_owned(value, env, &empty, tmp_counter)?;
                 let ret_ty = self.active_ret_ty.borrow().clone();
                 let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
-                if *self.active_fn_can_abort.borrow() {
+                if *self.active_fn_can_abort.borrow()
+                    || self.active_multishot_effect.borrow().is_some()
+                {
                     let _ = writeln!(out, "{pad}return Ok({val_s});");
                 } else {
                     let _ = writeln!(out, "{pad}return {val_s};");
@@ -2222,7 +2645,6 @@ impl<'a> RustEmitter<'a> {
         out: &mut String,
     ) -> Result<(), String> {
         let pad = "    ".repeat(indent);
-        let tident = escape_ident(target);
 
         let mut live_after_idx = live_after.clone();
         live_after_idx.insert(LivePlace::Whole(target.to_string()));
@@ -2244,12 +2666,17 @@ impl<'a> RustEmitter<'a> {
             val_s
         };
 
+        let tident = self.emit_var_lhs(target, env);
+        let is_cell = env.get(target).is_some_and(|i| {
+            matches!(i.capture, CaptureKind::SelfCell | CaptureKind::LocalCell(_))
+        });
+
         // Avoid Rust borrow-checker conflicts when `index` or `value` reads `target`
         // (e.g., `out[i] = f(&out)`): binding SSA locals compiles to identical assembly.
         let mut rhs_reads = LiveSet::new();
         add_expr_reads(index, &mut rhs_reads);
         add_expr_reads(value, &mut rhs_reads);
-        if is_var_live(&rhs_reads, target) {
+        if is_var_live(&rhs_reads, target) || is_cell {
             let idx_tmp = next_tmp(tmp_counter, "idx");
             let val_tmp = next_tmp(tmp_counter, "val");
             let _ = writeln!(
@@ -2260,6 +2687,115 @@ impl<'a> RustEmitter<'a> {
             let _ = writeln!(out, "{pad}{tident}[({idx_s}) as usize] = {val_s};");
         }
         Ok(())
+    }
+
+    fn emit_var_lhs(&self, name: &str, env: &BTreeMap<String, VarInfo>) -> String {
+        let ident = escape_ident(name);
+        match env.get(name).map(|i| &i.capture) {
+            Some(CaptureKind::SelfMutRef) => format!("(*self.{ident})"),
+            Some(CaptureKind::SelfVal) => format!("self.{ident}"),
+            Some(CaptureKind::SelfRef) => format!("(*self.{ident})"),
+            Some(CaptureKind::SelfCell) => format!("(*self.{ident}.borrow_mut())"),
+            Some(CaptureKind::LocalCell(cell)) => format!("(*{cell}.borrow_mut())"),
+            Some(CaptureKind::StateMutRef) => format!("(*__qme_st.{ident})"),
+            _ => ident,
+        }
+    }
+
+    fn emit_var_read(&self, name: &str, env: &BTreeMap<String, VarInfo>) -> String {
+        let ident = escape_ident(name);
+        match env.get(name).map(|i| &i.capture) {
+            Some(CaptureKind::SelfMutRef) => format!("(*self.{ident})"),
+            Some(CaptureKind::SelfVal) => format!("self.{ident}"),
+            Some(CaptureKind::SelfRef) => format!("(*self.{ident})"),
+            Some(CaptureKind::SelfCell) => format!("(*self.{ident}.borrow())"),
+            Some(CaptureKind::LocalCell(cell)) => format!("(*{cell}.borrow())"),
+            Some(CaptureKind::StateMutRef) => format!("(*__qme_st.{ident})"),
+            _ => ident,
+        }
+    }
+
+    fn emit_var_owned(
+        &self,
+        name: &str,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+    ) -> String {
+        let ident = escape_ident(name);
+        let Some(info) = env.get(name) else {
+            return ident;
+        };
+        match &info.capture {
+            CaptureKind::Local => {
+                if info.ty.is_copy() {
+                    return ident;
+                }
+                if info.is_borrowed {
+                    if info.ty.is_array() {
+                        return format!("({ident}).to_vec()");
+                    }
+                    if info.ty == LoweredTy::Str {
+                        return format!("({ident}).to_string()");
+                    }
+                    return format!("({ident}).clone()");
+                }
+                if is_var_live(live_after, name) {
+                    return format!("({ident}).clone()");
+                }
+                ident
+            }
+            CaptureKind::SelfVal => format!("self.{ident}"),
+            CaptureKind::SelfMutRef | CaptureKind::SelfRef => {
+                if info.ty.is_copy() {
+                    format!("(*self.{ident})")
+                } else {
+                    format!("(*self.{ident}).clone()")
+                }
+            }
+            CaptureKind::SelfCell => {
+                if info.ty.is_copy() {
+                    format!("(*self.{ident}.borrow())")
+                } else {
+                    format!("self.{ident}.borrow().clone()")
+                }
+            }
+            CaptureKind::LocalCell(cell) => {
+                if info.ty.is_copy() {
+                    format!("(*{cell}.borrow())")
+                } else {
+                    format!("{cell}.borrow().clone()")
+                }
+            }
+            CaptureKind::StateMutRef => {
+                if info.ty.is_copy() {
+                    format!("(*__qme_st.{ident})")
+                } else {
+                    format!("(*__qme_st.{ident}).clone()")
+                }
+            }
+        }
+    }
+
+    fn emit_var_borrow(&self, name: &str, env: &BTreeMap<String, VarInfo>) -> String {
+        let ident = escape_ident(name);
+        match env.get(name) {
+            Some(info) => match &info.capture {
+                CaptureKind::Local => {
+                    if info.is_borrowed {
+                        ident
+                    } else {
+                        format!("&{ident}")
+                    }
+                }
+                CaptureKind::SelfMutRef => format!("(&*self.{ident})"),
+                CaptureKind::SelfVal => format!("(&self.{ident})"),
+                CaptureKind::SelfRef => format!("(self.{ident})"),
+                CaptureKind::SelfCell => format!("(&*self.{ident}.borrow())"),
+                CaptureKind::LocalCell(cell) => format!("(&*{cell}.borrow())"),
+                CaptureKind::StateMutRef => format!("(&*__qme_st.{ident})"),
+            },
+            None => format!("&{ident}"),
+        }
     }
 
     fn emit_expr_owned(
@@ -2274,26 +2810,7 @@ impl<'a> RustEmitter<'a> {
                 if name.contains("::") {
                     return Ok(escape_path(name));
                 }
-                let ident = escape_ident(name);
-                if let Some(info) = env.get(name) {
-                    if info.ty.is_copy() {
-                        return Ok(ident);
-                    }
-                    if info.is_borrowed {
-                        if info.ty.is_array() {
-                            return Ok(format!("({ident}).to_vec()"));
-                        }
-                        if info.ty == LoweredTy::Str {
-                            return Ok(format!("({ident}).to_string()"));
-                        }
-                        return Ok(format!("({ident}).clone()"));
-                    }
-                    if is_var_live(live_after, name) {
-                        return Ok(format!("({ident}).clone()"));
-                    }
-                    return Ok(ident);
-                }
-                Ok(ident)
+                Ok(self.emit_var_owned(name, env, live_after))
             }
             Expr::Field { base, field, .. } => {
                 let fty = self.infer_expr_ty(expr, env);
@@ -2367,11 +2884,7 @@ impl<'a> RustEmitter<'a> {
             return self.emit_borrow_expr(receiver, env, live_after, tmp_counter);
         }
         if let Expr::Var(name, _) = expr {
-            let ident = escape_ident(name);
-            if env.get(name).is_some_and(|i| i.is_borrowed) {
-                return Ok(ident);
-            }
-            return Ok(format!("&{ident}"));
+            return Ok(self.emit_var_borrow(name, env));
         }
         let s = self.emit_expr(expr, env, live_after, tmp_counter)?;
         Ok(format!("&({s})"))
@@ -2406,7 +2919,7 @@ impl<'a> RustEmitter<'a> {
                 if name.contains("::") {
                     Ok(escape_path(name))
                 } else {
-                    Ok(escape_ident(name))
+                    Ok(self.emit_var_read(name, env))
                 }
             }
             Expr::Unary { op, operand, .. } => {
@@ -2536,96 +3049,69 @@ impl<'a> RustEmitter<'a> {
             Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 ..
             } => {
                 let eff_decl = self.effects.get(effect_name).copied().ok_or_else(|| {
                     format!("`provide` references unknown effect `{effect_name}` during codegen")
                 })?;
-                let cap_ident = escape_ident(cap_name);
-                let handler_ty = format!("QmeDefaultHandler_{effect_name}");
-                let mut inner_env = env.clone();
-                inner_env.insert(cap_name.clone(), VarInfo::cap_local(effect_name.clone()));
-
-                if eff_decl.cfl != ControlFlowLinearity::AbortiveOneShot {
-                    // Direct-style zero-allocation monomorphized evidence handler on the stack.
-                    let mut buf = String::from("{\n");
-                    let _ = writeln!(buf, "        let mut {cap_ident} = {handler_ty}::default();");
-                    self.emit_block_contents(
-                        body,
-                        &mut inner_env,
-                        live_after,
-                        true,
-                        false,
-                        2,
-                        tmp_counter,
-                        &mut buf,
-                    )?;
-                    buf.push_str("    }");
-                    Ok(buf)
-                } else {
-                    // AbortiveOneShot lexical handler: catches `QmeAbort` for `effect_name` after
-                    // nested `defer` cleanups unwind in LIFO order.
-                    let prov_ty = self.infer_block_ty(body, &inner_env);
-                    let prov_rust_ty = prov_ty.to_owned_rust(it);
-                    let lbl = next_tmp(tmp_counter, "prov");
-                    let res_var = next_tmp(tmp_counter, "pres");
-                    let ab_var = next_tmp(tmp_counter, "ab");
-                    let outer_target = self.abort_targets.borrow().last().cloned();
-                    let defer_depth = self.active_defers.borrow().len();
-                    let fallback_s = self.emit_abort_fallback(&prov_ty, &ab_var);
-
-                    let mut buf = String::from("{\n");
-                    let _ = writeln!(buf, "        let mut {cap_ident} = {handler_ty}::default();");
-                    let _ = writeln!(
-                        buf,
-                        "        let {res_var}: Result<{prov_rust_ty}, QmeAbort> = '{lbl}: {{"
-                    );
-                    self.abort_targets
-                        .borrow_mut()
-                        .push(AbortTarget::BlockLabel {
-                            label: lbl.clone(),
-                            effect_name: effect_name.clone(),
-                            defer_depth,
-                        });
-                    let emit_res = self.emit_block_contents(
-                        body,
-                        &mut inner_env,
-                        live_after,
-                        true,
-                        true,
-                        3,
-                        tmp_counter,
-                        &mut buf,
-                    );
-                    self.abort_targets.borrow_mut().pop();
-                    emit_res?;
-                    if body.tail_expr.is_none() {
-                        if matches!(prov_ty, LoweredTy::Unit | LoweredTy::Unknown) {
-                            buf.push_str("            Ok(())\n");
+                match eff_decl.cfl {
+                    ControlFlowLinearity::LinearOneShot => {
+                        if clauses.is_empty() {
+                            let cap_ident = escape_ident(cap_name);
+                            let handler_ty = format!("QmeDefaultHandler_{effect_name}");
+                            let mut inner_env = env.clone();
+                            inner_env
+                                .insert(cap_name.clone(), VarInfo::cap_local(effect_name.clone()));
+                            let mut buf = String::from("{\n");
+                            let _ =
+                                writeln!(buf, "        let mut {cap_ident} = {handler_ty}::default();");
+                            self.emit_block_contents(
+                                body,
+                                &mut inner_env,
+                                live_after,
+                                true,
+                                false,
+                                2,
+                                tmp_counter,
+                                &mut buf,
+                            )?;
+                            buf.push_str("    }");
+                            Ok(buf)
                         } else {
-                            buf.push_str("            unreachable!()\n");
+                            self.emit_linear_provide_with_clauses(
+                                cap_name,
+                                effect_name,
+                                eff_decl,
+                                clauses,
+                                body,
+                                env,
+                                live_after,
+                                tmp_counter,
+                            )
                         }
                     }
-                    buf.push_str("        };\n");
-                    let _ = writeln!(buf, "        match {res_var} {{");
-                    buf.push_str("            Ok(__qme_v) => __qme_v,\n");
-                    if let Some(outer) = outer_target {
-                        let prop_s = self.emit_unwind_defers_and_propagate(
-                            &ab_var,
-                            Some(&outer),
-                            tmp_counter,
-                        )?;
-                        let _ = writeln!(
-                            buf,
-                            "            Err({ab_var}) if {ab_var}.effect == {effect_name:?} => {fallback_s},"
-                        );
-                        let _ = writeln!(buf, "            Err({ab_var}) => {prop_s},");
-                    } else {
-                        let _ = writeln!(buf, "            Err({ab_var}) => {fallback_s},");
-                    }
-                    buf.push_str("        }\n    }");
-                    Ok(buf)
+                    ControlFlowLinearity::AbortiveOneShot => self.emit_abortive_provide(
+                        cap_name,
+                        effect_name,
+                        eff_decl,
+                        clauses,
+                        body,
+                        env,
+                        live_after,
+                        tmp_counter,
+                    ),
+                    ControlFlowLinearity::Multishot => self.emit_multishot_provide(
+                        cap_name,
+                        effect_name,
+                        eff_decl,
+                        clauses,
+                        body,
+                        env,
+                        live_after,
+                        tmp_counter,
+                    ),
                 }
             }
             Expr::Perform { cap, op, args, .. } => {
@@ -2672,6 +3158,12 @@ impl<'a> RustEmitter<'a> {
                 );
                 if eff_decl.cfl == ControlFlowLinearity::AbortiveOneShot {
                     self.wrap_abort_expr(&call_s, Some(&eff_name), tmp_counter)
+                } else if eff_decl.cfl == ControlFlowLinearity::Multishot {
+                    if self.active_multishot_effect.borrow().as_deref() == Some(eff_name.as_str()) {
+                        Ok(format!("({call_s})?"))
+                    } else {
+                        Ok(format!("({call_s}).expect(\"unhandled multishot effect\")"))
+                    }
                 } else {
                     Ok(call_s)
                 }
@@ -2698,6 +3190,770 @@ impl<'a> RustEmitter<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_linear_provide_with_clauses(
+        &self,
+        cap_name: &str,
+        effect_name: &str,
+        eff_decl: &EffectDecl,
+        clauses: &[HandlerOpClause],
+        body: &Block,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        let cap_ident = escape_ident(cap_name);
+        let h_struct = next_tmp(tmp_counter, "Handler");
+
+        // Collect outer free variables used in handler clauses (reads or writes).
+        let mut clause_vars = BTreeSet::new();
+        let mut clause_mut_vars = BTreeSet::new();
+        for c in clauses {
+            let mut reads = liveness_block(&c.body, &LiveSet::new());
+            for p in &c.params {
+                kill_var(&mut reads, &p.name);
+            }
+            for lp in &reads {
+                match lp {
+                    LivePlace::Whole(v) | LivePlace::Field(v, _) => {
+                        if env.contains_key(v) && v != cap_name {
+                            clause_vars.insert(v.clone());
+                        }
+                    }
+                }
+            }
+            for v in env.keys() {
+                if v != cap_name
+                    && !c.params.iter().any(|p| p.name == *v)
+                    && block_mutates_var(&c.body, v)
+                {
+                    clause_vars.insert(v.clone());
+                    clause_mut_vars.insert(v.clone());
+                }
+            }
+        }
+
+        // Determine capture strategy for each captured variable:
+        // - If accessed in `body` AND mutated in either handler or body -> `RefCell` (shared)
+        // - Else if mutated in handler -> `&'__qme_h mut T` (zero-overhead!)
+        // - Else if Copy -> `T` (by value)
+        // - Else -> `&'__qme_h T` (shared ref)
+        let mut shared_cells: Vec<(String, String, LoweredTy)> = Vec::new();
+        let mut struct_fields: Vec<(String, String, String, CaptureKind, LoweredTy)> = Vec::new();
+        let mut needs_lifetime = false;
+
+        for v in &clause_vars {
+            let info = &env[v];
+            if matches!(info.ty, LoweredTy::Cap(_)) {
+                continue;
+            }
+            let ident = escape_ident(v);
+            let rust_ty = info.ty.to_owned_rust(it);
+            let used_in_body = block_mentions_var_anywhere(body, v);
+            let mut_in_clause = clause_mut_vars.contains(v);
+            let mut_in_body = block_mutates_var(body, v);
+            if used_in_body && (mut_in_clause || mut_in_body) {
+                let cell_name = next_tmp(tmp_counter, "cell");
+                needs_lifetime = true;
+                shared_cells.push((v.clone(), cell_name.clone(), info.ty.clone()));
+                struct_fields.push((
+                    v.clone(),
+                    format!("{ident}: &'__qme_h std::cell::RefCell<{rust_ty}>"),
+                    format!("{ident}: &{cell_name}"),
+                    CaptureKind::SelfCell,
+                    info.ty.clone(),
+                ));
+            } else if mut_in_clause {
+                needs_lifetime = true;
+                let init_ref = match &info.capture {
+                    CaptureKind::Local => format!("&mut {ident}"),
+                    CaptureKind::SelfMutRef => format!("&mut *self.{ident}"),
+                    CaptureKind::StateMutRef => format!("&mut *__qme_st.{ident}"),
+                    _ => format!("&mut {ident}"),
+                };
+                struct_fields.push((
+                    v.clone(),
+                    format!("{ident}: &'__qme_h mut {rust_ty}"),
+                    format!("{ident}: {init_ref}"),
+                    CaptureKind::SelfMutRef,
+                    info.ty.clone(),
+                ));
+            } else if info.ty.is_copy() {
+                let init_v = self.emit_var_read(v, env);
+                struct_fields.push((
+                    v.clone(),
+                    format!("{ident}: {rust_ty}"),
+                    format!("{ident}: {init_v}"),
+                    CaptureKind::SelfVal,
+                    info.ty.clone(),
+                ));
+            } else {
+                needs_lifetime = true;
+                let init_ref = self.emit_var_borrow(v, env);
+                struct_fields.push((
+                    v.clone(),
+                    format!("{ident}: &'__qme_h {rust_ty}"),
+                    format!("{ident}: {init_ref}"),
+                    CaptureKind::SelfRef,
+                    info.ty.clone(),
+                ));
+            }
+        }
+
+        let lt_decl = if needs_lifetime { "<'__qme_h>" } else { "" };
+        let mut buf = String::from("{\n");
+        for (v, cell_name, _) in &shared_cells {
+            let init_v = self.emit_var_owned(v, env, &LiveSet::new());
+            let _ = writeln!(
+                buf,
+                "        let {cell_name} = std::cell::RefCell::new({init_v});"
+            );
+        }
+        let _ = writeln!(buf, "        struct {h_struct}{lt_decl} {{");
+        for (_, fdecl, _, _, _) in &struct_fields {
+            let _ = writeln!(buf, "            {fdecl},");
+        }
+        buf.push_str("        }\n");
+        let _ = writeln!(
+            buf,
+            "        impl{lt_decl} QmeCap_{effect_name} for {h_struct}{lt_decl} {{"
+        );
+
+        let saved_abort = *self.active_fn_can_abort.borrow();
+        let saved_ms = self.active_multishot_effect.borrow().clone();
+        let saved_ret = self.active_ret_ty.borrow().clone();
+        let saved_resume = self.active_resume.borrow().clone();
+
+        for op in &eff_decl.ops {
+            let op_ident = &op.name;
+            let ret_lty = self.lower_type(&op.ret_ty);
+            let rty = ret_lty.to_owned_rust(it);
+            let ret_sig = if rty == "()" {
+                String::new()
+            } else {
+                format!(" -> {rty}")
+            };
+            let matching_clause = clauses.iter().find(|c| c.name == op.name);
+            let mut params_str = vec!["&mut self".to_string()];
+            let mut clause_env: BTreeMap<String, VarInfo> = BTreeMap::new();
+            for (v, _, _, ckind, vty) in &struct_fields {
+                clause_env.insert(v.clone(), VarInfo::captured(vty.clone(), ckind.clone()));
+            }
+            if let Some(clause) = matching_clause {
+                for (cp, ep) in clause.params.iter().zip(op.params.iter()) {
+                    let pty = self.lower_type(&ep.ty);
+                    let pident = escape_ident(&cp.name);
+                    params_str.push(format!("{pident}: {}", pty.to_owned_rust(it)));
+                    clause_env.insert(cp.name.clone(), VarInfo::owned(pty));
+                }
+            } else {
+                for ep in &op.params {
+                    let pty = self.lower_type(&ep.ty);
+                    let pident = escape_ident(&ep.name);
+                    params_str.push(format!("{pident}: {}", pty.to_owned_rust(it)));
+                }
+            }
+            buf.push_str("            #[inline(always)]\n");
+            let _ = writeln!(
+                buf,
+                "            fn op_{op_ident}({}){ret_sig} {{",
+                params_str.join(", ")
+            );
+            if let Some(clause) = matching_clause {
+                *self.active_fn_can_abort.borrow_mut() = false;
+                *self.active_multishot_effect.borrow_mut() = None;
+                *self.active_ret_ty.borrow_mut() = ret_lty.clone();
+                *self.active_resume.borrow_mut() = Some(CodegenResume::LinearOneShot);
+                let emit_res = self.emit_block_contents(
+                    &clause.body,
+                    &mut clause_env,
+                    &LiveSet::new(),
+                    true,
+                    false,
+                    4,
+                    tmp_counter,
+                    &mut buf,
+                );
+                *self.active_fn_can_abort.borrow_mut() = saved_abort;
+                *self.active_multishot_effect.borrow_mut() = saved_ms.clone();
+                *self.active_ret_ty.borrow_mut() = saved_ret.clone();
+                *self.active_resume.borrow_mut() = saved_resume.clone();
+                emit_res?;
+            } else if !matches!(ret_lty, LoweredTy::Unit | LoweredTy::Unknown) {
+                let def = self.emit_default_value_expr(&ret_lty);
+                let _ = writeln!(buf, "                {def}");
+            }
+            buf.push_str("            }\n");
+        }
+        buf.push_str("        }\n");
+
+        let inits: Vec<&str> = struct_fields.iter().map(|(_, _, i, _, _)| i.as_str()).collect();
+        let _ = writeln!(
+            buf,
+            "        let mut {cap_ident} = {h_struct} {{ {} }};",
+            inits.join(", ")
+        );
+
+        let mut inner_env = env.clone();
+        inner_env.insert(cap_name.to_string(), VarInfo::cap_local(effect_name.to_string()));
+        for (v, cell_name, vty) in &shared_cells {
+            inner_env.insert(
+                v.clone(),
+                VarInfo::captured(vty.clone(), CaptureKind::LocalCell(cell_name.clone())),
+            );
+        }
+
+        if shared_cells.is_empty() {
+            self.emit_block_contents(
+                body,
+                &mut inner_env,
+                live_after,
+                true,
+                false,
+                2,
+                tmp_counter,
+                &mut buf,
+            )?;
+        } else {
+            let res_tmp = next_tmp(tmp_counter, "pres");
+            let _ = writeln!(buf, "        let {res_tmp} = {{");
+            self.emit_block_contents(
+                body,
+                &mut inner_env,
+                live_after,
+                true,
+                false,
+                3,
+                tmp_counter,
+                &mut buf,
+            )?;
+            buf.push_str("        };\n");
+            let _ = writeln!(buf, "        drop({cap_ident});");
+            for (v, cell_name, _) in &shared_cells {
+                let lhs = self.emit_var_lhs(v, env);
+                let _ = writeln!(buf, "        {lhs} = {cell_name}.into_inner();");
+            }
+            let _ = writeln!(buf, "        {res_tmp}");
+        }
+        buf.push_str("    }");
+        Ok(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_abortive_provide(
+        &self,
+        cap_name: &str,
+        effect_name: &str,
+        eff_decl: &EffectDecl,
+        clauses: &[HandlerOpClause],
+        body: &Block,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        let cap_ident = escape_ident(cap_name);
+        let mut inner_env = env.clone();
+        inner_env.insert(cap_name.to_string(), VarInfo::cap_local(effect_name.to_string()));
+
+        let prov_ty = self.infer_block_ty(body, &inner_env);
+        let prov_rust_ty = prov_ty.to_owned_rust(it);
+        let lbl = next_tmp(tmp_counter, "prov");
+        let res_var = next_tmp(tmp_counter, "pres");
+        let ab_var = next_tmp(tmp_counter, "ab");
+        let outer_target = self.abort_targets.borrow().last().cloned();
+        let defer_depth = self.active_defers.borrow().len();
+        let fallback_s = self.emit_abort_fallback(&prov_ty, &ab_var);
+
+        let mut buf = String::from("{\n");
+        let args_enum_name = if !clauses.is_empty() {
+            let a_enum = next_tmp(tmp_counter, "AbortArgs");
+            let h_struct = next_tmp(tmp_counter, "AbortH");
+            let _ = writeln!(buf, "        enum {a_enum} {{");
+            for op in &eff_decl.ops {
+                let ptys: Vec<String> = op
+                    .params
+                    .iter()
+                    .map(|p| self.lower_type(&p.ty).to_owned_rust(it))
+                    .collect();
+                let _ = writeln!(
+                    buf,
+                    "            {}({}),",
+                    escape_ident(&op.name),
+                    ptys.join(", ")
+                );
+            }
+            buf.push_str("        }\n");
+            let _ = writeln!(
+                buf,
+                "        struct {h_struct} {{ payload: Option<{a_enum}> }}"
+            );
+            let _ = writeln!(buf, "        impl QmeCap_{effect_name} for {h_struct} {{");
+            for op in &eff_decl.ops {
+                let op_ident = &op.name;
+                let op_var = escape_ident(&op.name);
+                let mut params = vec!["&mut self".to_string()];
+                let mut arg_names = Vec::new();
+                let mut code_expr = format!("0_{it}");
+                let mut found_code = false;
+                for p in &op.params {
+                    let lty = self.lower_type(&p.ty);
+                    let pident = escape_ident(&p.name);
+                    if !found_code && lty.is_any_int() {
+                        code_expr = if lty == LoweredTy::Int {
+                            pident.clone()
+                        } else {
+                            format!("({pident} as {it})")
+                        };
+                        found_code = true;
+                    }
+                    params.push(format!("{pident}: {}", lty.to_owned_rust(it)));
+                    arg_names.push(pident);
+                }
+                let rty = self.lower_type(&op.ret_ty).to_owned_rust(it);
+                buf.push_str("            #[inline(always)]\n");
+                let _ = writeln!(
+                    buf,
+                    "            fn op_{op_ident}({}) -> Result<{rty}, QmeAbort> {{",
+                    params.join(", ")
+                );
+                let _ = writeln!(
+                    buf,
+                    "                self.payload = Some({a_enum}::{op_var}({}));",
+                    arg_names.join(", ")
+                );
+                let _ = writeln!(
+                    buf,
+                    "                Err(QmeAbort {{ effect: {:?}, op: {:?}, code: {code_expr} }})",
+                    eff_decl.name, op.name
+                );
+                buf.push_str("            }\n");
+            }
+            buf.push_str("        }\n");
+            let _ = writeln!(
+                buf,
+                "        let mut {cap_ident} = {h_struct} {{ payload: None }};"
+            );
+            Some(a_enum)
+        } else {
+            let handler_ty = format!("QmeDefaultHandler_{effect_name}");
+            let _ = writeln!(buf, "        let mut {cap_ident} = {handler_ty}::default();");
+            None
+        };
+
+        let _ = writeln!(
+            buf,
+            "        let {res_var}: Result<{prov_rust_ty}, QmeAbort> = '{lbl}: {{"
+        );
+        self.abort_targets
+            .borrow_mut()
+            .push(AbortTarget::BlockLabel {
+                label: lbl.clone(),
+                effect_name: effect_name.to_string(),
+                defer_depth,
+            });
+        let emit_res = self.emit_block_contents(
+            body,
+            &mut inner_env,
+            live_after,
+            true,
+            true,
+            3,
+            tmp_counter,
+            &mut buf,
+        );
+        self.abort_targets.borrow_mut().pop();
+        emit_res?;
+        if !block_produces_value(body) {
+            if matches!(prov_ty, LoweredTy::Unit | LoweredTy::Unknown) {
+                buf.push_str("            Ok(())\n");
+            } else {
+                buf.push_str("            unreachable!()\n");
+            }
+        }
+        buf.push_str("        };\n");
+
+        // Build custom abort handler expression if user clauses were provided.
+        let handle_arm_expr = if let Some(a_enum) = args_enum_name {
+            let saved_abort = *self.active_fn_can_abort.borrow();
+            let saved_ms = self.active_multishot_effect.borrow().clone();
+            let saved_ret = self.active_ret_ty.borrow().clone();
+            let mut m = format!("match {cap_ident}.payload.take() {{\n");
+            for clause in clauses {
+                if let Some(op_decl) = eff_decl.ops.iter().find(|o| o.name == clause.name) {
+                    let op_var = escape_ident(&clause.name);
+                    let mut pat_names = Vec::new();
+                    let mut clause_env = env.clone();
+                    for (cp, ep) in clause.params.iter().zip(op_decl.params.iter()) {
+                        let pident = escape_ident(&cp.name);
+                        let pty = self.lower_type(&ep.ty);
+                        pat_names.push(pident);
+                        clause_env.insert(cp.name.clone(), VarInfo::owned(pty));
+                    }
+                    let mut c_body = String::new();
+                    *self.active_fn_can_abort.borrow_mut() = false;
+                    *self.active_multishot_effect.borrow_mut() = None;
+                    *self.active_ret_ty.borrow_mut() = prov_ty.clone();
+                    let cres = self.emit_block_contents(
+                        &clause.body,
+                        &mut clause_env,
+                        live_after,
+                        true,
+                        false,
+                        5,
+                        tmp_counter,
+                        &mut c_body,
+                    );
+                    *self.active_fn_can_abort.borrow_mut() = saved_abort;
+                    *self.active_multishot_effect.borrow_mut() = saved_ms.clone();
+                    *self.active_ret_ty.borrow_mut() = saved_ret.clone();
+                    cres?;
+                    let _ = writeln!(
+                        m,
+                        "                Some({a_enum}::{op_var}({})) => (|| -> {prov_rust_ty} {{\n{c_body}                }})(),",
+                        pat_names.join(", ")
+                    );
+                }
+            }
+            let _ = writeln!(m, "                _ => {fallback_s},");
+            m.push_str("            }");
+            m
+        } else {
+            fallback_s
+        };
+
+        let _ = writeln!(buf, "        match {res_var} {{");
+        buf.push_str("            Ok(__qme_v) => __qme_v,\n");
+        if let Some(outer) = outer_target {
+            let prop_s =
+                self.emit_unwind_defers_and_propagate(&ab_var, Some(&outer), tmp_counter)?;
+            let _ = writeln!(
+                buf,
+                "            Err({ab_var}) if {ab_var}.effect == {effect_name:?} => {handle_arm_expr},"
+            );
+            let _ = writeln!(buf, "            Err({ab_var}) => {prop_s},");
+        } else {
+            let _ = writeln!(buf, "            Err({ab_var}) => {handle_arm_expr},");
+        }
+        buf.push_str("        }\n    }");
+        Ok(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_multishot_provide(
+        &self,
+        cap_name: &str,
+        effect_name: &str,
+        eff_decl: &EffectDecl,
+        clauses: &[HandlerOpClause],
+        body: &Block,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let it = self.int_ty();
+        let cap_ident = escape_ident(cap_name);
+        let mut inner_env = env.clone();
+        inner_env.insert(cap_name.to_string(), VarInfo::cap_local(effect_name.to_string()));
+        let prov_ty = self.infer_block_ty(body, &inner_env);
+        let prov_rust_ty = prov_ty.to_owned_rust(it);
+
+        if clauses.is_empty() {
+            // Backwards-compatible default handler for `provide ch : Cap<Choice> { ... }`.
+            let handler_ty = format!("QmeDefaultHandler_{effect_name}");
+            let saved_ms = self
+                .active_multishot_effect
+                .borrow_mut()
+                .replace(effect_name.to_string());
+            let saved_abort = *self.active_fn_can_abort.borrow();
+            *self.active_fn_can_abort.borrow_mut() = false;
+            let mut body_buf = String::new();
+            let emit_res = self.emit_block_contents(
+                body,
+                &mut inner_env,
+                live_after,
+                true,
+                true,
+                3,
+                tmp_counter,
+                &mut body_buf,
+            );
+            *self.active_multishot_effect.borrow_mut() = saved_ms;
+            *self.active_fn_can_abort.borrow_mut() = saved_abort;
+            emit_res?;
+            let has_tail_if = body.tail_expr.is_none()
+                && matches!(
+                    body.stmts.last(),
+                    Some(Stmt::If {
+                        then_block,
+                        else_block: Some(eb),
+                        ..
+                    }) if then_block.tail_expr.is_some() && eb.tail_expr.is_some()
+                );
+            if body.tail_expr.is_none() && !has_tail_if {
+                body_buf.push_str("            Ok(())\n");
+            }
+            return Ok(format!(
+                "{{\n        let mut {cap_ident} = {handler_ty}::default();\n        (|| -> Result<{prov_rust_ty}, QmeSusp_{effect_name}> {{\n{body_buf}        }})().expect(\"default multishot handler never suspends\")\n    }}"
+            ));
+        }
+
+        // Real user-defined Multishot handler via zero-unsafe prefix-replay delimited continuation!
+        let st_struct = next_tmp(tmp_counter, "MsState");
+        let run_fn = next_tmp(tmp_counter, "ms_run");
+
+        // Collect outer free variables mutated by clauses (go into `__QmeState`)
+        // and outer free variables read by `body` or `clauses` (passed to `run_fn`).
+        let mut mut_vars = BTreeSet::new();
+        let mut all_vars = BTreeSet::new();
+        let mut body_reads = liveness_block(body, &LiveSet::new());
+        kill_var(&mut body_reads, cap_name);
+        for lp in &body_reads {
+            match lp {
+                LivePlace::Whole(v) | LivePlace::Field(v, _) => {
+                    if env.contains_key(v) && v != cap_name {
+                        all_vars.insert(v.clone());
+                    }
+                }
+            }
+        }
+        for c in clauses {
+            let mut reads = liveness_block(&c.body, &LiveSet::new());
+            for p in &c.params {
+                kill_var(&mut reads, &p.name);
+            }
+            for lp in &reads {
+                match lp {
+                    LivePlace::Whole(v) | LivePlace::Field(v, _) => {
+                        if env.contains_key(v) && v != cap_name {
+                            all_vars.insert(v.clone());
+                        }
+                    }
+                }
+            }
+            for v in env.keys() {
+                if v != cap_name
+                    && !c.params.iter().any(|p| p.name == *v)
+                    && block_mutates_var(&c.body, v)
+                {
+                    all_vars.insert(v.clone());
+                    mut_vars.insert(v.clone());
+                }
+            }
+        }
+
+        let mut state_fields: Vec<(String, String, String, LoweredTy)> = Vec::new();
+        let mut extra_params: Vec<(String, String, String, VarInfo)> = Vec::new();
+        for v in &all_vars {
+            let info = &env[v];
+            if matches!(info.ty, LoweredTy::Cap(_)) {
+                continue;
+            }
+            let ident = escape_ident(v);
+            if mut_vars.contains(v) {
+                let rust_ty = info.ty.to_owned_rust(it);
+                let init_ref = match &info.capture {
+                    CaptureKind::Local => format!("&mut {ident}"),
+                    CaptureKind::SelfMutRef => format!("&mut *self.{ident}"),
+                    CaptureKind::StateMutRef => format!("&mut *__qme_st.{ident}"),
+                    _ => format!("&mut {ident}"),
+                };
+                state_fields.push((
+                    v.clone(),
+                    format!("{ident}: &'__qme_h mut {rust_ty}"),
+                    format!("{ident}: {init_ref}"),
+                    info.ty.clone(),
+                ));
+            } else if info.ty.is_copy() {
+                let rust_ty = info.ty.to_owned_rust(it);
+                let arg_expr = self.emit_var_read(v, env);
+                extra_params.push((
+                    v.clone(),
+                    format!("{ident}: {rust_ty}"),
+                    arg_expr,
+                    VarInfo::owned(info.ty.clone()),
+                ));
+            } else {
+                let rust_ty = info.ty.to_borrowed_rust(it);
+                let arg_expr = self.emit_var_borrow(v, env);
+                extra_params.push((
+                    v.clone(),
+                    format!("{ident}: {rust_ty}"),
+                    arg_expr,
+                    VarInfo::borrowed(info.ty.clone()),
+                ));
+            }
+        }
+
+        let has_state_lt = !state_fields.is_empty();
+        let st_lt = if has_state_lt { "<'__qme_h>" } else { "" };
+        let st_ty_use = if has_state_lt {
+            format!("{st_struct}<'_>")
+        } else {
+            st_struct.clone()
+        };
+
+        let mut run_env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        for (v, _, _, vty) in &state_fields {
+            run_env.insert(
+                v.clone(),
+                VarInfo::captured(vty.clone(), CaptureKind::StateMutRef),
+            );
+        }
+        for (v, _, _, vinfo) in &extra_params {
+            run_env.insert(v.clone(), vinfo.clone());
+        }
+
+        let extra_arg_names: Vec<String> = extra_params
+            .iter()
+            .map(|(v, _, _, _)| escape_ident(v))
+            .collect();
+
+        let mut fn_params = vec![
+            format!("__qme_prefix: &mut Vec<QmeRes_{effect_name}>"),
+            format!("__qme_st: &mut {st_ty_use}"),
+        ];
+        for (_, pdecl, _, _) in &extra_params {
+            fn_params.push(pdecl.clone());
+        }
+
+        let saved_abort = *self.active_fn_can_abort.borrow();
+        let saved_ms = self.active_multishot_effect.borrow().clone();
+        let saved_ret = self.active_ret_ty.borrow().clone();
+        let saved_resume = self.active_resume.borrow().clone();
+
+        // Emit body inside the replay closure.
+        let mut body_env = run_env.clone();
+        body_env.insert(cap_name.to_string(), VarInfo::cap_local(effect_name.to_string()));
+        *self.active_fn_can_abort.borrow_mut() = false;
+        *self.active_multishot_effect.borrow_mut() = Some(effect_name.to_string());
+        *self.active_ret_ty.borrow_mut() = prov_ty.clone();
+        let mut body_buf = String::new();
+        let body_res = self.emit_block_contents(
+            body,
+            &mut body_env,
+            &LiveSet::new(),
+            true,
+            true,
+            4,
+            tmp_counter,
+            &mut body_buf,
+        );
+        if !block_produces_value(body) {
+            body_buf.push_str("                Ok(())\n");
+        }
+
+        // Emit match arms for each op clause.
+        *self.active_multishot_effect.borrow_mut() = None;
+        *self.active_ret_ty.borrow_mut() = prov_ty.clone();
+        let mut arms_buf = String::new();
+        let mut clause_err: Result<(), String> = Ok(());
+        if body_res.is_ok() {
+            for op in &eff_decl.ops {
+                let op_var = escape_ident(&op.name);
+                if let Some(clause) = clauses.iter().find(|c| c.name == op.name) {
+                    let mut pat_names = Vec::new();
+                    let mut clause_env = run_env.clone();
+                    for (cp, ep) in clause.params.iter().zip(op.params.iter()) {
+                        let pident = escape_ident(&cp.name);
+                        let pty = self.lower_type(&ep.ty);
+                        pat_names.push(pident);
+                        clause_env.insert(cp.name.clone(), VarInfo::owned(pty));
+                    }
+                    *self.active_resume.borrow_mut() = Some(CodegenResume::Multishot {
+                        effect_name: effect_name.to_string(),
+                        op_name: op.name.clone(),
+                        runner_fn: run_fn.clone(),
+                        extra_arg_names: extra_arg_names.clone(),
+                    });
+                    let mut c_buf = String::new();
+                    if let Err(e) = self.emit_block_contents(
+                        &clause.body,
+                        &mut clause_env,
+                        &LiveSet::new(),
+                        true,
+                        false,
+                        5,
+                        tmp_counter,
+                        &mut c_buf,
+                    ) {
+                        clause_err = Err(e);
+                        break;
+                    }
+                    let _ = writeln!(
+                        arms_buf,
+                        "                QmeSusp_{effect_name}::{op_var}({}) => {{\n{c_buf}                }}",
+                        pat_names.join(", ")
+                    );
+                } else {
+                    let wilds = vec!["_"; op.params.len()].join(", ");
+                    let def = self.emit_default_value_expr(&prov_ty);
+                    let _ = writeln!(
+                        arms_buf,
+                        "                QmeSusp_{effect_name}::{op_var}({wilds}) => {def},"
+                    );
+                }
+            }
+        }
+
+        *self.active_fn_can_abort.borrow_mut() = saved_abort;
+        *self.active_multishot_effect.borrow_mut() = saved_ms;
+        *self.active_ret_ty.borrow_mut() = saved_ret;
+        *self.active_resume.borrow_mut() = saved_resume;
+        body_res?;
+        clause_err?;
+
+        let mut buf = String::from("{\n");
+        let _ = writeln!(buf, "        struct {st_struct}{st_lt} {{");
+        for (_, fdecl, _, _) in &state_fields {
+            let _ = writeln!(buf, "            {fdecl},");
+        }
+        buf.push_str("        }\n");
+        let _ = writeln!(
+            buf,
+            "        fn {run_fn}({}) -> {prov_rust_ty} {{",
+            fn_params.join(", ")
+        );
+        let _ = writeln!(
+            buf,
+            "            let __qme_body_res: Result<{prov_rust_ty}, QmeSusp_{effect_name}> = (|| -> Result<{prov_rust_ty}, QmeSusp_{effect_name}> {{"
+        );
+        let _ = writeln!(
+            buf,
+            "                let mut {cap_ident} = QmeReplayHandler_{effect_name} {{ prefix: __qme_prefix.as_slice(), step: 0 }};"
+        );
+        buf.push_str(&body_buf);
+        buf.push_str("            })();\n");
+        buf.push_str("            match __qme_body_res {\n");
+        buf.push_str("                Ok(__qme_v) => __qme_v,\n");
+        buf.push_str("                Err(__qme_susp) => match __qme_susp {\n");
+        buf.push_str(&arms_buf);
+        buf.push_str("                },\n");
+        buf.push_str("            }\n");
+        buf.push_str("        }\n");
+        let _ = writeln!(
+            buf,
+            "        let mut __qme_prefix: Vec<QmeRes_{effect_name}> = Vec::new();"
+        );
+        let st_inits: Vec<&str> = state_fields.iter().map(|(_, _, i, _)| i.as_str()).collect();
+        let _ = writeln!(
+            buf,
+            "        let mut __qme_state = {st_struct} {{ {} }};",
+            st_inits.join(", ")
+        );
+        let mut call_args = vec![
+            "&mut __qme_prefix".to_string(),
+            "&mut __qme_state".to_string(),
+        ];
+        for (_, _, aexpr, _) in &extra_params {
+            call_args.push(aexpr.clone());
+        }
+        let _ = writeln!(buf, "        {run_fn}({})", call_args.join(", "));
+        buf.push_str("    }");
+        Ok(buf)
+    }
+
     fn emit_call(
         &self,
         callee: &str,
@@ -2707,6 +3963,35 @@ impl<'a> RustEmitter<'a> {
         tmp_counter: &mut usize,
     ) -> Result<String, String> {
         let it = self.int_ty();
+        // Handler `resume(val)` lowering
+        if callee == "resume" {
+            let active = self.active_resume.borrow().clone().ok_or_else(|| {
+                "`resume(...)` used outside a `provide ... with { op ... }` clause".to_string()
+            })?;
+            let arg_s = if args.is_empty() {
+                "()".to_string()
+            } else {
+                self.emit_expr_owned(&args[0], env, live_after, tmp_counter)?
+            };
+            return match active {
+                CodegenResume::LinearOneShot => Ok(arg_s),
+                CodegenResume::Multishot {
+                    effect_name,
+                    op_name,
+                    runner_fn,
+                    extra_arg_names,
+                } => {
+                    let op_var = escape_ident(&op_name);
+                    let mut r_args = vec!["__qme_prefix".to_string(), "__qme_st".to_string()];
+                    r_args.extend(extra_arg_names);
+                    let r_tmp = next_tmp(tmp_counter, "msres");
+                    Ok(format!(
+                        "{{ __qme_prefix.push(QmeRes_{effect_name}::{op_var}({arg_s})); let {r_tmp} = {runner_fn}({}); __qme_prefix.pop(); {r_tmp} }}",
+                        r_args.join(", ")
+                    ))
+                }
+            };
+        }
         // Zero-cost builtins
         if callee == "sqrt_f64" && args.len() == 1 {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
@@ -2756,6 +4041,158 @@ impl<'a> RustEmitter<'a> {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
             return Ok(format!("println!(\"{{}}\", {arg_s})"));
         }
+        if callee == "read_file" && args.len() == 1 {
+            let path_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!(
+                "std::fs::read_to_string(&*({path_s})).unwrap_or_default()"
+            ));
+        }
+        if callee == "write_file" && args.len() == 2 {
+            let mut live_after_p = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_p);
+            let path_s = self.emit_expr(&args[0], env, &live_after_p, tmp_counter)?;
+            let content_s = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!(
+                "std::fs::write(&*({path_s}), &*({content_s})).is_ok()"
+            ));
+        }
+        if callee == "str_len" && args.len() == 1 {
+            let s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("(({s}).len() as {it})"));
+        }
+        if callee == "str_byte_at" && args.len() == 2 {
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            let s = self.emit_expr(&args[0], env, &live_after_s, tmp_counter)?;
+            let idx = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!(
+                "({s}).as_bytes().get(({idx}) as usize).map(|&__b| __b as {it}).unwrap_or(-1_{it})"
+            ));
+        }
+        if callee == "str_slice" && args.len() == 3 {
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            add_expr_reads(&args[2], &mut live_after_s);
+            let mut live_after_lo = live_after.clone();
+            add_expr_reads(&args[2], &mut live_after_lo);
+            let s = self.emit_expr(&args[0], env, &live_after_s, tmp_counter)?;
+            let lo = self.emit_expr(&args[1], env, &live_after_lo, tmp_counter)?;
+            let hi = self.emit_expr(&args[2], env, live_after, tmp_counter)?;
+            let ts = next_tmp(tmp_counter, "sl");
+            let tlo = next_tmp(tmp_counter, "slo");
+            let thi = next_tmp(tmp_counter, "shi");
+            return Ok(format!(
+                "{{ let {ts}: &str = &*({s}); let __qme_slen = {ts}.len(); let {tlo} = (({lo}).max(0_{it}) as usize).min(__qme_slen); let {thi} = (({hi}).max(0_{it}) as usize).min(__qme_slen).max({tlo}); String::from_utf8_lossy(&{ts}.as_bytes()[{tlo}..{thi}]).into_owned() }}"
+            ));
+        }
+        if callee == "str_concat" && args.len() == 2 {
+            let mut live_after_a = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_a);
+            let a = self.emit_expr(&args[0], env, &live_after_a, tmp_counter)?;
+            let b = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!("format!(\"{{}}{{}}\", {a}, {b})"));
+        }
+        if callee == "str_eq" && args.len() == 2 {
+            // Zero-allocation fast path: `str_eq(str_slice(s, lo, hi), "lit")`
+            if let (
+                Expr::Call {
+                    callee: sc,
+                    args: sargs,
+                    ..
+                },
+                Expr::Str(lit, _),
+            ) = (&args[0], &args[1])
+                && sc == "str_slice"
+                && sargs.len() == 3
+            {
+                let mut live_s = live_after.clone();
+                add_expr_reads(&sargs[1], &mut live_s);
+                add_expr_reads(&sargs[2], &mut live_s);
+                let mut live_lo = live_after.clone();
+                add_expr_reads(&sargs[2], &mut live_lo);
+                let s = self.emit_expr(&sargs[0], env, &live_s, tmp_counter)?;
+                let lo = self.emit_expr(&sargs[1], env, &live_lo, tmp_counter)?;
+                let hi = self.emit_expr(&sargs[2], env, live_after, tmp_counter)?;
+                return Ok(format!(
+                    "{{ let __sb = ({s}).as_bytes(); let __lo = ({lo}).max(0_{it}) as usize; let __hi = ({hi}).max(0_{it}) as usize; __lo <= __hi && __hi <= __sb.len() && &__sb[__lo..__hi] == {lit:?}.as_bytes() }}"
+                ));
+            }
+            if let Expr::Str(lit, _) = &args[1] {
+                let a = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+                return Ok(format!("(&*({a}) == {lit:?})"));
+            }
+            if let Expr::Str(lit, _) = &args[0] {
+                let b = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+                return Ok(format!("({lit:?} == &*({b}))"));
+            }
+            let mut live_after_a = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_a);
+            let a = self.emit_expr(&args[0], env, &live_after_a, tmp_counter)?;
+            let b = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            return Ok(format!("(&*({a}) == &*({b}))"));
+        }
+        if callee == "vec_new" && args.is_empty() {
+            return Ok(format!("Vec::<{it}>::new()"));
+        }
+        if callee == "vec_push" && args.len() == 2 {
+            let mut live_after_v = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_v);
+            let v_s = self.emit_expr_owned(&args[0], env, &live_after_v, tmp_counter)?;
+            let x_s = self.emit_expr_owned(&args[1], env, live_after, tmp_counter)?;
+            let tv = next_tmp(tmp_counter, "vec");
+            let tx = next_tmp(tmp_counter, "vval");
+            return Ok(format!(
+                "{{ let {tx} = {x_s}; let mut {tv} = {v_s}; {tv}.push({tx}); {tv} }}"
+            ));
+        }
+        if callee == "vec_pop" && args.len() == 1 {
+            let v_ty = self.infer_expr_ty(&args[0], env);
+            let elem_ty = match v_ty {
+                LoweredTy::Array(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let def_s = self.emit_default_value_expr(&elem_ty);
+            let v_s = self.emit_expr_owned(&args[0], env, live_after, tmp_counter)?;
+            let tv = next_tmp(tmp_counter, "vec");
+            let tp = next_tmp(tmp_counter, "vpop");
+            return Ok(format!(
+                "{{ let mut {tv} = {v_s}; let {tp} = {tv}.pop().unwrap_or_else(|| {def_s}); ({tv}, {tp}) }}"
+            ));
+        }
+        if callee == "vec_len" && args.len() == 1 {
+            let v_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            return Ok(format!("(({v_s}).len() as {it})"));
+        }
+        if callee == "vec_get" && args.len() == 2 {
+            let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                LoweredTy::Array(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let mut live_after_v = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_v);
+            let v_s = self.emit_expr(&args[0], env, &live_after_v, tmp_counter)?;
+            let i_s = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+            if elem_ty.is_copy() {
+                return Ok(format!("{v_s}[({i_s}) as usize]"));
+            }
+            return Ok(format!("({v_s}[({i_s}) as usize]).clone()"));
+        }
+        if callee == "vec_set" && args.len() == 3 {
+            let mut live_after_i = live_after.clone();
+            add_expr_reads(&args[2], &mut live_after_i);
+            add_expr_reads(&args[0], &mut live_after_i);
+            let mut live_after_x = live_after.clone();
+            add_expr_reads(&args[0], &mut live_after_x);
+            let i_s = self.emit_expr(&args[1], env, &live_after_i, tmp_counter)?;
+            let x_s = self.emit_expr_owned(&args[2], env, &live_after_x, tmp_counter)?;
+            let v_s = self.emit_expr_owned(&args[0], env, live_after, tmp_counter)?;
+            let ti = next_tmp(tmp_counter, "vidx");
+            let tx = next_tmp(tmp_counter, "vval");
+            let tv = next_tmp(tmp_counter, "vec");
+            return Ok(format!(
+                "{{ let {ti} = ({i_s}) as usize; let {tx} = {x_s}; let mut {tv} = {v_s}; {tv}[{ti}] = {tx}; {tv} }}"
+            ));
+        }
 
         // User-defined or extern function call with borrow/move/clone/capability dispatch.
         if let Some(sig) = self.fn_sigs.get(callee) {
@@ -2803,6 +4240,12 @@ impl<'a> RustEmitter<'a> {
             let call_s = format!("{}({})", escape_ident(callee), emitted_args.join(", "));
             if sig.can_abort {
                 return self.wrap_abort_expr(&call_s, None, tmp_counter);
+            }
+            if let Some(ref ms_eff) = sig.multishot_effect {
+                if self.active_multishot_effect.borrow().as_deref() == Some(ms_eff.as_str()) {
+                    return Ok(format!("({call_s})?"));
+                }
+                return Ok(format!("({call_s}).expect(\"unhandled multishot effect\")"));
             }
             return Ok(call_s);
         }
@@ -3092,6 +4535,7 @@ impl<'a> RustEmitter<'a> {
                             ty: pat_ty.clone(),
                             is_borrowed: is_borrowed && !pat_ty.is_copy(),
                             is_cap_ref: false,
+                            capture: CaptureKind::Local,
                         },
                     );
                     ident
@@ -3572,6 +5016,7 @@ impl<'a> RustEmitter<'a> {
                             ty: pat_ty.clone(),
                             is_borrowed: is_borrowed && !pat_ty.is_copy(),
                             is_cap_ref: false,
+                            capture: CaptureKind::Local,
                         },
                     );
                 }
@@ -3843,8 +5288,46 @@ impl<'a> RustEmitter<'a> {
                 if matches!(callee.as_str(), "sqrt_f64" | "abs_f64" | "int_to_float") {
                     return LoweredTy::Float;
                 }
-                if callee == "float_to_int" {
+                if matches!(
+                    callee.as_str(),
+                    "float_to_int" | "str_len" | "str_byte_at" | "vec_len"
+                ) {
                     return LoweredTy::Int;
+                }
+                if matches!(callee.as_str(), "read_file" | "str_slice" | "str_concat") {
+                    return LoweredTy::Str;
+                }
+                if matches!(callee.as_str(), "write_file" | "str_eq") {
+                    return LoweredTy::Bool;
+                }
+                if callee == "vec_new" {
+                    return LoweredTy::Array(Box::new(LoweredTy::Int));
+                }
+                if matches!(callee.as_str(), "vec_push" | "vec_set") && !args.is_empty() {
+                    let vty = self.infer_expr_ty(&args[0], env);
+                    if vty.is_array() {
+                        return vty;
+                    }
+                    return LoweredTy::Array(Box::new(LoweredTy::Int));
+                }
+                if callee == "vec_pop" && args.len() == 1 {
+                    let vty = self.infer_expr_ty(&args[0], env);
+                    let elem = match &vty {
+                        LoweredTy::Array(e) => (**e).clone(),
+                        _ => LoweredTy::Int,
+                    };
+                    let arr_ty = if vty.is_array() {
+                        vty
+                    } else {
+                        LoweredTy::Array(Box::new(elem.clone()))
+                    };
+                    return LoweredTy::Tuple(vec![arr_ty, elem]);
+                }
+                if callee == "vec_get" && !args.is_empty() {
+                    return match self.infer_expr_ty(&args[0], env) {
+                        LoweredTy::Array(elem) => *elem,
+                        _ => LoweredTy::Int,
+                    };
                 }
                 if callee == "Array::fill" && args.len() == 2 {
                     return LoweredTy::Array(Box::new(self.infer_expr_ty(&args[1], env)));
@@ -3990,9 +5473,6 @@ impl<'a> RustEmitter<'a> {
     }
 
     fn infer_block_ty(&self, block: &Block, env: &BTreeMap<String, VarInfo>) -> LoweredTy {
-        let Some(tail) = &block.tail_expr else {
-            return LoweredTy::Unit;
-        };
         let mut local_env = env.clone();
         for stmt in &block.stmts {
             match stmt {
@@ -4028,7 +5508,44 @@ impl<'a> RustEmitter<'a> {
                 _ => {}
             }
         }
-        self.infer_expr_ty(tail, &local_env)
+        if let Some(tail) = &block.tail_expr {
+            return self.infer_expr_ty(tail, &local_env);
+        }
+        if let Some(Stmt::Defer { body, .. }) = block.stmts.last()
+            && block_produces_value(body)
+        {
+            return self.infer_block_ty(body, &local_env);
+        }
+        if let Some(Stmt::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        }) = block.stmts.last()
+            && block_produces_value(then_block)
+            && block_produces_value(eb)
+        {
+            let t = self.infer_block_ty(then_block, &local_env);
+            if t != LoweredTy::Unknown {
+                return t;
+            }
+            return self.infer_block_ty(eb, &local_env);
+        }
+        LoweredTy::Unit
+    }
+}
+
+fn block_produces_value(block: &Block) -> bool {
+    if block.tail_expr.is_some() {
+        return true;
+    }
+    match block.stmts.last() {
+        Some(Stmt::Defer { body, .. }) => block_produces_value(body),
+        Some(Stmt::If {
+            then_block,
+            else_block: Some(eb),
+            ..
+        }) => block_produces_value(then_block) && block_produces_value(eb),
+        _ => false,
     }
 }
 
@@ -4240,6 +5757,20 @@ fn effects_can_abort(fn_effects: &[String], effects: &BTreeMap<String, &EffectDe
     })
 }
 
+fn effects_multishot(
+    fn_effects: &[String],
+    effects: &BTreeMap<String, &EffectDecl>,
+) -> Option<String> {
+    fn_effects
+        .iter()
+        .find(|ename| {
+            effects
+                .get(ename.as_str())
+                .is_some_and(|e| e.cfl == ControlFlowLinearity::Multishot)
+        })
+        .cloned()
+}
+
 fn compute_fn_signatures(
     fns: &[&FnDecl],
     extern_fns: &[&ExternFnDecl],
@@ -4358,6 +5889,7 @@ fn compute_fn_signatures(
                 params,
                 ret_ty: ret_tys[&ef.name].clone(),
                 can_abort: effects_can_abort(&ef.effects, effects),
+                multishot_effect: effects_multishot(&ef.effects, effects),
             },
         );
     }
@@ -4392,6 +5924,7 @@ fn compute_fn_signatures(
                 params,
                 ret_ty: ret_tys[&f.name].clone(),
                 can_abort: effects_can_abort(&f.effects, effects),
+                multishot_effect: effects_multishot(&f.effects, effects),
             },
         );
     }
@@ -4403,6 +5936,9 @@ fn block_mutates_var(block: &Block, var: &str) -> bool {
         let hit = match stmt {
             Stmt::Assign { name, value, .. } => name == var || expr_mutates_var(value, var),
             Stmt::IndexAssign { target, value, .. } => {
+                target == var || expr_mutates_var(value, var)
+            }
+            Stmt::FieldAssign { target, value, .. } => {
                 target == var || expr_mutates_var(value, var)
             }
             Stmt::Let { value, .. }
@@ -4437,8 +5973,12 @@ fn block_mutates_var(block: &Block, var: &str) -> bool {
 
 fn expr_mutates_var(expr: &Expr, var: &str) -> bool {
     match expr {
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
-            block_mutates_var(body, var)
+        Expr::Region { body, .. } | Expr::Block(body) => block_mutates_var(body, var),
+        Expr::Provide { clauses, body, .. } => {
+            clauses
+                .iter()
+                .any(|c| !c.params.iter().any(|p| p.name == var) && block_mutates_var(&c.body, var))
+                || block_mutates_var(body, var)
         }
         Expr::Match { arms, .. } => arms.iter().any(|a| expr_mutates_var(&a.body, var)),
         _ => false,
@@ -4454,7 +5994,10 @@ fn block_needs_owned(
     let mut active = tracked.clone();
     for stmt in &block.stmts {
         match stmt {
-            Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {}
+            Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
             Stmt::Let {
                 name,
                 mutable,
@@ -4500,6 +6043,11 @@ fn block_needs_owned(
                     || expr_needs_owned(index, &active, owned, false)
                     || expr_needs_owned(value, &active, owned, true)
                 {
+                    return true;
+                }
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                if active.contains(target) || expr_needs_owned(value, &active, owned, true) {
                     return true;
                 }
             }
@@ -4625,11 +6173,26 @@ fn expr_needs_owned(
                         | "abs_f64"
                         | "int_to_float"
                         | "float_to_int"
+                        | "read_file"
+                        | "write_file"
+                        | "str_len"
+                        | "str_byte_at"
+                        | "str_slice"
+                        | "str_concat"
+                        | "str_eq"
+                        | "vec_new"
+                        | "vec_len"
+                        | "vec_get"
                 )
             {
                 return args
                     .iter()
                     .any(|a| expr_needs_owned(a, tracked, owned, false));
+            }
+            if matches!(callee.as_str(), "vec_push" | "vec_pop" | "vec_set" | "resume") {
+                return args
+                    .iter()
+                    .any(|a| expr_needs_owned(a, tracked, owned, true));
             }
             if callee == "Array::fill" && args.len() == 2 {
                 return expr_needs_owned(&args[0], tracked, owned, false)
@@ -4723,7 +6286,19 @@ fn expr_needs_owned(
             }
             false
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            block_needs_owned(body, tracked, owned, in_owned_pos)
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                let mut c_tracked = tracked.clone();
+                for p in &c.params {
+                    c_tracked.remove(&p.name);
+                }
+                if block_needs_owned(&c.body, &c_tracked, owned, true) {
+                    return true;
+                }
+            }
             block_needs_owned(body, tracked, owned, in_owned_pos)
         }
         Expr::Perform { args, .. } => args
@@ -4768,7 +6343,9 @@ fn scan_block_helpers(block: &Block, cs: &mut bool, css: &mut bool) {
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. } => scan_expr_helpers(value, cs, css),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 scan_expr_helpers(index, cs, css);
                 scan_expr_helpers(value, cs, css);
@@ -4861,7 +6438,13 @@ fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool) {
                 scan_expr_helpers(&a.body, cs, css);
             }
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            scan_block_helpers(body, cs, css);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                scan_block_helpers(&c.body, cs, css);
+            }
             scan_block_helpers(body, cs, css);
         }
         _ => {}
@@ -5061,6 +6644,14 @@ fn stmt_mentions_var_anywhere(stmt: &Stmt, var: &str) -> bool {
             add_expr_reads(value, &mut r);
             is_var_live(&r, var)
         }
+        Stmt::FieldAssign { target, value, .. } => {
+            if target == var {
+                return true;
+            }
+            add_expr_reads(value, &mut r);
+            is_var_live(&r, var)
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
             add_expr_reads(value, &mut r);
             is_var_live(&r, var)

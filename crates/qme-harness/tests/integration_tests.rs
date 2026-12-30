@@ -142,6 +142,7 @@ fn gate3_runs_end_to_end_and_passes_all_frozen_thresholds() {
         "benchmarks/frozen/metatheory_challenges.lean",
         "examples/async_channel_l3.qme",
         "examples/sieve_of_eratosthenes.qme",
+        "examples/effect_handler_bench.qme",
     ] {
         copy_file_into(&root, &bad_ws, rel);
     }

@@ -197,6 +197,10 @@ impl DebugZoomCollector {
                     self.walk_expr(index);
                     self.walk_expr(value);
                 }
+                Stmt::FieldAssign { value, .. } => {
+                    self.walk_expr(value);
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::Defer {
                     binding,
                     cleanup,
@@ -314,11 +318,15 @@ impl DebugZoomCollector {
             Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 ..
             } => {
                 self.private_provides
                     .insert(format!("{cap_name}: Cap<{effect_name}>"));
+                for clause in clauses {
+                    self.walk_block(&clause.body);
+                }
                 self.walk_block(body);
             }
             Expr::Perform { cap, op, args, .. } => {

@@ -244,6 +244,7 @@ impl SmtFactEnv {
 #[derive(Debug, Clone)]
 struct Binding {
     name: String,
+    mutable: bool,
     ty: Option<TypeExpr>,
     grade: Grade,
     mode: Mode,
@@ -255,6 +256,14 @@ struct Binding {
     is_consumed: bool,
     is_secret: bool,
     declared_secret: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ResumeContext {
+    effect_name: String,
+    cfl: ControlFlowLinearity,
+    op_ret_ty: TypeExpr,
+    provide_ret_ty: Option<TypeExpr>,
 }
 
 #[derive(Default)]
@@ -276,6 +285,8 @@ struct Checker {
     debug_zooms: Vec<InferredDebugZoom>,
     region_freeze_stack: Vec<Vec<String>>,
     abort_provide_stack: Vec<(String, BTreeSet<String>)>,
+    loop_scope_stack: Vec<BTreeSet<String>>,
+    resume_stack: Vec<ResumeContext>,
     smt_discharged: usize,
 }
 
@@ -360,6 +371,7 @@ impl Checker {
                 p.name.clone(),
                 Binding {
                     name: p.name.clone(),
+                    mutable: false,
                     ty: Some(p.ty.clone()),
                     grade: p.grade,
                     mode: p.mode,
@@ -435,6 +447,7 @@ impl Checker {
                     p.name.clone(),
                     Binding {
                         name: p.name.clone(),
+                        mutable: false,
                         ty: Some(p.ty.clone()),
                         grade: p.grade,
                         mode: p.mode,
@@ -466,6 +479,7 @@ impl Checker {
                     p.name.clone(),
                     Binding {
                         name: p.name.clone(),
+                        mutable: false,
                         ty: Some(p.ty.clone()),
                         grade: p.grade,
                         mode: p.mode,
@@ -586,6 +600,7 @@ impl Checker {
             record_type_smt_facts(&p.name, &p.ty, &mut smt_facts);
             let binding = Binding {
                 name: p.name.clone(),
+                mutable: false,
                 ty: Some(p.ty.clone()),
                 grade: p.grade,
                 mode: p.mode,
@@ -823,6 +838,7 @@ impl Checker {
 
                     let binding = Binding {
                         name: name.clone(),
+                        mutable: *mutable,
                         ty: resolved_ty,
                         grade: *grade,
                         mode: eff_mode,
@@ -940,6 +956,7 @@ impl Checker {
                         }
                         let binding = Binding {
                             name: tb.name.clone(),
+                            mutable: tb.mutable,
                             ty: elem_ty,
                             grade: *grade,
                             mode: eff_mode,
@@ -1129,6 +1146,150 @@ impl Checker {
                         }
                     }
                 }
+                Stmt::FieldAssign {
+                    target,
+                    field,
+                    value,
+                    span,
+                } => {
+                    let target_binding = env.get(target).cloned();
+                    let expected_field_ty = if let Some(ref b) = target_binding {
+                        if b.frozen_by_region > 0 {
+                            self.emit(
+                                "E-Mode-BorrowFrozen",
+                                format!(
+                                    "cannot mutate `{target}.{field}` while `{target}` is borrowed inside an active `region`"
+                                ),
+                                *span,
+                            );
+                        }
+                        if b.universe == Universe::Obs0 {
+                            if let Err(err) = check_universe_flow(
+                                b.universe,
+                                Universe::Exec,
+                                &format!("field assignment on `{target}.{field}`"),
+                            ) {
+                                self.emit("E-Obs0-Isolation", err.to_string(), *span);
+                            }
+                        } else if b.grade.is_erased() {
+                            self.emit(
+                                "E-QTT-ZeroLeak",
+                                format!(
+                                    "grade-0 binding `{target}` cannot be mutated in runtime `Exec` context"
+                                ),
+                                *span,
+                            );
+                        }
+                        if !b.mutable && b.mode.uniqueness != Uniqueness::Unique {
+                            self.emit(
+                                "E-Mode-AliasedMutation",
+                                format!(
+                                    "cannot mutate struct field `{target}.{field}`: binding `{target}` must be `mut` or `unique`"
+                                ),
+                                *span,
+                            );
+                        }
+                        match b.ty.as_ref().and_then(|t| self.lookup_field_type(t, field)) {
+                            Some(fty) => Some(fty),
+                            None => {
+                                if let Some(ref ty) = b.ty {
+                                    self.emit(
+                                        "E-Field-Unknown",
+                                        format!(
+                                            "unknown field `.{field}` on `{target}` of type `{}`",
+                                            format_type_expr(ty)
+                                        ),
+                                        *span,
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        self.emit(
+                            "E-Scope-Unknown",
+                            format!("field assignment references unknown variable `{target}`"),
+                            *span,
+                        );
+                        None
+                    };
+
+                    let val_info = self.check_expr(
+                        value,
+                        env,
+                        allowed_effects,
+                        Universe::Exec,
+                        recorded_bindings,
+                        fn_meta,
+                        smt_facts,
+                    );
+                    if let Err(err) = check_universe_flow(
+                        val_info.universe,
+                        Universe::Exec,
+                        &format!("field assignment value into `{target}.{field}`"),
+                    ) {
+                        self.emit("E-Obs0-Isolation", err.to_string(), *span);
+                    }
+                    if let (Some(ref exp_ty), Some(act_ty)) =
+                        (expected_field_ty, val_info.ty.as_ref())
+                    {
+                        self.check_expr_satisfies_type(
+                            exp_ty,
+                            value,
+                            act_ty,
+                            env,
+                            smt_facts,
+                            *span,
+                            &format!("field assignment to `{target}.{field}`"),
+                        );
+                    }
+                    smt_facts.invalidate_var(target);
+                    smt_facts.invalidate_var(&format!("{target}.{field}"));
+                    if let Some(b) = env.get_mut(target) {
+                        b.runtime_uses += 1;
+                        b.is_consumed = false;
+                        if val_info.is_secret {
+                            b.is_secret = true;
+                        }
+                    }
+                }
+                Stmt::Break { span } | Stmt::Continue { span } => {
+                    let kw = if matches!(stmt, Stmt::Break { .. }) {
+                        "break"
+                    } else {
+                        "continue"
+                    };
+                    if let Some(outer_vars) = self.loop_scope_stack.last().cloned() {
+                        // Any linear/once binding introduced INSIDE the loop body would be dropped
+                        // when exiting/restarting the iteration via `break`/`continue`.
+                        for b in env.values() {
+                            if outer_vars.contains(&b.name)
+                                || b.grade.is_erased()
+                                || b.cap_effect.is_some()
+                            {
+                                continue;
+                            }
+                            let requires_use = b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Rel);
+                            if requires_use && b.runtime_uses == 0 {
+                                self.emit(
+                                    "E-QTT-LinearDrop",
+                                    format!(
+                                        "`{kw}` drops unconsumed linear/once binding `{}` (grade {}, mode {}) declared inside loop body",
+                                        b.name, b.grade, b.mode
+                                    ),
+                                    *span,
+                                );
+                            }
+                        }
+                    } else {
+                        self.emit(
+                            "E-Control-OutsideLoop",
+                            format!("`{kw}` is only allowed inside a `for`, `while`, or `loop`"),
+                            *span,
+                        );
+                    }
+                }
                 Stmt::Return { value, span } => {
                     let info = self.check_expr(
                         value,
@@ -1302,6 +1463,7 @@ impl Checker {
                     }
                     let loop_binding = Binding {
                         name: var.clone(),
+                        mutable: false,
                         ty: Some(TypeExpr::int()),
                         grade: Grade::Omega,
                         mode: Mode::global_shared(),
@@ -1336,6 +1498,7 @@ impl Checker {
                         loop_smt.atoms.push(upper);
                     }
 
+                    self.loop_scope_stack.push(env.keys().cloned().collect());
                     let _ = self.check_block(
                         body,
                         env,
@@ -1348,6 +1511,7 @@ impl Checker {
                         &mut loop_smt,
                         context_name,
                     );
+                    self.loop_scope_stack.pop();
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1401,6 +1565,7 @@ impl Checker {
                     let (mut loop_smt, inductive_bounds) =
                         widen_smt_for_loop(smt_facts, Some(cond), body, &assigned_in_loop);
                     extract_linear_conjuncts(cond, &mut loop_smt.atoms);
+                    self.loop_scope_stack.push(env.keys().cloned().collect());
                     let _ = self.check_block(
                         body,
                         env,
@@ -1413,6 +1578,7 @@ impl Checker {
                         &mut loop_smt,
                         context_name,
                     );
+                    self.loop_scope_stack.pop();
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1422,6 +1588,7 @@ impl Checker {
                     let assigned_in_loop = collect_assigned_vars_block(body);
                     let (mut loop_smt, inductive_bounds) =
                         widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
+                    self.loop_scope_stack.push(env.keys().cloned().collect());
                     let _ = self.check_block(
                         body,
                         env,
@@ -1434,6 +1601,7 @@ impl Checker {
                         &mut loop_smt,
                         context_name,
                     );
+                    self.loop_scope_stack.pop();
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1487,7 +1655,7 @@ impl Checker {
                             && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
                     });
                     let assigned_then = collect_assigned_vars_block(then_block);
-                    let _ = self.check_block(
+                    let then_info = self.check_block(
                         then_block,
                         &mut then_env,
                         allowed_effects,
@@ -1508,7 +1676,7 @@ impl Checker {
                                 && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
                         });
                         let assigned_else = collect_assigned_vars_block(eb);
-                        let _ = self.check_block(
+                        let else_info = self.check_block(
                             eb,
                             &mut else_env,
                             allowed_effects,
@@ -1520,6 +1688,21 @@ impl Checker {
                             &mut else_smt,
                             context_name,
                         );
+                        if then_block.tail_expr.is_some() && eb.tail_expr.is_some() {
+                            last_info = ExprInfo {
+                                ty: then_info.ty.or(else_info.ty),
+                                universe: if then_info.universe == Universe::Obs0
+                                    || else_info.universe == Universe::Obs0
+                                {
+                                    Universe::Obs0
+                                } else {
+                                    then_info.universe
+                                },
+                                mode: then_info.mode.join(else_info.mode),
+                                cap_effect: None,
+                                is_secret: then_info.is_secret || else_info.is_secret,
+                            };
+                        }
                         for v in assigned_then.union(&assigned_else) {
                             smt_facts.invalidate_var(v);
                         }
@@ -2941,6 +3124,7 @@ impl Checker {
             Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 span,
             } => {
@@ -2963,6 +3147,7 @@ impl Checker {
                 };
                 let cap_binding = Binding {
                     name: cap_name.clone(),
+                    mutable: false,
                     ty: Some(cap_ty),
                     grade: Grade::Omega,
                     mode: Mode::global_shared(),
@@ -2978,16 +3163,18 @@ impl Checker {
                 fn_meta
                     .bindings
                     .insert(cap_name.clone(), cap_binding.clone());
-                let is_abortive_provide = self
+                let eff_cfl = self
                     .effects
                     .get(effect_name)
-                    .is_some_and(|l| l.cfl == ControlFlowLinearity::AbortiveOneShot);
+                    .map(|l| l.cfl)
+                    .unwrap_or(ControlFlowLinearity::LinearOneShot);
+                let is_abortive_provide = eff_cfl == ControlFlowLinearity::AbortiveOneShot;
                 if is_abortive_provide {
                     self.abort_provide_stack
                         .push((effect_name.clone(), BTreeSet::new()));
                 }
                 let prev = env.insert(cap_name.clone(), cap_binding);
-                let info = self.check_block(
+                let mut info = self.check_block(
                     body,
                     env,
                     &inner_allowed,
@@ -3005,6 +3192,159 @@ impl Checker {
                     }
                     None => {
                         env.remove(cap_name);
+                    }
+                }
+                if !clauses.is_empty() {
+                    let effect_decl = self.effect_decls.get(effect_name).cloned();
+                    let mut seen_ops = BTreeSet::new();
+                    for clause in clauses {
+                        if !seen_ops.insert(clause.name.clone()) {
+                            self.emit(
+                                "E-Effect-DuplicateOp",
+                                format!(
+                                    "duplicate handler clause `op {}` in `provide {effect_name}`",
+                                    clause.name
+                                ),
+                                clause.span,
+                            );
+                        }
+                        let op_decl = effect_decl
+                            .as_ref()
+                            .and_then(|ed| ed.ops.iter().find(|o| o.name == clause.name));
+                        if effect_decl.is_some() && op_decl.is_none() {
+                            self.emit(
+                                "E-Effect-UnknownOp",
+                                format!(
+                                    "effect `{effect_name}` has no operation `{}`",
+                                    clause.name
+                                ),
+                                clause.span,
+                            );
+                        }
+                        if let Some(opd) = op_decl {
+                            if clause.params.len() != opd.params.len() {
+                                self.emit(
+                                    "E-Arity-Mismatch",
+                                    format!(
+                                        "handler clause `op {}` for `{effect_name}` expects {} param(s), got {}",
+                                        clause.name,
+                                        opd.params.len(),
+                                        clause.params.len()
+                                    ),
+                                    clause.span,
+                                );
+                            } else {
+                                for (cp, ep) in clause.params.iter().zip(opd.params.iter()) {
+                                    if !self.types_compatible(&ep.ty, &cp.ty) {
+                                        self.emit(
+                                            "E-Type-Mismatch",
+                                            format!(
+                                                "handler clause `op {}` param `{}` has type `{}`, expected `{}`",
+                                                clause.name,
+                                                cp.name,
+                                                format_type_expr(&cp.ty),
+                                                format_type_expr(&ep.ty)
+                                            ),
+                                            cp.span,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(ref ann_ret) = clause.ret_ty {
+                                let matches_op = self.types_compatible(&opd.ret_ty, ann_ret);
+                                let matches_prov = info
+                                    .ty
+                                    .as_ref()
+                                    .is_some_and(|pt| self.types_compatible(pt, ann_ret));
+                                let ok = match eff_cfl {
+                                    ControlFlowLinearity::LinearOneShot => matches_op,
+                                    ControlFlowLinearity::AbortiveOneShot => {
+                                        matches_prov || info.ty.is_none()
+                                    }
+                                    ControlFlowLinearity::Multishot => matches_op || matches_prov,
+                                };
+                                if !ok {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "handler clause `op {}` return annotation `{}` does not match effect/handler type",
+                                            clause.name,
+                                            format_type_expr(ann_ret)
+                                        ),
+                                        clause.span,
+                                    );
+                                }
+                            }
+                        }
+                        let mut clause_env = env.clone();
+                        let mut clause_smt = smt_facts.clone();
+                        for cp in &clause.params {
+                            self.check_type_expr(&cp.ty, &clause_env, cp.span);
+                            let p_secret = cp.is_secret || cp.ty.is_secret;
+                            clause_env.insert(
+                                cp.name.clone(),
+                                Binding {
+                                    name: cp.name.clone(),
+                                    mutable: false,
+                                    ty: Some(cp.ty.clone()),
+                                    grade: cp.grade,
+                                    mode: cp.mode,
+                                    universe: if cp.ty.is_view() {
+                                        Universe::Obs0
+                                    } else {
+                                        Universe::Exec
+                                    },
+                                    cap_effect: cp.ty.cap_effect_name().map(str::to_string),
+                                    has_lexical_defer: false,
+                                    frozen_by_region: 0,
+                                    runtime_uses: 0,
+                                    is_consumed: false,
+                                    is_secret: p_secret,
+                                    declared_secret: p_secret,
+                                },
+                            );
+                        }
+                        let op_ret_ty = op_decl
+                            .map(|o| o.ret_ty.clone())
+                            .or_else(|| clause.ret_ty.clone())
+                            .unwrap_or_else(TypeExpr::unit);
+                        let expected_clause_ret = match eff_cfl {
+                            ControlFlowLinearity::LinearOneShot => Some(op_ret_ty.clone()),
+                            ControlFlowLinearity::AbortiveOneShot => {
+                                info.ty.clone().or_else(|| clause.ret_ty.clone())
+                            }
+                            ControlFlowLinearity::Multishot => info.ty.clone(),
+                        };
+                        self.resume_stack.push(ResumeContext {
+                            effect_name: effect_name.clone(),
+                            cfl: eff_cfl,
+                            op_ret_ty,
+                            provide_ret_ty: info.ty.clone(),
+                        });
+                        let clause_info = self.check_block(
+                            &clause.body,
+                            &mut clause_env,
+                            allowed_effects,
+                            ctx_universe,
+                            Locality::Global,
+                            expected_clause_ret.as_ref(),
+                            recorded_bindings,
+                            fn_meta,
+                            &mut clause_smt,
+                            &format!("handler {effect_name}.{}", clause.name),
+                        );
+                        self.resume_stack.pop();
+                        if eff_cfl == ControlFlowLinearity::AbortiveOneShot
+                            && info.ty.is_none()
+                            && clause_info.ty.is_some()
+                        {
+                            info.ty = clause_info.ty.clone();
+                        }
+                        info.is_secret |= clause_info.is_secret;
+                        // Invalidate SMT facts for any captured variable mutated by this handler clause
+                        for mutated in collect_assigned_vars_block(&clause.body) {
+                            smt_facts.invalidate_var(&mutated);
+                        }
                     }
                 }
                 if is_abortive_provide
@@ -3222,6 +3562,7 @@ impl Checker {
                         p.name.clone(),
                         Binding {
                             name: p.name.clone(),
+                            mutable: false,
                             ty: Some(p.ty.clone()),
                             grade: p.grade,
                             mode: p.mode,
@@ -3539,6 +3880,414 @@ impl Checker {
                 }
                 let ret_ty = arg_infos.first().and_then(|a| a.ty.clone());
                 return (ret_ty, Mode::global_shared());
+            }
+            "resume" => {
+                let Some(rctx) = self.resume_stack.last().cloned() else {
+                    self.emit(
+                        "E-Effect-ResumeOutsideHandler",
+                        "`resume(...)` is only allowed inside a `provide ... with { op ... }` handler clause",
+                        span,
+                    );
+                    return (None, Mode::global_shared());
+                };
+                if rctx.cfl == ControlFlowLinearity::AbortiveOneShot {
+                    self.emit(
+                        "E-CFL-Violation",
+                        format!(
+                            "cannot call `resume(...)` inside an `AbortiveOneShot` handler clause for `{}`",
+                            rctx.effect_name
+                        ),
+                        span,
+                    );
+                    return (rctx.provide_ret_ty, Mode::global_shared());
+                }
+                let unit_ok = matches!(rctx.op_ret_ty.kind, TypeKind::Unit) && args.is_empty();
+                if !unit_ok && args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("`resume` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else if args.len() == 1
+                    && let Some(ref aty) = arg_infos[0].ty
+                {
+                    self.check_expr_satisfies_type(
+                        &rctx.op_ret_ty,
+                        &args[0],
+                        aty,
+                        env,
+                        smt_facts,
+                        args[0].span(),
+                        "`resume` argument",
+                    );
+                }
+                let ret_ty = match rctx.cfl {
+                    ControlFlowLinearity::Multishot => rctx.provide_ret_ty,
+                    _ => Some(rctx.op_ret_ty),
+                };
+                return (ret_ty, Mode::global_shared());
+            }
+            "read_file" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `read_file` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else if let Some(ref ty) = arg_infos[0].ty
+                    && !is_string_ty(ty)
+                {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "builtin `read_file` expects `String`, found `{}`",
+                            format_type_expr(ty)
+                        ),
+                        args[0].span(),
+                    );
+                }
+                return (Some(TypeExpr::string()), Mode::global_shared());
+            }
+            "write_file" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `write_file` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    for idx in 0..2 {
+                        if let Some(ref ty) = arg_infos[idx].ty
+                            && !is_string_ty(ty)
+                        {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `write_file` arg {} expects `String`, found `{}`",
+                                    idx + 1,
+                                    format_type_expr(ty)
+                                ),
+                                args[idx].span(),
+                            );
+                        }
+                    }
+                }
+                return (Some(TypeExpr::bool_ty()), Mode::global_shared());
+            }
+            "str_len" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `str_len` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else if let Some(ref ty) = arg_infos[0].ty
+                    && !is_string_ty(ty)
+                {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "builtin `str_len` expects `String`, found `{}`",
+                            format_type_expr(ty)
+                        ),
+                        args[0].span(),
+                    );
+                }
+                return (Some(TypeExpr::int()), Mode::global_shared());
+            }
+            "str_byte_at" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `str_byte_at` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    if let Some(ref ty) = arg_infos[0].ty
+                        && !is_string_ty(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `str_byte_at` arg 1 expects `String`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                    if let Some(ref ty) = arg_infos[1].ty
+                        && !is_int_family(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `str_byte_at` arg 2 expects `Int`/`Nat`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[1].span(),
+                        );
+                    }
+                    if arg_infos[1].is_secret {
+                        self.emit(
+                            "E-CT-SecretIndex",
+                            "cannot index string with a `secret` byte offset in `str_byte_at`",
+                            args[1].span(),
+                        );
+                    }
+                }
+                return (Some(TypeExpr::int()), Mode::global_shared());
+            }
+            "str_slice" => {
+                if args.len() != 3 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `str_slice` expects 3 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    if let Some(ref ty) = arg_infos[0].ty
+                        && !is_string_ty(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `str_slice` arg 1 expects `String`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[0].span(),
+                        );
+                    }
+                    for idx in 1..3 {
+                        if let Some(ref ty) = arg_infos[idx].ty
+                            && !is_int_family(ty)
+                        {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `str_slice` arg {} expects `Int`/`Nat`, found `{}`",
+                                    idx + 1,
+                                    format_type_expr(ty)
+                                ),
+                                args[idx].span(),
+                            );
+                        }
+                    }
+                }
+                return (Some(TypeExpr::string()), Mode::global_shared());
+            }
+            "str_concat" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `str_concat` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    for idx in 0..2 {
+                        if let Some(ref ty) = arg_infos[idx].ty
+                            && !is_string_ty(ty)
+                        {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `str_concat` arg {} expects `String`, found `{}`",
+                                    idx + 1,
+                                    format_type_expr(ty)
+                                ),
+                                args[idx].span(),
+                            );
+                        }
+                    }
+                }
+                return (Some(TypeExpr::string()), Mode::global_shared());
+            }
+            "str_eq" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `str_eq` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    for idx in 0..2 {
+                        if let Some(ref ty) = arg_infos[idx].ty
+                            && !is_string_ty(ty)
+                        {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `str_eq` arg {} expects `String`, found `{}`",
+                                    idx + 1,
+                                    format_type_expr(ty)
+                                ),
+                                args[idx].span(),
+                            );
+                        }
+                    }
+                }
+                return (Some(TypeExpr::bool_ty()), Mode::global_shared());
+            }
+            "vec_new" => {
+                if !args.is_empty() {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_new` expects 0 arg(s), got {}", args.len()),
+                        span,
+                    );
+                }
+                let vty = TypeExpr::named_with_args("Vec", vec![TypeExpr::int()]);
+                return (
+                    Some(vty),
+                    Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
+                );
+            }
+            "vec_push" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_push` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else if let Some(ref vty) = arg_infos[0].ty
+                    && let Some(elem_ty) = array_elem_type(vty)
+                    && let Some(ref xty) = arg_infos[1].ty
+                {
+                    self.check_expr_satisfies_type(
+                        &elem_ty,
+                        &args[1],
+                        xty,
+                        env,
+                        smt_facts,
+                        args[1].span(),
+                        "builtin `vec_push` element",
+                    );
+                }
+                let elem_ty = arg_infos
+                    .first()
+                    .and_then(|a| a.ty.as_ref())
+                    .and_then(array_elem_type)
+                    .or_else(|| arg_infos.get(1).and_then(|a| a.ty.clone()))
+                    .unwrap_or_else(TypeExpr::int);
+                return (
+                    Some(TypeExpr::named_with_args("Vec", vec![elem_ty])),
+                    Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
+                );
+            }
+            "vec_pop" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_pop` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                }
+                let elem_ty = arg_infos
+                    .first()
+                    .and_then(|a| a.ty.as_ref())
+                    .and_then(array_elem_type)
+                    .unwrap_or_else(TypeExpr::int);
+                let vec_ty = TypeExpr::named_with_args("Vec", vec![elem_ty.clone()]);
+                return (
+                    Some(TypeExpr::tuple(vec![vec_ty, elem_ty])),
+                    Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
+                );
+            }
+            "vec_len" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_len` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                }
+                return (Some(TypeExpr::int()), Mode::global_shared());
+            }
+            "vec_get" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_get` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    if let Some(ref ty) = arg_infos[1].ty
+                        && !is_int_family(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `vec_get` index expects `Int`/`Nat`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[1].span(),
+                        );
+                    }
+                    if arg_infos[1].is_secret {
+                        self.emit(
+                            "E-CT-SecretIndex",
+                            "cannot index Vec with a `secret` index in `vec_get`",
+                            args[1].span(),
+                        );
+                    }
+                }
+                let elem_ty = arg_infos
+                    .first()
+                    .and_then(|a| a.ty.as_ref())
+                    .and_then(array_elem_type)
+                    .unwrap_or_else(TypeExpr::int);
+                return (Some(elem_ty), Mode::global_shared());
+            }
+            "vec_set" => {
+                if args.len() != 3 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `vec_set` expects 3 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    if let Some(ref ty) = arg_infos[1].ty
+                        && !is_int_family(ty)
+                    {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `vec_set` index expects `Int`/`Nat`, found `{}`",
+                                format_type_expr(ty)
+                            ),
+                            args[1].span(),
+                        );
+                    }
+                    if arg_infos[1].is_secret {
+                        self.emit(
+                            "E-CT-SecretIndex",
+                            "cannot index Vec with a `secret` index in `vec_set`",
+                            args[1].span(),
+                        );
+                    }
+                    if let Some(ref vty) = arg_infos[0].ty
+                        && let Some(elem_ty) = array_elem_type(vty)
+                        && let Some(ref xty) = arg_infos[2].ty
+                    {
+                        self.check_expr_satisfies_type(
+                            &elem_ty,
+                            &args[2],
+                            xty,
+                            env,
+                            smt_facts,
+                            args[2].span(),
+                            "builtin `vec_set` value",
+                        );
+                    }
+                }
+                let elem_ty = arg_infos
+                    .first()
+                    .and_then(|a| a.ty.as_ref())
+                    .and_then(array_elem_type)
+                    .unwrap_or_else(TypeExpr::int);
+                return (
+                    Some(TypeExpr::named_with_args("Vec", vec![elem_ty])),
+                    Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
+                );
             }
             "print_str" => {
                 if args.len() != 1 {
@@ -4076,10 +4825,12 @@ impl Checker {
                     value_indices: v2,
                 },
             ) => {
-                if n1 != n2 {
+                let both_seq = matches!(n1.as_str(), "Array" | "Vec" | "Seq")
+                    && matches!(n2.as_str(), "Array" | "Vec" | "Seq");
+                if n1 != n2 && !both_seq {
                     return false;
                 }
-                if n1 == "Array" {
+                if both_seq {
                     if let (Some(e1), Some(e2)) = (a1.first(), a2.first())
                         && !self.types_compatible(e1, e2)
                     {
@@ -4143,6 +4894,7 @@ impl Checker {
                 let mode = Mode::new(Uniqueness::Aliased, Linearity::Many, locality);
                 let binding = Binding {
                     name: name.clone(),
+                    mutable: false,
                     ty: scrut_ty.cloned(),
                     grade: Grade::Omega,
                     mode,
@@ -4895,6 +5647,7 @@ impl Checker {
                     var.clone(),
                     Binding {
                         name: var.clone(),
+                        mutable: false,
                         ty: Some((**base).clone()),
                         grade: Grade::Omega,
                         mode: Mode::global_shared(),
@@ -5031,14 +5784,19 @@ impl Checker {
             Expr::Provide {
                 cap_name,
                 effect_name,
+                clauses,
                 body,
                 ..
             } => {
+                for c in clauses {
+                    self.collect_expr_effects_inner(&Expr::Block(c.body.clone()), env, out);
+                }
                 let mut inner_env = env.clone();
                 inner_env.insert(
                     cap_name.clone(),
                     Binding {
                         name: cap_name.clone(),
+                        mutable: false,
                         ty: Some(TypeExpr {
                             grade: Grade::Omega,
                             mode: Mode::global_shared(),
@@ -5065,9 +5823,11 @@ impl Checker {
                         Stmt::Let { value, .. }
                         | Stmt::LetTuple { value, .. }
                         | Stmt::Assign { value, .. }
+                        | Stmt::FieldAssign { value, .. }
                         | Stmt::Return { value, .. } => {
                             self.collect_expr_effects_inner(value, env, out);
                         }
+                        Stmt::Break { .. } | Stmt::Continue { .. } => {}
                         Stmt::IndexAssign { index, value, .. } => {
                             self.collect_expr_effects_inner(index, env, out);
                             self.collect_expr_effects_inner(value, env, out);
@@ -5858,8 +6618,14 @@ fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
 
 fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
-        Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
+        Expr::Block(b) | Expr::Region { body: b, .. } => {
             collect_assigned_vars_block_inner(b, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                collect_assigned_vars_block_inner(&c.body, out);
+            }
+            collect_assigned_vars_block_inner(body, out);
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -5914,6 +6680,10 @@ fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) 
         match stmt {
             Stmt::Assign { name, value, .. } => {
                 out.insert(name.clone());
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                out.insert(target.clone());
                 collect_assigned_vars_expr(value, out);
             }
             Stmt::Let { value, .. }
@@ -5976,9 +6746,20 @@ fn collect_var_assigns_in_expr<'a>(
     assigns: &mut VarAssignList<'a>,
 ) {
     match expr {
-        Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
+        Expr::Block(b) | Expr::Region { body: b, .. } => {
             let mut sub_defs = let_defs.clone();
             collect_var_assigns_in_block(b, var, assigned, &mut sub_defs, assigns);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                let mut c_defs = let_defs.clone();
+                for p in &c.params {
+                    c_defs.remove(&p.name);
+                }
+                collect_var_assigns_in_block(&c.body, var, assigned, &mut c_defs, assigns);
+            }
+            let mut sub_defs = let_defs.clone();
+            collect_var_assigns_in_block(body, var, assigned, &mut sub_defs, assigns);
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -6071,6 +6852,11 @@ fn collect_var_assigns_in_block<'a>(
                 }
                 let_defs.remove(name);
             }
+            Stmt::FieldAssign { target, value, .. } => {
+                collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
+                let_defs.remove(target);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_var_assigns_in_expr(index, var, assigned, let_defs, assigns);
                 collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
@@ -6649,9 +7435,11 @@ fn contains_string_literal(expr: &Expr) -> Option<Span> {
                     .or_else(|| contains_string_literal(&a.body))
             })
         }),
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
-            contains_string_literal_block(body)
-        }
+        Expr::Region { body, .. } | Expr::Block(body) => contains_string_literal_block(body),
+        Expr::Provide { clauses, body, .. } => clauses
+            .iter()
+            .find_map(|c| contains_string_literal_block(&c.body))
+            .or_else(|| contains_string_literal_block(body)),
     }
 }
 
@@ -6661,8 +7449,10 @@ fn contains_string_literal_block(block: &Block) -> Option<Span> {
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. }
             | Stmt::Expr { expr: value, .. } => contains_string_literal(value),
+            Stmt::Break { .. } | Stmt::Continue { .. } => None,
             Stmt::IndexAssign { index, value, .. } => {
                 contains_string_literal(index).or_else(|| contains_string_literal(value))
             }
@@ -6857,10 +7647,13 @@ fn classify_for_prop0(
             for s in &body.stmts {
                 let st_res = match s {
                     Stmt::ObsBlock { .. } => (TermKind::ObsView, Universe::Obs0, false, true),
-                    Stmt::ProofBlock { .. } => (TermKind::PureValue, Universe::Exec, false, false),
+                    Stmt::ProofBlock { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {
+                        (TermKind::PureValue, Universe::Exec, false, false)
+                    }
                     Stmt::Let { value, .. }
                     | Stmt::LetTuple { value, .. }
                     | Stmt::Assign { value, .. }
+                    | Stmt::FieldAssign { value, .. }
                     | Stmt::Return { value, .. } => classify_for_prop0(value, env),
                     Stmt::IndexAssign { index, value, .. } => merge_prop0(
                         classify_for_prop0(index, env),
@@ -6999,7 +7792,19 @@ fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeS
         Expr::Region { body, .. } | Expr::Block(body) => {
             collect_free_vars_block(body, bound, out);
         }
-        Expr::Provide { cap_name, body, .. } => {
+        Expr::Provide {
+            cap_name,
+            clauses,
+            body,
+            ..
+        } => {
+            for c in clauses {
+                let mut c_bound = bound.clone();
+                for p in &c.params {
+                    c_bound.insert(p.name.clone());
+                }
+                collect_free_vars_block(&c.body, &mut c_bound, out);
+            }
             let mut inner_bound = bound.clone();
             inner_bound.insert(cap_name.clone());
             collect_free_vars_block(body, &mut inner_bound, out);
@@ -7040,6 +7845,13 @@ fn collect_free_vars_block(
                 }
                 collect_free_vars(value, &mut inner_bound, out);
             }
+            Stmt::FieldAssign { target, value, .. } => {
+                if !inner_bound.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_free_vars(value, &mut inner_bound, out);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign {
                 target,
                 index,

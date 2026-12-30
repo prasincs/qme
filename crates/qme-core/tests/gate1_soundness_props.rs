@@ -1586,11 +1586,14 @@ fn block_contains_grade0(block: &Block) -> bool {
                     return true;
                 }
             }
-            Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+            Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. } => {
                 if expr_contains_grade0(value) {
                     return true;
                 }
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 if expr_contains_grade0(index) || expr_contains_grade0(value) {
                     return true;
@@ -1685,8 +1688,9 @@ fn expr_contains_grade0(expr: &Expr) -> bool {
         Expr::Index { base, index, .. } => {
             expr_contains_grade0(base) || expr_contains_grade0(index)
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
-            block_contains_grade0(body)
+        Expr::Region { body, .. } | Expr::Block(body) => block_contains_grade0(body),
+        Expr::Provide { clauses, body, .. } => {
+            clauses.iter().any(|c| block_contains_grade0(&c.body)) || block_contains_grade0(body)
         }
         Expr::Closure { body, .. } => expr_contains_grade0(body),
     }

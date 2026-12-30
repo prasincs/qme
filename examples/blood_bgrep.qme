@@ -1,0 +1,95 @@
+// Core-QME M4 Real-World Systems App: Blood-Class File Pattern Matcher (`blood_bgrep.qme`)
+// Demonstrates:
+// - Real file I/O (`read_file`) and line-by-line byte pattern matching (`str_len`, `str_byte_at`)
+// - Real `break;` and `continue;` loop control
+// - Mutable struct state (`GrepStats`) updated in-place via `stats.matching_lines = ...`
+// - Grade-0 `obs { #probe(...); }` instrumentation (erased to `0 B` native `.text`)
+
+struct GrepStats {
+  matching_lines: Int,
+  total_matches: Int,
+  lines_scanned: Int,
+}
+
+fn bgrep_str(haystack: String, needle: String) -> (Int, Int) {
+  let hlen: Int = str_len(haystack);
+  let nlen: Int = str_len(needle);
+  let mut stats: unique GrepStats = GrepStats {
+    matching_lines: 0,
+    total_matches: 0,
+    lines_scanned: 0,
+  };
+  if nlen == 0 || hlen == 0 {
+    return (0, 0);
+  }
+  let first_byte: Int = str_byte_at(needle, 0);
+  let mut line_start: Int = 0;
+
+  while line_start < hlen {
+    // Find end of current line (`\n` = 10)
+    let mut line_end: Int = line_start;
+    while line_end < hlen {
+      if str_byte_at(haystack, line_end) == 10 {
+        break;
+      }
+      line_end = line_end + 1;
+    }
+    stats.lines_scanned = stats.lines_scanned + 1;
+
+    let line_len: Int = line_end - line_start;
+    if line_len >= nlen {
+      let mut line_hit: Bool = false;
+      let limit: Int = line_end - nlen;
+      let mut pos: Int = line_start;
+      while pos <= limit {
+        if str_byte_at(haystack, pos) != first_byte {
+          pos = pos + 1;
+          continue;
+        }
+        let mut matched: Bool = true;
+        let mut k: Int = 1;
+        while k < nlen {
+          if str_byte_at(haystack, pos + k) != str_byte_at(needle, k) {
+            matched = false;
+            break;
+          }
+          k = k + 1;
+        }
+        if matched {
+          stats.total_matches = stats.total_matches + 1;
+          line_hit = true;
+          pos = pos + nlen;
+        } else {
+          pos = pos + 1;
+        }
+      }
+      if line_hit {
+        stats.matching_lines = stats.matching_lines + 1;
+      }
+    }
+
+    line_start = line_end + 1;
+  }
+
+  obs { #probe(stats.lines_scanned, stats.matching_lines, stats.total_matches); }
+  return (stats.matching_lines, stats.total_matches);
+}
+
+fn bgrep_file(path: String, needle: String) -> (Int, Int) {
+  let content: String = read_file(path);
+  return bgrep_str(content, needle);
+}
+
+fn bench_bgrep_repeat(haystack: String, needle: String, iters: Int) -> Int {
+  let mut acc: Int = 0;
+  for _i in 0..iters {
+    let (lines, total) = bgrep_str(haystack, needle);
+    acc = acc + lines * 100 + total;
+  }
+  return acc;
+}
+
+fn demo_blood_bgrep() -> (Int, Int) {
+  let doc: String = "alpha beta gamma\nbeta delta beta\nno match here\nfinal beta line\n";
+  return bgrep_str(doc, "beta");
+}

@@ -10,10 +10,10 @@ use crate::DefinitionHash;
 use crate::infotree::{DefKind, ObsProbeKind, ObsProbeMarker};
 use qme_core::cbpv::Universe;
 use qme_core::lang::ast::{
-    Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl, Item, MatchArm,
-    Param, Pattern, ProofStmt, Span, SpecDecl, SpecOp, SpecPredicate, Stmt, StructDecl,
-    StructField, TupleBinding, TypeExpr, TypeKind, WitnessDecl, ZoomChainDecl, ZoomDecl,
-    ZoomEffectRule, ZoomModeRule,
+    Block, EffectDecl, EffectOp, EnumDecl, EnumVariant, Expr, ExternFnDecl, FnDecl,
+    HandlerOpClause, Item, MatchArm, Param, Pattern, ProofStmt, Span, SpecDecl, SpecOp,
+    SpecPredicate, Stmt, StructDecl, StructField, TupleBinding, TypeExpr, TypeKind, WitnessDecl,
+    ZoomChainDecl, ZoomDecl, ZoomEffectRule, ZoomModeRule,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -394,6 +394,19 @@ fn strip_spans_stmt(stmt: &Stmt) -> Stmt {
             value: strip_spans_expr(value),
             span: ZERO_SPAN,
         },
+        Stmt::FieldAssign {
+            target,
+            field,
+            value,
+            ..
+        } => Stmt::FieldAssign {
+            target: target.clone(),
+            field: field.clone(),
+            value: strip_spans_expr(value),
+            span: ZERO_SPAN,
+        },
+        Stmt::Break { .. } => Stmt::Break { span: ZERO_SPAN },
+        Stmt::Continue { .. } => Stmt::Continue { span: ZERO_SPAN },
         Stmt::Return { value, .. } => Stmt::Return {
             value: strip_spans_expr(value),
             span: ZERO_SPAN,
@@ -576,11 +589,22 @@ fn strip_spans_expr(expr: &Expr) -> Expr {
         Expr::Provide {
             cap_name,
             effect_name,
+            clauses,
             body,
             ..
         } => Expr::Provide {
             cap_name: cap_name.clone(),
             effect_name: effect_name.clone(),
+            clauses: clauses
+                .iter()
+                .map(|c| HandlerOpClause {
+                    name: c.name.clone(),
+                    params: c.params.iter().map(strip_spans_param).collect(),
+                    ret_ty: c.ret_ty.as_ref().map(strip_spans_type),
+                    body: strip_spans_block(&c.body),
+                    span: ZERO_SPAN,
+                })
+                .collect(),
             body: strip_spans_block(body),
             span: ZERO_SPAN,
         },
@@ -830,9 +854,12 @@ fn collect_deps_block(block: &Block, out: &mut BTreeSet<String>) {
                 }
                 collect_deps_expr(value, out);
             }
-            Stmt::Assign { value, .. } | Stmt::Return { value, .. } => {
+            Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. } => {
                 collect_deps_expr(value, out);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_deps_expr(index, out);
                 collect_deps_expr(value, out);
@@ -957,9 +984,21 @@ fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         }
         Expr::Region { body, .. } | Expr::Block(body) => collect_deps_block(body, out),
         Expr::Provide {
-            effect_name, body, ..
+            effect_name,
+            clauses,
+            body,
+            ..
         } => {
             out.insert(effect_name.clone());
+            for c in clauses {
+                for p in &c.params {
+                    collect_deps_type(&p.ty, out);
+                }
+                if let Some(rt) = &c.ret_ty {
+                    collect_deps_type(rt, out);
+                }
+                collect_deps_block(&c.body, out);
+            }
             collect_deps_block(body, out);
         }
         Expr::Closure { params, body, .. } => {
@@ -992,8 +1031,10 @@ fn collect_obs_block(block: &Block, out: &mut Vec<ObsProbeMarker>) {
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. }
             | Stmt::Expr { expr: value, .. } => collect_obs_expr(value, out),
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_obs_expr(index, out);
                 collect_obs_expr(value, out);
@@ -1107,7 +1148,13 @@ fn collect_obs_expr(expr: &Expr, out: &mut Vec<ObsProbeMarker>) {
             collect_obs_expr(base, out);
             collect_obs_expr(index, out);
         }
-        Expr::Region { body, .. } | Expr::Provide { body, .. } | Expr::Block(body) => {
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            collect_obs_block(body, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                collect_obs_block(&c.body, out);
+            }
             collect_obs_block(body, out);
         }
         Expr::Closure { body, .. }

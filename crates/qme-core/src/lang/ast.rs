@@ -486,6 +486,21 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// Mutable struct field assignment: `s.field = val;` (requires `mut` or `unique` binding).
+    FieldAssign {
+        target: String,
+        field: String,
+        value: Expr,
+        span: Span,
+    },
+    /// Exit innermost enclosing `for`/`while`/`loop`.
+    Break {
+        span: Span,
+    },
+    /// Skip to next iteration of innermost enclosing `for`/`while`/`loop`.
+    Continue {
+        span: Span,
+    },
     Return {
         value: Expr,
         span: Span,
@@ -712,6 +727,17 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+/// User-defined handler clause inside `provide cap : Cap<Eff> with { op name(params) [-> RetTy] { body } } in { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlerOpClause {
+    pub name: String,
+    pub params: Vec<Param>,
+    #[serde(default)]
+    pub ret_ty: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expr {
     Unit(Span),
@@ -773,10 +799,13 @@ pub enum Expr {
         body: Block,
         span: Span,
     },
-    /// Lexical capability handler: `provide y : Cap<Yield> { ... }`
+    /// Lexical capability handler: `provide y : Cap<Yield> { ... }` or
+    /// `provide y : Cap<Yield> with { op step(acc: Int) -> Int { ... } } in { ... }`.
     Provide {
         cap_name: String,
         effect_name: String,
+        #[serde(default)]
+        clauses: Vec<HandlerOpClause>,
         body: Block,
         span: Span,
     },

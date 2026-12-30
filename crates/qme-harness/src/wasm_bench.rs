@@ -15,10 +15,11 @@
 //!    section (`id = 10`) bytes against equivalent hand-written `#![forbid(unsafe_code)]`
 //!    Rust baselines compiled with identical flags.
 //! 2. **Provable `0 B` Grade-0 Overhead in `.wasm`:**
-//!    Compiles `examples/async_channel_l3.qme` (Layer L0) and `examples/fe25519_mul.qme` to
-//!    `.wasm` WITH `obs { #probe(...); }` vs. WITH `obs` stripped, asserting exact `0 B`
-//!    raw `.wasm` diff, `0 B` gzip diff, `0 B` Wasm Code section diff, and byte-for-byte
-//!    identical SHA-256 digests of both the emitted Rust source and final `.wasm` binaries.
+//!    Compiles the complete, unmodified `examples/async_channel_l3.qme` (L0+L1+L2) and
+//!    `examples/fe25519_mul.qme` to `.wasm` WITH `obs { #probe(...); }` vs. WITH `obs` stripped,
+//!    asserting exact `0 B` raw `.wasm` diff, `0 B` gzip diff, `0 B` Wasm Code section diff, and
+//!    byte-for-byte identical SHA-256 digests of both the emitted Rust source and final `.wasm`
+//!    binaries.
 
 #![forbid(unsafe_code)]
 
@@ -34,9 +35,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-const L0_START_MARKER: &str = "// === LAYER L0 START ===";
-const L0_END_MARKER: &str = "// === LAYER L0 END ===";
 
 const WASM_RUSTC_FLAGS: &[&str] = &[
     "--target=wasm32-unknown-unknown",
@@ -398,13 +396,12 @@ fn run_wasm_bench_in_dir(
     );
 
     // 2. Provable `0 B` Grade-0 Overhead in `.wasm`:
-    //    (a) `examples/async_channel_l3.qme` (Layer L0)
+    //    (a) `examples/async_channel_l3.qme` (complete unmodified L0+L1+L2)
     //    (b) `examples/fe25519_mul.qme`
     let mut grade0_verifications = Vec::with_capacity(2);
 
     let channel_full = fs::read_to_string(repo_root.join("examples/async_channel_l3.qme"))
         .map_err(|e| format!("failed to read `examples/async_channel_l3.qme`: {e}"))?;
-    let channel_l0 = extract_section(&channel_full, L0_START_MARKER, L0_END_MARKER)?;
     let channel_main = r#"
 let demo = demo_async_channel_l3();
 let (sent_sum, recv_sum, all_ok) = channel_l0_run_batch(
@@ -419,9 +416,9 @@ std::hint::black_box(acc);
 "#;
     let g0_channel = verify_grade0_zero_byte_wasm(
         tmp_dir,
-        "async_channel_l3 (L0)",
+        "async_channel_l3 (full L0+L1+L2)",
         "examples/async_channel_l3.qme",
-        channel_l0,
+        &channel_full,
         channel_main,
         IntWidth::I64,
     )?;
@@ -516,13 +513,18 @@ fn verify_grade0_zero_byte_wasm(
     main_body: &str,
     int_width: IntWidth,
 ) -> Result<Grade0WasmVerification, String> {
-    if !src_with_obs.contains("obs {") {
+    let has_code_obs = |s: &str| {
+        s.lines()
+            .map(str::trim_start)
+            .any(|l| !l.starts_with("//") && l.contains("obs {"))
+    };
+    if !has_code_obs(src_with_obs) {
         return Err(format!(
             "expected at least one `obs {{ ... }}` block in `{qme_file}`"
         ));
     }
     let src_without_obs = strip_obs_lines(src_with_obs);
-    if src_without_obs.contains("obs {") {
+    if has_code_obs(&src_without_obs) {
         return Err(format!(
             "failed to strip all `obs {{ ... }}` statements from `{qme_file}`"
         ));
@@ -871,17 +873,6 @@ fn strip_obs_lines(src: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
-}
-
-fn extract_section<'a>(src: &'a str, start_marker: &str, end_marker: &str) -> Result<&'a str, String> {
-    let start_idx = src
-        .find(start_marker)
-        .ok_or_else(|| format!("missing section marker `{start_marker}`"))?;
-    let after_start = &src[start_idx + start_marker.len()..];
-    let end_rel = after_start
-        .find(end_marker)
-        .ok_or_else(|| format!("missing section marker `{end_marker}`"))?;
-    Ok(after_start[..end_rel].trim())
 }
 
 fn int_width_label(w: IntWidth) -> &'static str {

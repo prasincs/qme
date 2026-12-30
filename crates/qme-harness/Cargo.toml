@@ -8,6 +8,10 @@ description = "Standalone Pure-Rust Three-Gate runner, governance validator, pre
 
 [dependencies]
 agent-client-protocol = { version = "5.10.0", default-features = false }
+cranelift-codegen = "0.135"
+cranelift-frontend = "0.135"
+cranelift-module = "0.135"
+cranelift-object = "0.135"
 qme-core.workspace = true
 qme-hooks.workspace = true
 qme-salsa.workspace = true
@@ -18,5 +22,6 @@ schemars = "1.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+target-lexicon = "0.13"
 tokio = { version = "1", features = ["rt", "macros", "io-util", "io-std", "sync"] }
 toml.workspace = true

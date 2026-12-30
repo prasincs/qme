@@ -431,7 +431,104 @@ fn channel_l0_consumer_step(ch: unique ChannelL0) -> (unique ChannelL0, FiberAct
   };
   return (next_ch, action);
 }
+// === LAYER L0 END ===
 
+// === LAYERS L1 & L2: COLORLESS-ASYNC MODAL & LINEAR HANDLE LAYER ===
+effect Yield  : LinearOneShot   { op yield() -> () }
+effect Cancel : AbortiveOneShot { op abort(code: Int) -> () }
+
+extern fn close_tx_handle(tx: 1 once unique Sender) -> ();
+extern fn close_rx_handle(rx: 1 once unique Receiver) -> ();
+extern fn park_until_ready(waiters: Nat) -> Bool;
+extern fn channel_is_cancelled() -> Bool;
+extern fn to_seq(buf: Array<Int, cap>, head: Nat, count: Nat, cap: Nat) -> Seq<Int>;
+extern fn lion_fair_channel_trace(completed: Bool, closed: Bool) -> Bool;
+
+fn channel_l1_owned_step(ch: unique ChannelL0, v: Int) -> (unique ChannelL0, SendResult) {
+  let ready: Bool = park_until_ready(ch.send_waiters);
+  obs { #probe(ready, v); }
+  return channel_l0_send(ch, v);
+}
+
+fn channel_l2_async_session(
+  tx: 1 once unique Sender,
+  rx: 1 once unique Receiver,
+  ch: unique ChannelL0,
+  v: Int,
+  c: Cap<Cancel>,
+) -> Bool ! Cancel {
+  let mut completed: Bool = false;
+  provide y : Cap<Yield> {
+    defer tx => close_tx_handle(tx) {
+      defer rx => close_rx_handle(rx) {
+        let (ch1, sr): (unique ChannelL0, SendResult) = channel_l1_owned_step(ch, v);
+        let _ = perform y.yield();
+        if channel_is_cancelled() {
+          let _ = perform c.abort(1);
+        }
+        let (ch2, rr): (unique ChannelL0, RecvResult) = channel_l0_recv(ch1);
+        let (ch3, _drained, _drained_n): (unique ChannelL0, unique Array<Int, cap>, Nat) =
+          channel_l0_close_rx(ch2);
+        obs { #probe(v); }
+        completed = match (sr, rr) {
+          (SendResult::Ok, RecvResult::Some(got)) => got == v && ch3.closed,
+          _ => ch3.closed,
+        };
+      }
+    }
+  };
+  close_tx_handle(tx);
+  close_rx_handle(rx);
+  return completed;
+}
+
+// === LAYER L3 START ===
+spec AsyncChannelL3 {
+  invariant capacity_bound && cap > 0 && buf.len() <= cap && fair_log_fulfilled;
+  op send(tx: 1 once unique Sender, v: Int) -> (1 once unique Sender, SendResult)
+    ensures (old(closed) => (buf == old(buf) && closed))
+         && (!old(closed) => (old(buf.len()) < cap && buf == old(buf).push_back(v)));
+  op recv(rx: 1 once unique Receiver) -> (1 once unique Receiver, RecvResult)
+    ensures (old(buf.len()) > 0 => (buf == old(buf).tail()))
+         && (old(buf.len()) == 0 => (old(closed) && buf == Seq::empty()));
+  op close_tx(tx: 1 once unique Sender) -> ()
+    ensures closed == true && buf == old(buf);
+  op close_rx(rx: 1 once unique Receiver) -> Seq<Int>
+    ensures closed == true && buf == Seq::empty() && res == old(buf);
+}
+// === LAYER L3 END ===
+
+// === VERIFIED SEMANTIC ZOOM CHAIN: L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3 ===
+zoom ChannelL0ToL1 : channel_l0_send <=[TS] channel_l1_owned_step {
+  sequential_bounded: true;
+  invariant cap > 0 && count <= cap && head < cap && tail < cap;
+  witness slot_idx := (tail + 1) % cap;
+  witness ring_seq := to_seq(buf, head, count, cap);
+  collapse mode ch: unique -> pure;
+}
+
+zoom ChannelL1ToL2 : channel_l1_owned_step <=[LIVE] channel_l2_async_session {
+  invariant ch.cap > 0 && ch.count <= ch.cap && ready == park_until_ready(ch.send_waiters);
+  witness buf_seq := to_seq(ch.buf, ch.head, ch.count, ch.cap);
+  collapse mode ch: unique -> pure;
+}
+
+zoom ChannelL2ToL3 : channel_l2_async_session <=[LIVE] AsyncChannelL3 {
+  invariant cap > 0 && buf.len() <= cap && fair_log_fulfilled && (completed => capacity_bound);
+  witness ghost_log := lion_fair_channel_trace(completed, closed);
+  collapse mode tx: once unique -> pure via lexical_defer;
+  collapse mode rx: once unique -> pure via lexical_defer;
+  collapse mode ch: unique -> pure;
+  collapse effect Yield via context_local;
+  preserve effect Cancel;
+}
+
+zoom_chain AsyncChannelFullChain <=[LIVE] {
+  edges: [ChannelL0ToL1, ChannelL1ToL2, ChannelL2ToL3];
+  allow_ts_lift: true;
+}
+
+// === TESTS & DEMO HARNESS (OUTSIDE L0 LOC) ===
 fn channel_l0_encode_item(idx: Nat) -> Int {
   return (idx + 1) * 10 + (idx % 7);
 }
@@ -637,100 +734,4 @@ fn demo_async_channel_l3() -> (Bool, Bool, Bool) {
   let ok3: Bool = channel_l0_test_close_semantics(4);
   obs { #probe(s1, r1, s2, r2, ok3); }
   return (ok1 && s1 == r1, ok2 && s2 == r2, ok3);
-}
-// === LAYER L0 END ===
-
-// === LAYERS L1 & L2: COLORLESS-ASYNC MODAL & LINEAR HANDLE LAYER ===
-effect Yield  : LinearOneShot   { op yield() -> () }
-effect Cancel : AbortiveOneShot { op abort(code: Int) -> () }
-
-extern fn close_tx_handle(tx: 1 once unique Sender) -> ();
-extern fn close_rx_handle(rx: 1 once unique Receiver) -> ();
-extern fn park_until_ready(waiters: Nat) -> Bool;
-extern fn channel_is_cancelled() -> Bool;
-extern fn to_seq(buf: Array<Int, cap>, head: Nat, count: Nat, cap: Nat) -> Seq<Int>;
-extern fn lion_fair_channel_trace(completed: Bool, closed: Bool) -> Bool;
-
-fn channel_l1_owned_step(ch: unique ChannelL0, v: Int) -> (unique ChannelL0, SendResult) {
-  let ready: Bool = park_until_ready(ch.send_waiters);
-  obs { #probe(ready, v); }
-  return channel_l0_send(ch, v);
-}
-
-fn channel_l2_async_session(
-  tx: 1 once unique Sender,
-  rx: 1 once unique Receiver,
-  ch: unique ChannelL0,
-  v: Int,
-  c: Cap<Cancel>,
-) -> Bool ! Cancel {
-  let mut completed: Bool = false;
-  provide y : Cap<Yield> {
-    defer tx => close_tx_handle(tx) {
-      defer rx => close_rx_handle(rx) {
-        let (ch1, sr): (unique ChannelL0, SendResult) = channel_l1_owned_step(ch, v);
-        let _ = perform y.yield();
-        if channel_is_cancelled() {
-          let _ = perform c.abort(1);
-        }
-        let (ch2, rr): (unique ChannelL0, RecvResult) = channel_l0_recv(ch1);
-        let (ch3, _drained, _drained_n): (unique ChannelL0, unique Array<Int, cap>, Nat) =
-          channel_l0_close_rx(ch2);
-        obs { #probe(v); }
-        completed = match (sr, rr) {
-          (SendResult::Ok, RecvResult::Some(got)) => got == v && ch3.closed,
-          _ => ch3.closed,
-        };
-      }
-    }
-  };
-  close_tx_handle(tx);
-  close_rx_handle(rx);
-  return completed;
-}
-
-// === LAYER L3 START ===
-spec AsyncChannelL3 {
-  invariant capacity_bound && cap > 0 && buf.len() <= cap && fair_log_fulfilled;
-  op send(tx: 1 once unique Sender, v: Int) -> (1 once unique Sender, SendResult)
-    ensures (old(closed) => (buf == old(buf) && closed))
-         && (!old(closed) => (old(buf.len()) < cap && buf == old(buf).push_back(v)));
-  op recv(rx: 1 once unique Receiver) -> (1 once unique Receiver, RecvResult)
-    ensures (old(buf.len()) > 0 => (buf == old(buf).tail()))
-         && (old(buf.len()) == 0 => (old(closed) && buf == Seq::empty()));
-  op close_tx(tx: 1 once unique Sender) -> ()
-    ensures closed == true && buf == old(buf);
-  op close_rx(rx: 1 once unique Receiver) -> Seq<Int>
-    ensures closed == true && buf == Seq::empty() && res == old(buf);
-}
-// === LAYER L3 END ===
-
-// === VERIFIED SEMANTIC ZOOM CHAIN: L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3 ===
-zoom ChannelL0ToL1 : channel_l0_send <=[TS] channel_l1_owned_step {
-  sequential_bounded: true;
-  invariant cap > 0 && count <= cap && head < cap && tail < cap;
-  witness slot_idx := (tail + 1) % cap;
-  witness ring_seq := to_seq(buf, head, count, cap);
-  collapse mode ch: unique -> pure;
-}
-
-zoom ChannelL1ToL2 : channel_l1_owned_step <=[LIVE] channel_l2_async_session {
-  invariant ch.cap > 0 && ch.count <= ch.cap && ready == park_until_ready(ch.send_waiters);
-  witness buf_seq := to_seq(ch.buf, ch.head, ch.count, ch.cap);
-  collapse mode ch: unique -> pure;
-}
-
-zoom ChannelL2ToL3 : channel_l2_async_session <=[LIVE] AsyncChannelL3 {
-  invariant cap > 0 && buf.len() <= cap && fair_log_fulfilled && (completed => capacity_bound);
-  witness ghost_log := lion_fair_channel_trace(completed, closed);
-  collapse mode tx: once unique -> pure via lexical_defer;
-  collapse mode rx: once unique -> pure via lexical_defer;
-  collapse mode ch: unique -> pure;
-  collapse effect Yield via context_local;
-  preserve effect Cancel;
-}
-
-zoom_chain AsyncChannelFullChain <=[LIVE] {
-  edges: [ChannelL0ToL1, ChannelL1ToL2, ChannelL2ToL3];
-  allow_ts_lift: true;
 }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acp;
+pub mod codegen_cranelift;
 pub mod demo;
 pub mod gate1;
 pub mod gate2;

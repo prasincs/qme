@@ -281,8 +281,8 @@ fn demo_async_channel_l3_eval_erasure_and_native_o3_parity() {
         vec![EvalValue::Int(1), EvalValue::Int(10)],
     );
 
-    // 2. Compile self-contained L0 implementation via `codegen_rust::emit_rust_binary_source` + `rustc -C opt-level=3`
-    let l0_src = extract_section(&cached.src, L0_START_MARKER, L0_END_MARKER);
+    // 2. Compile the COMPLETE, UNMODIFIED `examples/async_channel_l3.qme` (L0 + L1 + L2)
+    //    via `codegen_rust::emit_rust_binary_source` + `rustc -C opt-level=3`
     let opts = RustCodegenOptions {
         int_width: IntWidth::I64,
         fold_comptime: true,
@@ -294,25 +294,33 @@ let b4 = channel_l0_run_batch(4, 24);
 let b1 = channel_l0_run_batch(1, 10);
 println!("{:?}|{:?}|{:?}", d, b4, b1);
 "#;
-    let emitted = emit_rust_binary_source(l0_src, main_body, &opts)
-        .expect("emit native Rust binary for async_channel_l3 L0");
+    let emitted = emit_rust_binary_source(&cached.src, main_body, &opts)
+        .expect("emit native Rust binary for full unmodified async_channel_l3.qme");
     assert!(
-        emitted.erased_obs_stmts >= 8,
-        "expected >= 8 erased obs/proof statements in L0, got {}",
+        emitted.rust_source.contains("pub fn channel_l1_owned_step")
+            && emitted.rust_source.contains("pub fn channel_l2_async_session"),
+        "expected full L0+L1+L2 compilation of unmodified async_channel_l3.qme"
+    );
+    assert!(
+        emitted.erased_obs_stmts >= 10,
+        "expected >= 10 erased obs/proof statements across full async_channel_l3.qme, got {}",
         emitted.erased_obs_stmts
     );
 
-    // Verify 0-byte Grade-0 source overhead: removing `obs { ... }` lines yields identical SHA-256!
-    let l0_no_obs: String = l0_src
+    // Verify 0-byte Grade-0 source overhead on the complete unmodified file:
+    // removing `obs { ... }` lines yields byte-for-byte identical Rust SHA-256!
+    let full_no_obs: String = cached
+        .src
         .lines()
         .filter(|line| !line.trim_start().starts_with("obs {"))
         .collect::<Vec<_>>()
-        .join("\n");
-    let emitted_no_obs = emit_rust_binary_source(&l0_no_obs, main_body, &opts)
+        .join("\n")
+        + "\n";
+    let emitted_no_obs = emit_rust_binary_source(&full_no_obs, main_body, &opts)
         .expect("emit native Rust binary without obs");
     assert_eq!(
         emitted.sha256_hex, emitted_no_obs.sha256_hex,
-        "Grade-0 obs erasure must produce byte-identical Rust output"
+        "Grade-0 obs erasure must produce byte-identical Rust output on full async_channel_l3.qme"
     );
 
     let dir = unique_temp_dir("native_o3");

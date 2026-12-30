@@ -1,0 +1,215 @@
+// Core-QME M4 Real-World Systems App: Blood-Class JSON Parser & Validator (`blood_json_parser.qme`)
+// Demonstrates:
+// - Real file I/O (`read_file`) and zero-copy byte scanning (`str_len`, `str_byte_at`)
+// - Mutable struct field updates (`p.pos = p.pos + 1;`, `p.objects = ...`)
+// - Real `break;` and `continue;` loop control
+// - Dynamic `Vec<Int>` container stack (`vec_new`, `vec_push`, `vec_pop`, `vec_len`) for nesting validation
+// - Grade-0 `obs { #probe(...); }` instrumentation (erased to `0 B` native `.text`)
+
+struct JsonParser {
+  pos: Int,
+  len: Int,
+  objects: Int,
+  arrays: Int,
+  strings: Int,
+  numbers: Int,
+  valid: Bool,
+}
+
+fn is_ws(b: Int) -> Bool {
+  return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn is_digit(b: Int) -> Bool {
+  return b >= 48 && b <= 57;
+}
+
+fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
+  let n: Int = str_len(src);
+  let mut p: unique JsonParser = JsonParser {
+    pos: 0,
+    len: n,
+    objects: 0,
+    arrays: 0,
+    strings: 0,
+    numbers: 0,
+    valid: true,
+  };
+  // Nesting stack: 1 = Object '{', 2 = Array '['
+  let mut stack: unique Vec<Int> = vec_new();
+  let mut saw_value: Bool = false;
+
+  while p.pos < p.len {
+    let b: Int = str_byte_at(src, p.pos);
+    if is_ws(b) {
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // '{' (123)
+    if b == 123 {
+      p.objects = p.objects + 1;
+      stack = vec_push(stack, 1);
+      saw_value = true;
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // '}' (125)
+    if b == 125 {
+      if vec_len(stack) == 0 {
+        p.valid = false;
+        break;
+      }
+      let (s2, top) = vec_pop(stack);
+      stack = s2;
+      if top != 1 {
+        p.valid = false;
+        break;
+      }
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // '[' (91)
+    if b == 91 {
+      p.arrays = p.arrays + 1;
+      stack = vec_push(stack, 2);
+      saw_value = true;
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // ']' (93)
+    if b == 93 {
+      if vec_len(stack) == 0 {
+        p.valid = false;
+        break;
+      }
+      let (s2, top) = vec_pop(stack);
+      stack = s2;
+      if top != 2 {
+        p.valid = false;
+        break;
+      }
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // ':' (58) or ',' (44)
+    if b == 58 || b == 44 {
+      p.pos = p.pos + 1;
+      continue;
+    }
+
+    // '"' (34) string literal with backslash escape handling
+    if b == 34 {
+      p.strings = p.strings + 1;
+      saw_value = true;
+      p.pos = p.pos + 1;
+      let mut closed: Bool = false;
+      while p.pos < p.len {
+        let ch: Int = str_byte_at(src, p.pos);
+        // '\\' (92) escape sequence
+        if ch == 92 {
+          p.pos = p.pos + 2;
+          continue;
+        }
+        if ch == 34 {
+          p.pos = p.pos + 1;
+          closed = true;
+          break;
+        }
+        p.pos = p.pos + 1;
+      }
+      if !closed {
+        p.valid = false;
+        break;
+      }
+      continue;
+    }
+
+    // Number: '-' (45) or '0'..'9'
+    if b == 45 || is_digit(b) {
+      p.numbers = p.numbers + 1;
+      saw_value = true;
+      if b == 45 {
+        p.pos = p.pos + 1;
+      }
+      let mut digits: Int = 0;
+      while p.pos < p.len {
+        let ch: Int = str_byte_at(src, p.pos);
+        if is_digit(ch) {
+          digits = digits + 1;
+          p.pos = p.pos + 1;
+          continue;
+        }
+        // '.' (46), 'e' (101), 'E' (69), '+' (43), '-' (45)
+        if ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {
+          p.pos = p.pos + 1;
+          continue;
+        }
+        break;
+      }
+      if digits == 0 {
+        p.valid = false;
+        break;
+      }
+      continue;
+    }
+
+    // 't' (116) -> "true"
+    if b == 116 && p.pos + 4 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 4), "true") {
+      saw_value = true;
+      p.pos = p.pos + 4;
+      continue;
+    }
+
+    // 'f' (102) -> "false"
+    if b == 102 && p.pos + 5 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 5), "false") {
+      saw_value = true;
+      p.pos = p.pos + 5;
+      continue;
+    }
+
+    // 'n' (110) -> "null"
+    if b == 110 && p.pos + 4 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 4), "null") {
+      saw_value = true;
+      p.pos = p.pos + 4;
+      continue;
+    }
+
+    // Unexpected byte -> invalid JSON
+    p.valid = false;
+    break;
+  }
+
+  let ok: Bool = p.valid && saw_value && vec_len(stack) == 0;
+  obs { #probe(p.objects, p.arrays, p.strings, p.numbers, ok); }
+  return (p.objects, p.arrays, p.strings, p.numbers, ok);
+}
+
+fn parse_json_file(path: String) -> (Int, Int, Int, Int, Bool) {
+  let content: String = read_file(path);
+  return parse_json_str(content);
+}
+
+fn bench_json_parse_repeat(src: String, iters: Int) -> Int {
+  let mut acc: Int = 0;
+  for _i in 0..iters {
+    let (objs, arrs, strs, nums, ok) = parse_json_str(src);
+    if ok {
+      acc = acc + objs * 1000 + arrs * 100 + strs * 10 + nums;
+    }
+  }
+  return acc;
+}
+
+fn demo_blood_json() -> Int {
+  let sample: String = "{\"name\":\"core-qme\",\"ver\":4,\"tags\":[\"qtt\",\"modes\",\"effects\"],\"meta\":{\"ok\":true,\"scores\":[10,-25,3.14],\"note\":\"esc\\\"quote\"}}";
+  let (objs, arrs, strs, nums, ok) = parse_json_str(sample);
+  if !ok {
+    return -1;
+  }
+  return objs * 1000 + arrs * 100 + strs * 10 + nums;
+}

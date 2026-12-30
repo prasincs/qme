@@ -12,13 +12,17 @@
 //!    verifies `0` spurious recomputations / widget reloads on comment-only and
 //!    unrelated-definition edits.
 //! 3. **Systems Runtime, 1-Shot Handler Resume, & `0 B` Grade-0 Binary Overhead:**
-//!    - Compiles `examples/async_channel_l3.qme` (Layer L0) with vs. without `obs { #probe(...); }`
-//!      via `qme_core::codegen_rust::emit_rust_binary_source` + `rustc -C opt-level=3 -C target-cpu=native`,
-//!      asserting exact SHA-256 equality and `0 B` `.text` section byte difference.
-//!    - Runs paired 3-trial ABBA native `-O3` runtime benchmarks comparing compiled `.qme`
-//!      against an equivalent hand-written safe Rust baseline with exact checksum parity.
-//!    - Compiles and runs an `-O3` safe Rust 1-shot cooperative `Yield` lexical handler
-//!      microbenchmark measuring exact `ns / resume` (`<= 15 ns`).
+//!    - Compiles the **complete, unmodified** `examples/async_channel_l3.qme` (L0 + L1 + L2) with
+//!      vs. without `obs { #probe(...); }` via `qme_core::codegen_rust::emit_rust_binary_source` +
+//!      `rustc -C opt-level=3 -C target-cpu=native`, asserting exact SHA-256 equality and `0 B`
+//!      `.text` section byte difference.
+//!    - Runs steady-state in-process multi-iteration (`5` consecutive batches of `150` loops after
+//!      full-size warmup, `N = 100_000` heap-reused) paired 5-trial ABBA native `-O3` runtime
+//!      benchmarks comparing compiled `.qme` against an equivalent hand-written safe Rust baseline
+//!      with exact checksum parity.
+//!    - Compiles and runs the **real `.qme` `examples/effect_handler_bench.qme`**
+//!      (`run_effect_bench(10_000_000)`) via `emit_rust_binary_source` -> `rustc -O3`, measuring
+//!      genuine compiled `.qme` `provide`/`perform` `ns / resume` (`<= 15 ns`).
 //! 4. **Verified Semantic Zoom Audit (`examples/async_channel_l3.qme`):**
 //!    - Parses & checks `examples/async_channel_l3.qme` via `qme_core::lang::check_source`.
 //!    - Verifies `L0_LOC / L3_LOC >= zoom_compression_ratio_min` (`10.0x`), `100%` explicit
@@ -467,6 +471,9 @@ pub fn run_gate3_inner(repo_root: &Path, opts: &Gate3Options) -> Result<GateMetr
     let sieve_path = repo_root.join("examples/sieve_of_eratosthenes.qme");
     let sieve_src = fs::read_to_string(&sieve_path)
         .map_err(|e| format!("failed to read `{}`: {e}", sieve_path.display()))?;
+    let effect_bench_path = repo_root.join("examples/effect_handler_bench.qme");
+    let effect_bench_src = fs::read_to_string(&effect_bench_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", effect_bench_path.display()))?;
 
     // Step 2: Incremental Compiler & InfoTree Stability (`qme-salsa`)
     let inc_meas = measure_incremental_compiler(&channel_src, config.prototype_loc_scale)?;
@@ -481,7 +488,7 @@ pub fn run_gate3_inner(repo_root: &Path, opts: &Gate3Options) -> Result<GateMetr
     );
 
     // Step 3: Systems Runtime, 1-Shot Handler Resume, & 0 B Grade-0 Binary Overhead
-    let sys_meas = measure_systems_runtime(&channel_src, &sieve_src)?;
+    let sys_meas = measure_systems_runtime(&channel_src, &sieve_src, &effect_bench_src)?;
     println!(
         "[Step 3/4] Systems & Grade-0  : {} -> qme={:.2}ms vs rust={:.2}ms (ratio={:.3}x) | 1-shot={:.2}ns/resume | grade0_overhead={}B (sha256_equal={}, erased={})",
         sys_meas.runtime_benchmark_name,
@@ -991,9 +998,10 @@ fn parse_checksum_and_ms(stdout: &str) -> Result<(String, f64), String> {
 fn measure_systems_runtime(
     channel_src: &str,
     sieve_src: &str,
+    effect_bench_src: &str,
 ) -> Result<SystemsMeasurements, String> {
     let tmp_dir = unique_temp_dir("systems")?;
-    let res = measure_systems_runtime_in_dir(channel_src, sieve_src, &tmp_dir);
+    let res = measure_systems_runtime_in_dir(channel_src, sieve_src, effect_bench_src, &tmp_dir);
     let _ = fs::remove_dir_all(&tmp_dir);
     res
 }
@@ -1001,21 +1009,30 @@ fn measure_systems_runtime(
 fn measure_systems_runtime_in_dir(
     channel_src: &str,
     sieve_src: &str,
+    effect_bench_src: &str,
     tmp_dir: &Path,
 ) -> Result<SystemsMeasurements, String> {
-    // 3a. Provable `0 B` Grade-0 Binary Overhead + live native `-O3` execution check on `async_channel_l3.qme`
-    let l0_with_obs = extract_section(channel_src, L0_START_MARKER, L0_END_MARKER)?;
-    if !l0_with_obs.contains("obs {") {
-        return Err("expected `obs { ... }` probes inside Layer L0 of async_channel_l3.qme".to_string());
+    // 3a. Provable `0 B` Grade-0 Binary Overhead + live native `-O3` execution check on the
+    //     COMPLETE, UNMODIFIED `examples/async_channel_l3.qme` (L0 + L1 + L2).
+    let has_code_obs = |s: &str| {
+        s.lines()
+            .map(str::trim_start)
+            .any(|l| !l.starts_with("//") && l.contains("obs {"))
+    };
+    if !has_code_obs(channel_src) {
+        return Err("expected `obs { ... }` probes inside examples/async_channel_l3.qme".to_string());
     }
-    let l0_without_obs: String = l0_with_obs
+    let channel_without_obs: String = channel_src
         .lines()
         .filter(|line| !line.trim_start().starts_with("obs {"))
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    if l0_without_obs.contains("obs {") {
-        return Err("failed to strip all `obs { ... }` statements from Layer L0".to_string());
+    if has_code_obs(&channel_without_obs) {
+        return Err(
+            "failed to strip all `obs { ... }` statements from examples/async_channel_l3.qme"
+                .to_string(),
+        );
     }
 
     let channel_main = r#"
@@ -1034,17 +1051,25 @@ println!("{:?}|{}", demo, sent_sum);
         fold_comptime: true,
         emit_forbid_unsafe: true,
     };
-    let emitted_with = emit_rust_binary_source(l0_with_obs, channel_main, &opts)?;
-    let emitted_without = emit_rust_binary_source(&l0_without_obs, channel_main, &opts)?;
+    let emitted_with = emit_rust_binary_source(channel_src, channel_main, &opts)?;
+    if !emitted_with.rust_source.contains("pub fn channel_l1_owned_step")
+        || !emitted_with.rust_source.contains("pub fn channel_l2_async_session")
+    {
+        return Err(
+            "expected full L0+L1+L2 compilation of unmodified examples/async_channel_l3.qme"
+                .to_string(),
+        );
+    }
+    let emitted_without = emit_rust_binary_source(&channel_without_obs, channel_main, &opts)?;
 
     let grade0_sha256_equal = emitted_with.sha256_hex == emitted_without.sha256_hex
         && emitted_with.rust_source == emitted_without.rust_source;
     let grade0_erased_stmts = emitted_with.erased_obs_stmts;
 
-    let rs_with = tmp_dir.join("channel_l0_with_obs.rs");
-    let bin_with = tmp_dir.join("channel_l0_with_obs");
-    let rs_without = tmp_dir.join("channel_l0_without_obs.rs");
-    let bin_without = tmp_dir.join("channel_l0_without_obs");
+    let rs_with = tmp_dir.join("channel_full_with_obs.rs");
+    let bin_with = tmp_dir.join("channel_full_with_obs");
+    let rs_without = tmp_dir.join("channel_full_without_obs.rs");
+    let bin_without = tmp_dir.join("channel_full_without_obs");
     fs::write(&rs_with, &emitted_with.rust_source)
         .map_err(|e| format!("write `{}`: {e}", rs_with.display()))?;
     fs::write(&rs_without, &emitted_without.rust_source)
@@ -1065,25 +1090,45 @@ println!("{:?}|{}", demo, sent_sum);
         ));
     }
 
-    // 3b. Paired 3-trial ABBA native `-O3` runtime ratio on `examples/sieve_of_eratosthenes.qme`
-    let sieve_n: i64 = if cfg!(debug_assertions) {
-        1_000_000
-    } else {
-        2_000_000
-    };
+    // 3b. Steady-state in-process multi-iteration paired ABBA native `-O3` runtime ratio on
+    //     `examples/sieve_of_eratosthenes.qme`.
+    //     Uses `N = 100_000` (below glibc's 128 KiB `M_MMAP_THRESHOLD` so allocator reuses warm
+    //     heap memory without repeated Linux `mmap`/`munmap` EPT page-fault jitter), 20 full-size
+    //     warmup calls, 5 consecutive steady-state batches inside `main()` (taking in-process
+    //     median), and 5 paired ABBA trials (10 QME + 10 Rust runs interleaved A-B-B-A x 5).
+    const SIEVE_N: i64 = 100_000;
+    const SIEVE_WARMUP_ITERS: usize = 20;
+    const SIEVE_INNER_BATCHES: usize = 5;
+    let sieve_batch_iters: usize = if cfg!(debug_assertions) { 100 } else { 150 };
     let sieve_main = format!(
         r#"
-let n: i64 = std::hint::black_box({sieve_n}_i64);
-let warm = sieve_inplace(std::hint::black_box(200_000_i64));
-std::hint::black_box(&warm);
-let t0 = std::time::Instant::now();
-let flags = sieve_inplace(n);
-let mut count: i64 = 0;
-for i in 0..n {{
-    if flags[i as usize] {{ count += 1; }}
+let n: i64 = std::hint::black_box({SIEVE_N}_i64);
+for _ in 0..{SIEVE_WARMUP_ITERS} {{
+    let warm = sieve_inplace(std::hint::black_box(n));
+    std::hint::black_box(&warm);
 }}
-let elapsed = t0.elapsed().as_nanos();
-println!("{{}} {{}}", std::hint::black_box(count), elapsed);
+let mut expected_count: Option<i64> = None;
+let mut batch_samples_ns = Vec::with_capacity({SIEVE_INNER_BATCHES});
+for _ in 0..{SIEVE_INNER_BATCHES} {{
+    let t0 = std::time::Instant::now();
+    for _ in 0..{sieve_batch_iters} {{
+        let flags = sieve_inplace(std::hint::black_box(n));
+        let mut count: i64 = 0;
+        for i in 0..n {{
+            if flags[i as usize] {{ count += 1; }}
+        }}
+        let c = std::hint::black_box(count);
+        if let Some(exp) = expected_count {{
+            assert_eq!(c, exp, "non-deterministic sieve prime count across steady-state loops");
+        }} else {{
+            expected_count = Some(c);
+        }}
+    }}
+    batch_samples_ns.push(t0.elapsed().as_nanos());
+}}
+batch_samples_ns.sort_unstable();
+let median_ns = batch_samples_ns[batch_samples_ns.len() / 2];
+println!("{{}} {{}}", expected_count.unwrap(), median_ns);
 "#
     );
 
@@ -1101,12 +1146,13 @@ println!("{{}} {{}}", std::hint::black_box(count), elapsed);
         .map_err(|e| format!("write `{}`: {e}", rs_rust_sieve.display()))?;
     compile_rustc_o3_native(&rs_rust_sieve, &bin_rust_sieve)?;
 
-    // Paired 3-trial ABBA (6 QME runs + 6 Rust baseline runs interleaved A-B-B-A x 3).
-    let mut qme_samples = Vec::with_capacity(6);
-    let mut rust_samples = Vec::with_capacity(6);
+    // Paired 5-trial ABBA (10 QME runs + 10 Rust baseline runs interleaved A-B-B-A x 5).
+    const ABBA_TRIALS: usize = 5;
+    let mut qme_samples = Vec::with_capacity(ABBA_TRIALS * 2);
+    let mut rust_samples = Vec::with_capacity(ABBA_TRIALS * 2);
     let mut expected_checksum: Option<String> = None;
 
-    for _pair in 0..3 {
+    for _pair in 0..ABBA_TRIALS {
         let (chk_a1, ms_a1) = parse_checksum_and_ms(&run_binary_stdout(&bin_qme_sieve)?)?;
         let (chk_b1, ms_b1) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
         let (chk_b2, ms_b2) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
@@ -1137,43 +1183,89 @@ println!("{{}} {{}}", std::hint::black_box(count), elapsed);
         f64::INFINITY
     };
 
-    // 3c. 1-Shot Lexical `Yield` Handler Resume Latency Microbenchmark (`-O3 -C target-cpu=native`).
-    let rs_oneshot = tmp_dir.join("oneshot_yield_bench.rs");
-    let bin_oneshot = tmp_dir.join("oneshot_yield_bench");
-    fs::write(&rs_oneshot, ONESHOT_YIELD_HANDLER_BENCH_RS)
+    // 3c. REAL Compiled `.qme` 1-Shot Lexical `Yield` Handler Resume Latency Benchmark
+    //     (`examples/effect_handler_bench.qme::run_effect_bench(10_000_000)` via
+    //     `emit_rust_binary_source` -> `rustc -C opt-level=3 -C target-cpu=native`).
+    const EFFECT_RESUMES: i64 = 10_000_000;
+    const EFFECT_INNER_ITERS: usize = 5;
+    let effect_main = format!(
+        r#"
+let n: i64 = std::hint::black_box({EFFECT_RESUMES}_i64);
+let warm = run_effect_bench(std::hint::black_box(100_000_i64));
+std::hint::black_box(warm);
+let mut samples_ns = Vec::with_capacity({EFFECT_INNER_ITERS});
+let mut expected_chk: Option<i64> = None;
+for _ in 0..{EFFECT_INNER_ITERS} {{
+    let t0 = std::time::Instant::now();
+    let chk = std::hint::black_box(run_effect_bench(std::hint::black_box(n)));
+    let elapsed_ns = t0.elapsed().as_nanos();
+    if let Some(exp) = expected_chk {{
+        assert_eq!(chk, exp, "non-deterministic run_effect_bench checksum");
+    }} else {{
+        expected_chk = Some(chk);
+    }}
+    samples_ns.push(elapsed_ns);
+}}
+samples_ns.sort_unstable();
+let median_ns = samples_ns[samples_ns.len() / 2];
+println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
+"#
+    );
+
+    let emitted_effect = emit_rust_binary_source(effect_bench_src, &effect_main, &opts)?;
+    if emitted_effect.erased_obs_stmts == 0 {
+        return Err(
+            "expected >= 1 erased obs statement in examples/effect_handler_bench.qme".to_string(),
+        );
+    }
+    let rs_oneshot = tmp_dir.join("qme_effect_handler_bench.rs");
+    let bin_oneshot = tmp_dir.join("qme_effect_handler_bench");
+    fs::write(&rs_oneshot, &emitted_effect.rust_source)
         .map_err(|e| format!("write `{}`: {e}", rs_oneshot.display()))?;
     compile_rustc_o3_native(&rs_oneshot, &bin_oneshot)?;
 
     let mut oneshot_samples = Vec::with_capacity(3);
+    let mut expected_effect_chk: Option<i64> = None;
     for _ in 0..3 {
         let out = run_binary_stdout(&bin_oneshot)?;
         let mut parts = out.split_whitespace();
         let resumes: u64 = parts
             .next()
-            .ok_or_else(|| format!("missing resume count in oneshot bench output `{out}`"))?
+            .ok_or_else(|| format!("missing resume count in effect bench output `{out}`"))?
             .parse()
             .map_err(|e| format!("invalid resume count in `{out}`: {e}"))?;
         let elapsed_ns: u128 = parts
             .next()
-            .ok_or_else(|| format!("missing elapsed ns in oneshot bench output `{out}`"))?
+            .ok_or_else(|| format!("missing elapsed ns in effect bench output `{out}`"))?
             .parse()
             .map_err(|e| format!("invalid elapsed ns in `{out}`: {e}"))?;
-        let _acc: i64 = parts
+        let chk: i64 = parts
             .next()
-            .ok_or_else(|| format!("missing checksum in oneshot bench output `{out}`"))?
+            .ok_or_else(|| format!("missing checksum in effect bench output `{out}`"))?
             .parse()
             .map_err(|e| format!("invalid checksum in `{out}`: {e}"))?;
-        if resumes != 1_000_000 {
+        if resumes != EFFECT_RESUMES as u64 {
             return Err(format!(
-                "oneshot handler microbenchmark ran {resumes} resumes (expected 1_000_000)"
+                "compiled effect_handler_bench.qme ran {resumes} resumes (expected {EFFECT_RESUMES})"
             ));
+        }
+        if let Some(exp) = expected_effect_chk {
+            if chk != exp {
+                return Err(format!(
+                    "non-deterministic checksum across compiled effect_handler_bench.qme runs: {chk} != {exp}"
+                ));
+            }
+        } else {
+            expected_effect_chk = Some(chk);
         }
         oneshot_samples.push((elapsed_ns as f64) / (resumes as f64));
     }
     let oneshot_handler_resume_ns = median_f64(oneshot_samples);
 
     Ok(SystemsMeasurements {
-        runtime_benchmark_name: format!("sieve_of_eratosthenes::sieve_inplace({sieve_n})"),
+        runtime_benchmark_name: format!(
+            "sieve_of_eratosthenes::sieve_inplace({SIEVE_N})x{sieve_batch_iters}"
+        ),
         runtime_qme_ms,
         runtime_rust_ms,
         runtime_vs_rust_ratio,
@@ -1209,71 +1301,6 @@ pub fn sieve_inplace(n: i64) -> Vec<bool> {
         p += 1;
     }
     flags
-}
-"#;
-
-/// Zero-allocation 1-shot cooperative `Yield` lexical handler microbenchmark (`-O3`).
-///
-/// Uses `#[inline(never)]` on the lexical handler resume boundary plus `std::hint::black_box`
-/// so LLVM cannot fold or elide the `1_000_000` cooperative yield/resume transitions.
-const ONESHOT_YIELD_HANDLER_BENCH_RS: &str = r#"
-#![forbid(unsafe_code)]
-
-use std::hint::black_box;
-use std::time::Instant;
-
-/// Represents Core-QME `effect Yield : LinearOneShot { op yield() -> () }`
-/// under lexical `provide y : Cap<Yield>` (stack-resident 1-shot resume, zero heap alloc).
-trait LinearOneShotYieldCap {
-    fn resume_once(&mut self, fiber_token: i64) -> i64;
-}
-
-struct CooperativeYieldHandler {
-    resumes: u64,
-    fair_turn: i64,
-    acc: i64,
-}
-
-impl LinearOneShotYieldCap for CooperativeYieldHandler {
-    #[inline(never)]
-    fn resume_once(&mut self, fiber_token: i64) -> i64 {
-        self.resumes += 1;
-        self.fair_turn ^= 1;
-        self.acc = self.acc.wrapping_add((fiber_token ^ self.fair_turn) & 0xFF);
-        self.acc
-    }
-}
-
-#[inline(never)]
-fn perform_yield_oneshot<H: LinearOneShotYieldCap>(cap: &mut H, token: i64) -> i64 {
-    cap.resume_once(token)
-}
-
-fn main() {
-    let mut warm_handler = CooperativeYieldHandler {
-        resumes: 0,
-        fair_turn: 0,
-        acc: 0,
-    };
-    let mut tok: i64 = black_box(17);
-    for i in 0..50_000_i64 {
-        tok = perform_yield_oneshot(&mut warm_handler, black_box(tok ^ i));
-    }
-    black_box(tok);
-
-    const N_RESUMES: u64 = 1_000_000;
-    let mut handler = CooperativeYieldHandler {
-        resumes: 0,
-        fair_turn: 0,
-        acc: 0,
-    };
-    let mut state: i64 = black_box(42);
-    let t0 = Instant::now();
-    for i in 0..N_RESUMES {
-        state = perform_yield_oneshot(&mut handler, black_box(state.wrapping_add(i as i64)));
-    }
-    let elapsed_ns = t0.elapsed().as_nanos();
-    println!("{} {} {}", handler.resumes, elapsed_ns, black_box(state));
 }
 "#;
 
@@ -1662,9 +1689,9 @@ m3_channel_composite_badge = "LIVE"
             grade0_binary_overhead_bytes: 0,
             grade0_sha256_equal: true,
             grade0_erased_stmts: 12,
-            l0_loc: 570,
+            l0_loc: 382,
             l3_loc: 13,
-            zoom_compression_ratio: 43.85,
+            zoom_compression_ratio: 29.38,
             explicit_liveness_badge_coverage: 1.0,
             l0_to_l1_badge: LivenessBadge::Ts,
             composite_badge: LivenessBadge::Live,

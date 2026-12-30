@@ -464,10 +464,12 @@ fn collect_calls_and_provides_block(
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
             | Stmt::Return { value, .. }
             | Stmt::Expr { expr: value, .. } => {
                 collect_calls_and_provides_expr(value, calls, provides);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_calls_and_provides_expr(index, calls, provides);
                 collect_calls_and_provides_expr(value, calls, provides);
@@ -561,9 +563,15 @@ fn collect_calls_and_provides_expr(
             collect_calls_and_provides_block(body, calls, provides);
         }
         Expr::Provide {
-            effect_name, body, ..
+            effect_name,
+            clauses,
+            body,
+            ..
         } => {
             provides.insert(effect_name.clone());
+            for clause in clauses {
+                collect_calls_and_provides_block(&clause.body, calls, provides);
+            }
             collect_calls_and_provides_block(body, calls, provides);
         }
         Expr::Closure { body, .. }
