@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 460" width="1120" height="460" role="img" aria-label="QME 3-Axis OxCaml Mode Lattice Cube">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#22d3ee"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Card Frame -->
+  <rect x="2" y="2" width="1116" height="456" rx="18" fill="url(#bgGrad)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="40" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="700" fill="#f8fafc">QME 3-Axis Mode Lattice (Uniqueness × Linearity × Locality)</text>
+  <text x="28" y="60" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94a3b8">Separates Past Aliasing from Future Multiplicity and Region Escape — zero 'a lifetimes, zero GC, static Perceus FBIP reuse</text>
+
+  <rect x="854" y="22" width="238" height="28" rx="14" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.2"/>
+  <text x="973" y="40" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#eef2ff">Submoding: strong ⊑ weak</text>
+
+  <line x1="28" y1="76" x2="1092" y2="76" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- LEFT PANEL: Isometric 3D Mode Cube -->
+  <rect x="28" y="92" width="546" height="340" rx="12" fill="#0b1120" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Back / Depth Faces (subtle tint) -->
+  <polygon points="215,280 415,280 415,148 215,148" fill="#083344" fill-opacity="0.22" stroke="#1e293b" stroke-width="1"/>
+  <polygon points="115,342 315,342 415,280 215,280" fill="#064e3b" fill-opacity="0.18" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- Back Cube Edges (dashed) -->
+  <line x1="215" y1="280" x2="415" y2="280" stroke="#34d399" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.55"/>
+  <line x1="215" y1="280" x2="215" y2="148" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.55"/>
+
+  <!-- Front Cube Edges -->
+  <!-- X-axis: unique -> aliased (bottom front, top front, top back) -->
+  <line x1="123" y1="342" x2="303" y2="342" stroke="#34d399" stroke-width="2.6" marker-end="url(#arrEmerald)"/>
+  <line x1="123" y1="210" x2="307" y2="210" stroke="#34d399" stroke-width="1.8" opacity="0.8"/>
+  <line x1="223" y1="148" x2="407" y2="148" stroke="#34d399" stroke-width="1.8" opacity="0.7"/>
+
+  <!-- Y-axis: many -> once (front left, front right, back right) -->
+  <line x1="115" y1="334" x2="115" y2="222" stroke="#fbbf24" stroke-width="2.6" marker-end="url(#arrAmber)"/>
+  <line x1="315" y1="334" x2="315" y2="218" stroke="#fbbf24" stroke-width="1.8" opacity="0.8"/>
+  <line x1="415" y1="272" x2="415" y2="156" stroke="#fbbf24" stroke-width="1.8" opacity="0.7"/>
+
+  <!-- Z-axis: global -> local (bottom left, bottom right, top left, top right) -->
+  <line x1="122" y1="337" x2="205" y2="286" stroke="#22d3ee" stroke-width="2.6" marker-end="url(#arrCyan)"/>
+  <line x1="322" y1="337" x2="408" y2="284" stroke="#22d3ee" stroke-width="1.8" opacity="0.8"/>
+  <line x1="122" y1="205" x2="208" y2="152" stroke="#22d3ee" stroke-width="1.8" opacity="0.8"/>
+  <line x1="322" y1="205" x2="408" y2="152" stroke="#22d3ee" stroke-width="1.8" opacity="0.8"/>
+
+  <!-- Axis Labels on Cube -->
+  <text x="215" y="366" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#34d399">Past Aliasing: unique ⊑ aliased →</text>
+  <text x="58" y="276" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#fbbf24" transform="rotate(-90 58 276)">Future: many ⊑ once →</text>
+  <text x="150" y="302" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#22d3ee" transform="rotate(-31 150 302)">global ⊑ local</text>
+
+  <!-- 8 Lattice Vertices -->
+  <!-- V000: Bottom-Front-Left (strongest: unique, many, global) -->
+  <circle cx="115" cy="342" r="8.5" fill="#10b981" stroke="#ecfdf5" stroke-width="2"/>
+  <rect x="40" y="378" width="158" height="38" rx="6" fill="#064e3b" stroke="#34d399" stroke-width="1.2"/>
+  <text x="119" y="394" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#ecfdf5">unique · many · global</text>
+  <text x="119" y="409" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#a7f3d0">⊥ Strongest (owned value)</text>
+
+  <!-- V100: Bottom-Front-Right (aliased, many, global) -->
+  <circle cx="315" cy="342" r="7" fill="#334155" stroke="#94a3b8" stroke-width="1.8"/>
+  <text x="328" y="358" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#cbd5e1">aliased · many · global</text>
+
+  <!-- V010: Top-Front-Left (unique, once, global) -->
+  <circle cx="115" cy="210" r="8.5" fill="#f59e0b" stroke="#fffbeb" stroke-width="2"/>
+  <rect x="38" y="160" width="164" height="36" rx="6" fill="#451a03" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="120" y="176" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#fffbeb">unique · once · global</text>
+  <text x="120" y="190" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#fde68a">Linear handle (defer / FBIP)</text>
+
+  <!-- V110: Top-Front-Right (aliased, once, global) -->
+  <circle cx="315" cy="210" r="7" fill="#334155" stroke="#94a3b8" stroke-width="1.8"/>
+  <text x="328" y="216" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#94a3b8">aliased · once · global</text>
+
+  <!-- V001: Bottom-Back-Left (unique, many, local) -->
+  <circle cx="215" cy="280" r="7" fill="#083344" stroke="#22d3ee" stroke-width="1.8"/>
+  <text x="225" y="274" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#67e8f9">unique · many · local</text>
+
+  <!-- V101: Bottom-Back-Right (aliased, many, local) -->
+  <circle cx="415" cy="280" r="8" fill="#0891b2" stroke="#ecfeff" stroke-width="2"/>
+  <rect x="382" y="295" width="178" height="36" rx="6" fill="#083344" stroke="#22d3ee" stroke-width="1.2"/>
+  <text x="471" y="311" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#ecfeff">aliased · many · local</text>
+  <text x="471" y="325" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#a5f3fc">Zero-copy stack borrow / closure</text>
+
+  <!-- V011: Top-Back-Left (unique, once, local) -->
+  <circle cx="215" cy="148" r="7" fill="#312e81" stroke="#c084fc" stroke-width="1.8"/>
+  <text x="215" y="135" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#e9d5ff">unique · once · local</text>
+
+  <!-- V111: Top-Back-Right (weakest: aliased, once, local) -->
+  <circle cx="415" cy="148" r="8.5" fill="#6366f1" stroke="#eef2ff" stroke-width="2"/>
+  <rect x="394" y="102" width="166" height="36" rx="6" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.2"/>
+  <text x="477" y="118" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#eef2ff">aliased · once · local</text>
+  <text x="477" y="132" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="9.5" fill="#c7d2fe">⊤ Weakest (max restricted)</text>
+
+  <!-- RIGHT PANEL: Why 3 Orthogonal Axes Matter -->
+  <!-- Card 1: Axis 1 -->
+  <rect x="594" y="92" width="498" height="96" rx="10" fill="#064e3b" fill-opacity="0.32" stroke="#34d399" stroke-width="1.4"/>
+  <text x="612" y="116" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#34d399">Axis 1 · Past Aliasing (unique ⊑ aliased)</text>
+  <text x="612" y="136" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#e2e8f0">Answers: "Has any other handle ever observed this memory?"</text>
+  <text x="612" y="155" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#a7f3d0">• unique  → safe Perceus in-place reuse (buf[i] = v, Struct { ..s, x })</text>
+  <text x="612" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#cbd5e1">• aliased → shared read-only view; mutation rejected (E-Mode-AliasedMutation)</text>
+
+  <!-- Card 2: Axis 2 -->
+  <rect x="594" y="200" width="498" height="106" rx="10" fill="#451a03" fill-opacity="0.36" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="612" y="224" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#fbbf24">Axis 2 · Future Multiplicity (many ⊑ once)</text>
+  <text x="612" y="244" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#e2e8f0">Answers: "How many times may this value or closure be invoked?"</text>
+  <text x="612" y="263" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#fde68a">• once → linear lock/channel handle, 1 once Lazy&lt;T&gt;, one-shot closure</text>
+  <text x="612" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#fde68a">• Entente Cordiale: once/unique NEVER crosses Multishot; Abort forces defer</text>
+  <text x="612" y="297" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#cbd5e1">• Zoom asymmetry: unique collapses freely; once requires lexical_defer</text>
+
+  <!-- Card 3: Axis 3 -->
+  <rect x="594" y="318" width="498" height="114" rx="10" fill="#083344" fill-opacity="0.36" stroke="#22d3ee" stroke-width="1.4"/>
+  <text x="612" y="342" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#22d3ee">Axis 3 · Region Locality (global ⊑ local)</text>
+  <text x="612" y="362" font-family="ui-sans-serif, system-ui, sans-serif" font-size="11.5" fill="#e2e8f0">Answers: "May this value escape its enclosing stack frame / region?"</text>
+  <text x="612" y="381" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#a5f3fc">• local  → zero-copy closures (|x| ...) &amp; arena slices, NO 'a lifetimes</text>
+  <text x="612" y="399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#a5f3fc">• global → safe to return, store in heap structs, or pass across tasks</text>
+  <text x="612" y="417" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#cbd5e1">• Escape attempt statically rejected at compile time (E-Local-Escape)</text>
+</svg>

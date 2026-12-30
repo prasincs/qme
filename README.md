@@ -10,139 +10,94 @@
 >
 > **Interactive Browser Playground & Semantic Zoom Explorer (Pure-Rust Wasm):** [`crates/qme-web`](crates/qme-web/) · GitHub Pages: `https://prasincs.github.io/qme/` *(Pure-Rust Leptos 0.8 + Trunk + WebMCP — runs `qme-core`, `qme-smt`, `qme-viz`, live Semantic Zoom slider, and real `.qme`-compiled `.wasm` binaries client-side with zero JS frameworks).*
 
-![QME Architecture Overview](docs/assets/qme_architecture.svg)
-
 ---
 
-## System & Compiler Pipeline
+## Hello World: Compile & Run in 30 Seconds
 
-QME elaborates `.qme` source programs into its frozen kernel calculus (**Core-QME**, [`specs/core_qme_calculus.md`](specs/core_qme_calculus.md)) through an incremental Salsa database and proof-carrying Tier-1 SMT checker, then **erases Grade-0 `Obs_0` probes to `()` before codegen** — splitting cleanly into zero-overhead native/Wasm runtimes and phase-isolated visualization/IDE projections:
+**Prerequisites:** Rust `1.95+` (edition `2024`), a C linker (`cc`) for Cranelift ELF binaries, optional `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), and optional Lean 4 `v4.37.0` + pinned `doppio` for Gate 2.
 
-```mermaid
-flowchart LR
-  SRC["Source (.qme)<br/>Exec + Prop_0 + Obs_0"]:::src
+Here is [`examples/hello_world.qme`](examples/hello_world.qme) — a runnable program with Grade-0 `obs { #probe(...); }` instrumentation that erases to **`0 B`** in the compiled binary:
 
-  subgraph FE["Incremental Frontend & Proof-Carrying SMT"]
-    direction TB
-    SALSA["qme-salsa (salsa 0.29)<br/>1M LOC in 16.2–18.5 ms · 0 downstream<br/>2-tier SHA-256 signature/body cutoff"]:::core
-    CORE["qme-core (Core-QME Kernel)<br/>QTT × OxCaml Modes × Effects (F°_eff)<br/>secret CT · CBPV Fire Triangle · Zoom"]:::core
-    SMT["qme-smt (Tier-1 QF_LIA)<br/>oxiz 0.3.4 (outside TCB) → Farkas/LRAT<br/>fail-closed Rust proof kernel"]:::smt
-    SALSA --> CORE
-    CORE <-->|"VCs / certs"| SMT
-  end
-
-  ERASE{{"Grade-0 Erasure<br/>obs → () · comptime fold<br/>0 B runtime overhead"}}:::erase
-
-  subgraph RT["Runtime Backends (Exec Only · 0 B obs)"]
-    direction TB
-    RUST["--backend rust (-O3)<br/>0.91–1.02× compute vs Rust<br/>1.24–1.29 ns/resume effects"]:::runtime
-    CLIFT["--backend cranelift (x86-64 ELF)<br/>25–49 ms compile+link<br/>13.2 KB binary · 0 leaks"]:::runtime
-    WASM["--target wasm32 (--no-std, ADR-028)<br/>20,567 B raw / 8,171 B gz (cdylib)<br/>1.93× smaller than Rust std · 0.978× no_std"]:::runtime
-  end
-
-  subgraph OBS["Grade-0 Obs_0 Projections (Erased Before Codegen)"]
-    direction TB
-    VIZ["qme-viz (Zero-JS Rust)<br/>Deterministic SVG/HTML snapshots"]:::obs
-    LSP["qme lsp (JSON-RPC 2.0)<br/>Salsa diagnostics · hover · tokens"]:::obs
-    WEB["qme-web (Leptos 0.8 + WebMCP)<br/>Client-side Wasm playground & Zoom"]:::obs
-  end
-
-  SRC --> SALSA
-  CORE -->|"Checked Core-QME IR"| ERASE
-  ERASE --> RUST
-  ERASE --> CLIFT
-  ERASE --> WASM
-  CORE -.->|"InfoTree (Obs_0)"| VIZ
-  SALSA -.->|"Incremental queries"| LSP
-  CORE -.->|"Browser Wasm"| WEB
-
-  classDef src fill:#1e293b,stroke:#94a3b8,stroke-width:2px,color:#f8fafc
-  classDef core fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
-  classDef smt fill:#451a03,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
-  classDef erase fill:#312e81,stroke:#c084fc,stroke-width:2.5px,color:#faf5ff
-  classDef runtime fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#ecfdf5
-  classDef obs fill:#083344,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
-
-  style FE fill:transparent,stroke:#818cf8,stroke-width:1.5px,stroke-dasharray: 5 4
-  style RT fill:transparent,stroke:#34d399,stroke-width:1.5px,stroke-dasharray: 5 4
-  style OBS fill:transparent,stroke:#22d3ee,stroke-width:1.5px,stroke-dasharray: 5 4
+```qme
+fn main() -> Int {
+  let msg: String = "hello world";
+  obs { #probe(msg); }
+  print_str(msg);
+  0
+}
 ```
 
----
-
-## Core-QME Calculus: Four Orthogonal Safety Axes
-
-QME pushes static resource safety, zero-overhead abstraction, and machine-checked verification without Rust `'a` lifetime annotations or `async`/`await` function coloring by unifying four orthogonal type-theoretic axes inside **Core-QME**:
-
-```mermaid
-flowchart TB
-  subgraph AXES["Four Orthogonal Core-QME Static Safety Axes"]
-    direction LR
-    QTT["1. QTT 5-Point Semiring<br/>{0, 1, Aff, Rel, ω} (Atkey/McBride)<br/>1 + ω = Rel · 0 ≰ q (q ≥ 1)"]:::core
-    MODES["2. OxCaml 3-Axis Modes<br/>Past: unique ⊑ aliased (Perceus FBIP)<br/>Future: many ⊑ once (Entente Cordiale)<br/>Region: global ⊑ local"]:::core
-    EFF["3. Modal Effects & F°_eff<br/>LinearOneShot (1.24–1.29 ns/resume)<br/>AbortiveOneShot (LIFO defer)<br/>Multishot (pure branching)"]:::smt
-    CBPV["4. CBPV Fire Triangle<br/>Exec ⊑ Prop_0 ⊏ Obs_0 (Levy/Pédrot)<br/>Pure Val indices ≠ Effectful Comp<br/>+ source-level secret CT"]:::obs
-  end
-
-  subgraph LAWS["Cross-Axis Soundness Laws (Mechanized in Lean 4)"]
-    direction LR
-    G1["Zero-Leak In-Place Memory<br/>1 once unique → Perceus reuse<br/>No 'a lifetimes · No GC"]:::runtime
-    G2["Safe Colorless-Async Effects<br/>No once/unique across Multishot<br/>AbortiveOneShot forces LIFO defer"]:::runtime
-    G3["0 B Proof & Obs_0 Isolation<br/>Prop_0 indexes pure Val only<br/>Obs_0 erased to () before codegen"]:::erase
-  end
-
-  QTT -->|"Grade 1 & 0"| G1
-  MODES -->|"unique + local"| G1
-  MODES -->|"once / unique"| G2
-  EFF -->|"F°_eff check"| G2
-  QTT -->|"Grade-0 erasure"| G3
-  CBPV -->|"Exec ⊑ Prop_0 ⊏ Obs_0"| G3
-  EFF -.->|"Pure TS (ζ = ∅)"| G3
-
-  classDef core fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
-  classDef smt fill:#451a03,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
-  classDef obs fill:#083344,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
-  classDef runtime fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#ecfdf5
-  classDef erase fill:#312e81,stroke:#c084fc,stroke-width:2px,color:#faf5ff
-
-  style AXES fill:transparent,stroke:#818cf8,stroke-width:1.5px,stroke-dasharray: 5 4
-  style LAWS fill:transparent,stroke:#34d399,stroke-width:1.5px,stroke-dasharray: 5 4
-```
-
-- **QTT 5-Point Linearity (`{0, 1, Aff, Rel, omega}`):** Exact interval semantics over $\mathbb{N}$ (`1 + omega = Rel`); Grade-`0` bindings are strictly non-promotable to runtime execution.
-- **OxCaml 3-Axis Lifetime-Free Modes:** Independently tracks past aliasing (`unique`/`aliased`), future multiplicity (`once`/`many`), and region escape (`local`/`global`), enabling static Perceus-style in-place mutation on `unique` handles without `'a` lifetime parameters or runtime reference counts.
-- **User-Defined Lexical Algebraic Effects (`1.24–1.29 ns/resume`):** Modal effects (`LinearOneShot`, `AbortiveOneShot`, `Multishot`) checked under Control-Flow Linearity ($F^\circ_{\text{eff}}$) — statically rejecting `once`/`unique` handles live across multishot resumptions and enforcing abort-only LIFO `defer` cleanup.
-- **Rust-Compatible Functional & Lazy Surface (`ADR-027`):** Pipe operator (`|>`), single-expression bodies (`fn f(x: Int) -> Int = expr;`), FBIP functional struct updates (`Point { ..p, x: 10 }`), zero-alloc `local` closures (`|x| expr`), explicit CBPV `lazy { ... }` / `force(...)`, and fused zero-allocation lazy streams (`0.995×` vs. hand-written Rust loop).
-- **Source-Level Constant-Time Checking (`secret`):** Statically rejects secret-dependent branches (`E-CT-SecretBranch`), secret-indexed memory loads (`E-CT-SecretIndex`), floating-point ops, and variable-time `/` or `%` (`E-CT-VarTimeOp`), requiring explicit `declassify_ct(...)` audit boundaries.
-- **Proof-Carrying Tier-1 SMT (`qme-smt`):** Pure-Rust `oxiz 0.3.4` isolated behind a small, fail-closed Rust Farkas/LRAT proof-checker kernel. Unverified `Unsat` verdicts fail closed to `E-SMT-Unproved`.
-- **Grade-0 Observational Isolation (`obs`):** Universe ordering $\text{Exec} \sqsubseteq \text{Prop}_0 \sqsubset \text{Obs}_0$ guarantees `obs { #probe(...); }` blocks cannot influence execution or proofs and erase with provably **`0 B`** native `.text`, Cranelift `.o`, and `wasm32` overhead.
-
----
-
-## 30-Second Quickstart
-
-**Prerequisites:** Rust `1.95+` (edition `2024`), a C linker (`cc`) for direct Cranelift ELF binaries, optional `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), and optional Lean 4 `v4.37.0` + pinned `doppio` for Gate 2.
+### 1. Clone and build the `qme` CLI once
 
 ```bash
 git clone https://github.com/prasincs/qme.git
 cd qme
-
-# 1. Check & run with the direct Cranelift x86-64 ELF backend (~25-49 ms compile+link)
-cargo run --release --bin qme -- run examples/sieve_of_eratosthenes.qme --backend cranelift --opt-level speed --entry demo_sieve_20
-
-# 2. Build a standalone binary (Cranelift fast dev, Rust -O3 peak, or optional #![no_std] Wasm32)
-cargo run --release --bin qme -- build examples/sieve_of_eratosthenes.qme --backend cranelift --opt-level speed -o target/sieve
-cargo run --release --bin qme -- build examples/blood_json_parser.qme --backend rust -o target/json_parser
-cargo run --release --bin qme -- build examples/sieve_of_eratosthenes.qme --target wasm32 --no-std -o target/sieve.wasm
-
-# 3. Typecheck, mode-check, SMT-verify, and inspect Rust-style caret diagnostics
-cargo run --release --bin qme -- check examples/async_channel_l3.qme
-
-# 4. Run the full 76-program example + adversarial soundness suite (37 runnable + 39 must-fail)
-cargo run --release --bin qme -- test
+cargo build --release --bin qme
 ```
 
-Full Three-Gate verification via `qme-harness`:
+*(Optionally put it on your `PATH` with `cargo install --path crates/qme-harness --bin qme`, or invoke `./target/release/qme` directly.)*
+
+### 2. Check, Run, and Compile `hello_world.qme`
+
+```bash
+# Typecheck, mode-check, and verify SMT obligations (shows Rust-style caret diagnostics on error)
+./target/release/qme check examples/hello_world.qme
+
+# Run directly (fail-closed check + execute)
+./target/release/qme run examples/hello_world.qme
+
+# Compile to a standalone native binary and execute it
+./target/release/qme build examples/hello_world.qme -o target/hello
+./target/hello
+```
+
+### 3. Choose a Backend (`eval`, `cranelift`, `rust`, or `wasm32 --no-std`)
+
+| Backend / Target | Command | Best For |
+|---|---|---|
+| **Evaluator (default)** | `./target/release/qme run examples/hello_world.qme` | Instant check + execute for any `.qme` script |
+| **Cranelift x86-64 ELF** | `./target/release/qme build examples/sieve_of_eratosthenes.qme --backend cranelift --opt-level speed -o target/sieve` | Fast native compile+link (`~25–49 ms`, `13.2 KB` ELF, zero `rustc` middleman) |
+| **Rust `-O3` Native** | `./target/release/qme build examples/blood_json_parser.qme --backend rust -o target/json_parser` | Peak `-O3` speed (`0.91×–1.03×` safe Rust) + full ADT/effect/I/O support |
+| **Wasm32 `#![no_std]`** | `./target/release/qme build examples/sieve_of_eratosthenes.qme --target wasm32 --no-std -o target/sieve.wasm` | Tiny standalone `.wasm` (`1.93×` smaller than Rust `std`, up to `7.67×` per workload) |
+
+---
+
+## Running the Example Scripts
+
+All 37 runnable programs live in [`examples/`](examples/) and 39 must-fail soundness tests live in [`examples/adversarial/`](examples/adversarial/). Use `--entry <fn_name>` to invoke a specific function in a multi-function script:
+
+```bash
+# Run the entire 76-program corpus (37 runnable + 39 adversarial must-fail)
+./target/release/qme test
+
+# Functional & lazy pipelines (1B-element lazy range |> filter |> map |> take |> sum -> 1140)
+./target/release/qme run examples/functional_lazy_demo.qme --entry huge_range_lazy_take_demo
+
+# Parametric generics + pipes + expression-bodied helpers -> (117, true)
+./target/release/qme run examples/generic_collections.qme
+
+# User-defined stateful lexical effect handlers (LinearOneShot, direct == cap-passed) -> (876444385, 876444385)
+./target/release/qme run examples/effect_handler_bench.qme
+
+# Perceus in-place Sieve of Eratosthenes compiled directly to native x86-64 ELF via Cranelift -> 8
+./target/release/qme run examples/sieve_of_eratosthenes.qme --backend cranelift --entry demo_sieve_20
+
+# 4-layer colorless-async bounded FIFO channel (L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3, 51 SMT VCs) -> (true, true, true)
+./target/release/qme check examples/async_channel_l3.qme
+./target/release/qme run examples/async_channel_l3.qme --entry demo_async_channel_l3
+
+# Constant-time cryptography (Curve25519 3 radices -> (true, true, true); FIPS-197 AES-256 -> (true, true))
+./target/release/qme run examples/fe25519_mul.qme --entry demo_multiarch_fe25519
+./target/release/qme run examples/aes256_consttime.qme --entry demo_aes256_nist_fips197
+
+# Blood-class streaming JSON parser -> 2324
+./target/release/qme run examples/blood_json_parser.qme
+
+# See a static soundness rejection with Rust-style caret diagnostics (secret branch timing leak)
+./target/release/qme check examples/adversarial/22_secret_branch_leak.qme
+```
+
+Full Three-Gate verification & benchmark harnesses via `qme-harness`:
 
 ```bash
 cargo test --workspace                                # 295 unit, integration, and doc tests across 7 crates
@@ -224,7 +179,159 @@ fn commit_checked(
 }
 ```
 
-Explore all 37 runnable programs in [`examples/`](examples/) (`async_channel_l3.qme`, `functional_lazy_demo.qme`, `user_handlers_demo.qme`, `fe25519_mul.qme`, `aes256_consttime.qme`, `blood_json_parser.qme`, `blood_bgrep.qme`, `generic_collections.qme`, `async_lock.qme`, `tx_retry_defer.qme`) and 39 static soundness exploit rejections in [`examples/adversarial/`](examples/adversarial/).
+---
+
+## Core Design Goals: Expressive High-Performance Code
+
+QME is built around two practical goals that mainstream systems languages rarely achieve simultaneously: **making high-performance systems code dramatically more expressive without sacrificing native speed**, and **separating mathematical algorithms from target-specific representation and optimization**.
+
+### Colorless Async Without Losing Performance
+
+- **No `async`/`await` Function Coloring:** Cooperative scheduling (`Yield : LinearOneShot`) and structured cancellation (`Cancel : AbortiveOneShot`) are ordinary lexical effect capabilities (`Cap<Yield>`, `Cap<Cancel>`). Higher-order functions, streams, and libraries stay completely effect-polymorphic — no duplicated sync/async APIs and no `Pin<Box<dyn Future>>` state-machine boilerplate.
+- **Native Rust Speed (`1.24–1.29 ns/resume`):** Because `LinearOneShot` handlers are lexically scoped and one-shot, QME compiles them directly to zero-heap monomorphized calls (`0.97×–1.01×` vs. hand-written Rust, `50/50` x86-64 instructions) rather than heap-allocated continuations.
+- **Expressive Functional Code at Loop Speed (`0.995×`):** Pipes (`|>`), zero-copy `local` closures (`|x|`), FBIP struct updates (`{ ..s, field: v }`), and explicit `1 once Lazy<T>` / fused lazy streams let you write concise, declarative systems code that lowers to tight `-O3` loops (`0.91×–1.03×` safe Rust).
+- **Zero-Leak Cancellation by Construction:** Control-Flow Linearity ($F^\circ_{\text{eff}}$) statically rejects any `1 once unique` lock guard, channel endpoint, or DMA buffer live across an abortive `perform c.abort()` unless protected by verified lexical `defer`.
+
+### Radix & Representation Polymorphism: Keeping Math Separate from Hardware
+
+Cryptographic and numerical kernels are usually rewritten from scratch for every architecture (`x86-64` 64-bit limbs, `wasm32`/ARM32 32-bit limbs, AVX-512 IFMA 52-bit/42-bit lanes, RISC-V RVV vectors) — tangling core field arithmetic with bit-packing hacks and making audits brittle.
+
+QME separates **mathematical specification** from **hardware representation and optimization** using `comptime` descriptor polymorphism + Verified Semantic Zoom:
+
+- **One Algorithm, Multiple Hardware Backends ([`examples/fe25519_mul.qme`](examples/fe25519_mul.qme)):** A single radix-polymorphic $\mathbb{F}_{2^{255}-19}$ multiplication kernel is parameterized at `comptime` by a `RadixSpec` descriptor and compiled cleanly across three target limb layouts — **`5×51`** (`x86-64`/`ARM64` `u64×u64→u128`), **`10×25.5`** (`32-bit`/`wasm32` no-`u128` ALU), and **`6×42`** (`AVX-512` / `RISC-V RVV` SIMD lanes) — achieving **`0.973×`** vs. safe Rust `-O3` while matching `curve25519-dalek` under differential fuzzing.
+- **Beyond Elliptic Curves:** The same separation scales across QME's algorithm suite — constant-time bitsliced AES-256 ([`examples/aes256_consttime.qme`](examples/aes256_consttime.qme)), reduction-polymorphic Kyber/ML-KEM NTT ([`examples/ntt_kyber.qme`](examples/ntt_kyber.qme)), tile/layout-polymorphic GEMM ([`examples/gemm_tiled.qme`](examples/gemm_tiled.qme)), semiring-polymorphic GraphBLAS SpMV ([`examples/graph_semiring.qme`](examples/graph_semiring.qme)), and layout-polymorphic boxless search trees ([`examples/tree_layout_poly.qme`](examples/tree_layout_poly.qme)) — each tied to a concise pure mathematical `spec` via a checked `zoom` edge.
+
+---
+
+## The 3-Axis Mode Lattice (Uniqueness × Linearity × Locality)
+
+Instead of Rust's `'a` lifetime parameters or a tracing GC, QME tracks memory safety, resource release, and stack allocation via an orthogonal **3-axis OxCaml mode cube** ($\mathcal{M} = \{\text{unique} \sqsubseteq \text{aliased}\} \times \{\text{many} \sqsubseteq \text{once}\} \times \{\text{global} \sqsubseteq \text{local}\}$). Submoding always moves from **stronger (more guarantees)** to **weaker (more restricted)**:
+
+![QME 3-Axis Mode Lattice Cube](docs/assets/qme_mode_cube.svg)
+
+### The Three Orthogonal Axes
+
+| Axis | Question Answered | Submoding (`strong ⊑ weak`) | What It Unlocks | Static Violation Caught |
+|---|---|---|---|---|
+| **1. Past Aliasing** | *"Has anyone else ever seen this value?"* | `unique ⊑ aliased` | Static Perceus in-place reuse (`buf[i] = v`, `Struct { ..s, x }`) with zero runtime refcounts | `E-Mode-AliasedMutation`, `E-Mode-UniqueAlias` |
+| **2. Future Multiplicity** | *"How many times may this be used?"* | `many ⊑ once` | Linear handles, `1 once Lazy<T>`, and *Entente Cordiale* with algebraic effects (`defer` on abort, blocked across `Multishot`) | `E-Mode-Capture`, `E-CFL-Violation`, `E-QTT-Linearity` |
+| **3. Region Locality** | *"May this escape its lexical scope?"* | `global ⊑ local` | Zero-copy stack closures (`\|x\| expr`) and arena borrows with zero `'a` lifetime annotations | `E-Local-Escape`, `E-Mode-BorrowFrozen` |
+
+### Common Mode Combinations in Real QME Code
+
+| Mode Corner | QME Type Example | Meaning |
+|---|---|---|
+| `unique · many · global` ($\bot$) | `unique Array<Bool, n>`, `unique ChannelL0` | Owned, unaliased value that can be mutated in place across loops and returned freely. |
+| `1 once unique · global` | `1 once unique Sender`, `1 once unique LockGuard<Int>` | Exclusive linear handle: in-place mutable AND guaranteed to be consumed/closed exactly once (even on abort via `defer`). |
+| `aliased · many · local` | `local Borrow<Bytes>`, `\|x\| x + offset` | Zero-copy stack borrow or closure: shared read-only, callable many times, statically forbidden from escaping its frame. |
+| `aliased · once · local` ($\top$) | One-shot borrowed reader / callback | Most restricted corner: shared, at-most-once use, stack-bound. |
+
+---
+
+## System & Compiler Pipeline
+
+![QME Architecture Overview](docs/assets/qme_architecture.svg)
+
+QME elaborates `.qme` source programs into its frozen kernel calculus (**Core-QME**, [`specs/core_qme_calculus.md`](specs/core_qme_calculus.md)) through an incremental Salsa database and proof-carrying Tier-1 SMT checker, then **erases Grade-0 `Obs_0` probes to `()` before codegen** — splitting cleanly into zero-overhead native/Wasm runtimes and phase-isolated visualization/IDE projections:
+
+```mermaid
+flowchart LR
+  SRC["Source (.qme)<br/>Exec + Prop_0 + Obs_0"]:::src
+
+  subgraph FE["Incremental Frontend & Proof-Carrying SMT"]
+    direction TB
+    SALSA["qme-salsa (salsa 0.29)<br/>1M LOC in 16.2–18.5 ms · 0 downstream<br/>2-tier SHA-256 signature/body cutoff"]:::core
+    CORE["qme-core (Core-QME Kernel)<br/>QTT × OxCaml Modes × Effects (F°_eff)<br/>secret CT · CBPV Fire Triangle · Zoom"]:::core
+    SMT["qme-smt (Tier-1 QF_LIA)<br/>oxiz 0.3.4 (outside TCB) → Farkas/LRAT<br/>fail-closed Rust proof kernel"]:::smt
+    SALSA --> CORE
+    CORE <-->|"VCs / certs"| SMT
+  end
+
+  ERASE{{"Grade-0 Erasure<br/>obs → () · comptime fold<br/>0 B runtime overhead"}}:::erase
+
+  subgraph RT["Runtime Backends (Exec Only · 0 B obs)"]
+    direction TB
+    RUST["--backend rust (-O3)<br/>0.91–1.02× compute vs Rust<br/>1.24–1.29 ns/resume effects"]:::runtime
+    CLIFT["--backend cranelift (x86-64 ELF)<br/>25–49 ms compile+link<br/>13.2 KB binary · 0 leaks"]:::runtime
+    WASM["--target wasm32 (--no-std, ADR-028)<br/>20,567 B raw / 8,171 B gz (cdylib)<br/>1.93× smaller than Rust std · 0.978× no_std"]:::runtime
+  end
+
+  subgraph OBS["Grade-0 Obs_0 Projections (Erased Before Codegen)"]
+    direction TB
+    VIZ["qme-viz (Zero-JS Rust)<br/>Deterministic SVG/HTML snapshots"]:::obs
+    LSP["qme lsp (JSON-RPC 2.0)<br/>Salsa diagnostics · hover · tokens"]:::obs
+    WEB["qme-web (Leptos 0.8 + WebMCP)<br/>Client-side Wasm playground & Zoom"]:::obs
+  end
+
+  SRC --> SALSA
+  CORE -->|"Checked Core-QME IR"| ERASE
+  ERASE --> RUST
+  ERASE --> CLIFT
+  ERASE --> WASM
+  CORE -.->|"InfoTree (Obs_0)"| VIZ
+  SALSA -.->|"Incremental queries"| LSP
+  CORE -.->|"Browser Wasm"| WEB
+
+  classDef src fill:#1e293b,stroke:#94a3b8,stroke-width:2px,color:#f8fafc
+  classDef core fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
+  classDef smt fill:#451a03,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
+  classDef erase fill:#312e81,stroke:#c084fc,stroke-width:2.5px,color:#faf5ff
+  classDef runtime fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#ecfdf5
+  classDef obs fill:#083344,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
+
+  style FE fill:transparent,stroke:#818cf8,stroke-width:1.5px,stroke-dasharray: 5 4
+  style RT fill:transparent,stroke:#34d399,stroke-width:1.5px,stroke-dasharray: 5 4
+  style OBS fill:transparent,stroke:#22d3ee,stroke-width:1.5px,stroke-dasharray: 5 4
+```
+
+---
+
+## Core-QME Calculus: Four Orthogonal Safety Axes
+
+Inside the mechanized **Core-QME** kernel, the 3-axis Mode Lattice composes with three additional orthogonal axes — QTT grades, modal lexical effects, and the CBPV Fire Triangle:
+
+```mermaid
+flowchart TB
+  subgraph AXES["Four Orthogonal Core-QME Static Safety Axes"]
+    direction LR
+    QTT["1. QTT 5-Point Semiring<br/>{0, 1, Aff, Rel, ω} (Atkey/McBride)<br/>1 + ω = Rel · 0 ≰ q (q ≥ 1)"]:::core
+    MODES["2. OxCaml 3-Axis Mode Cube<br/>unique ⊑ aliased × many ⊑ once<br/>× global ⊑ local (see cube above)"]:::core
+    EFF["3. Modal Effects & F°_eff<br/>LinearOneShot (1.24–1.29 ns/resume)<br/>AbortiveOneShot (LIFO defer)<br/>Multishot (pure branching)"]:::smt
+    CBPV["4. CBPV Fire Triangle<br/>Exec ⊑ Prop_0 ⊏ Obs_0 (Levy/Pédrot)<br/>Pure Val indices ≠ Effectful Comp<br/>+ source-level secret CT"]:::obs
+  end
+
+  subgraph LAWS["Cross-Axis Soundness Laws (Mechanized in Lean 4)"]
+    direction LR
+    G1["Zero-Leak In-Place Memory<br/>1 once unique → Perceus reuse<br/>No 'a lifetimes · No GC"]:::runtime
+    G2["Safe Colorless-Async Effects<br/>No once/unique across Multishot<br/>AbortiveOneShot forces LIFO defer"]:::runtime
+    G3["0 B Proof & Obs_0 Isolation<br/>Prop_0 indexes pure Val only<br/>Obs_0 erased to () before codegen"]:::erase
+  end
+
+  QTT -->|"Grade 1 & 0"| G1
+  MODES -->|"unique + local"| G1
+  MODES -->|"once / unique"| G2
+  EFF -->|"F°_eff check"| G2
+  QTT -->|"Grade-0 erasure"| G3
+  CBPV -->|"Exec ⊑ Prop_0 ⊏ Obs_0"| G3
+  EFF -.->|"Pure TS (ζ = ∅)"| G3
+
+  classDef core fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
+  classDef smt fill:#451a03,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
+  classDef obs fill:#083344,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
+  classDef runtime fill:#064e3b,stroke:#34d399,stroke-width:2px,color:#ecfdf5
+  classDef erase fill:#312e81,stroke:#c084fc,stroke-width:2.5px,color:#faf5ff
+
+  style AXES fill:transparent,stroke:#818cf8,stroke-width:1.5px,stroke-dasharray: 5 4
+  style LAWS fill:transparent,stroke:#34d399,stroke-width:1.5px,stroke-dasharray: 5 4
+```
+
+- **QTT 5-Point Linearity (`{0, 1, Aff, Rel, omega}`):** Exact interval semantics over $\mathbb{N}$ (`1 + omega = Rel`); Grade-`0` bindings are strictly non-promotable to runtime execution.
+- **OxCaml 3-Axis Lifetime-Free Modes:** Independently tracks past aliasing (`unique`/`aliased`), future multiplicity (`once`/`many`), and region escape (`local`/`global`), enabling static Perceus-style in-place mutation on `unique` handles without `'a` lifetime parameters or runtime reference counts.
+- **User-Defined Lexical Algebraic Effects (`1.24–1.29 ns/resume`):** Modal effects (`LinearOneShot`, `AbortiveOneShot`, `Multishot`) checked under Control-Flow Linearity ($F^\circ_{\text{eff}}$) — statically rejecting `once`/`unique` handles live across multishot resumptions and enforcing abort-only LIFO `defer` cleanup.
+- **Rust-Compatible Functional & Lazy Surface (`ADR-027`):** Pipe operator (`|>`), single-expression bodies (`fn f(x: Int) -> Int = expr;`), FBIP functional struct updates (`Point { ..p, x: 10 }`), zero-alloc `local` closures (`|x| expr`), explicit CBPV `lazy { ... }` / `force(...)`, and fused zero-allocation lazy streams (`0.995×` vs. hand-written Rust loop).
+- **Source-Level Constant-Time Checking (`secret`):** Statically rejects secret-dependent branches (`E-CT-SecretBranch`), secret-indexed memory loads (`E-CT-SecretIndex`), floating-point ops, and variable-time `/` or `%` (`E-CT-VarTimeOp`), requiring explicit `declassify_ct(...)` audit boundaries.
+- **Proof-Carrying Tier-1 SMT (`qme-smt`):** Pure-Rust `oxiz 0.3.4` isolated behind a small, fail-closed Rust Farkas/LRAT proof-checker kernel. Unverified `Unsat` verdicts fail closed to `E-SMT-Unproved`.
+- **Grade-0 Observational Isolation (`obs`):** Universe ordering $\text{Exec} \sqsubseteq \text{Prop}_0 \sqsubset \text{Obs}_0$ guarantees `obs { #probe(...); }` blocks cannot influence execution or proofs and erase with provably **`0 B`** native `.text`, Cranelift `.o`, and `wasm32` overhead.
 
 ---
 
@@ -329,6 +436,23 @@ flowchart TB
   style EMP fill:transparent,stroke:#fbbf24,stroke-width:1.5px,stroke-dasharray: 5 4
   style TCB fill:transparent,stroke:#fb7185,stroke-width:2px,stroke-dasharray: 6 3
 ```
+
+---
+
+## Languages & Systems That Shaped QME
+
+QME synthesizes proven ideas from modern systems languages, proof assistants, and functional research languages — while deliberately departing where formal verification or zero-overhead effects demand a tighter core:
+
+| Language / System | What QME Learned From It | How QME Extends or Diverges |
+|---|---|---|
+| **OxCaml (Jane Street)** | The 3-axis orthogonal mode lattice (`unique`/`aliased`, `once`/`many`, `local`/`global`) for stack allocation and ownership without `'a` lifetime annotations. | Composes OxCaml modes directly with QTT grades, modal lexical effect handlers ($F^\circ_{\text{eff}}$), and Asymmetric Mode Collapse under Semantic Zoom. |
+| **Koka** | Lexical algebraic effects and **Perceus / FBIP** (*Functional-But-In-Place*) in-place memory reuse (`Struct { ..s, x: v }`, `buf[i] = v`). | Discharges `unique` reuse **statically at compile time** with zero runtime reference-count headers/branches; compiles `LinearOneShot` handlers to `1.24–1.29 ns/resume`. |
+| **Mojo (Modular) & Zig** | **`comptime` parameter/descriptor specialization** to separate portable math from hardware-specific SIMD, vector, and memory layouts (`5×51`, `10×25.5`, `6×42` limbs; tiled GEMM; layout-polymorphic trees). | Instead of relying on MLIR dialect lowering without formal proofs, QME pairs `comptime` specialization with a Lean 4–mechanized kernel, proof-carrying SMT (`oxiz` + Farkas/LRAT), and checked `zoom` edges linking every hardware layout back to its pure mathematical `spec`. |
+| **Idris 2** | **Quantitative Type Theory (QTT)** for exact usage tracking and provable `0 B` erasure of compile-time/proof terms. | Uses a 5-point interval semiring `{0, 1, Aff, Rel, omega}` plus a third phase (`Obs_0`) so live debugging/visualization probes also erase to `0 B`. |
+| **Rust & `rust-analyzer`** | Expression-oriented systems ergonomics (`match`, `|x|` closures, `struct`/`enum`), `#![forbid(unsafe_code)]` engineering culture, and **Salsa** incremental compilation. | Replaces `'a` lifetime annotations with 3-axis `local`/`unique` modes and replaces `async`/`await` coloring with lexical `Yield`/`Cancel` effects. |
+| **Lean 4, Verus & F\*** | Proof-carrying verification (`proof { assert ...; }`), Grade-0 `InfoTree` inspection, and independent small-kernel proof checking. | Isolates `oxiz` SMT behind a private-field Rust `ProofCert` kernel and validates all 71 Lean 4 metatheory/zoom theorems via `con-ron` + SHA-256-pinned `doppio`. |
+| **Blood & Effekt** | Capability-passing lexical effects (`provide`/`perform`) and real-world systems benchmarks (`blood-benchmarks` JSON parser, `bgrep`, CLBG kernels). | Adds Control-Flow Linearity ($F^\circ_{\text{eff}}$) with abort-only LIFO `defer` for linear handles and Verified Semantic Zoom compression (`29.38×`). |
+| **F# & Elixir** | Clean left-associative pipelines (`|>`) and expression-bodied helpers (`fn f(x) = expr;`). | Fuses `range |> filter |> map |> take |> fold/sum` into zero-allocation `-O3` loops (`0.995×` hand-written Rust) with explicit CBPV `1 once Lazy<T>` / `many Lazy<T>` thunks. |
 
 ---
 
