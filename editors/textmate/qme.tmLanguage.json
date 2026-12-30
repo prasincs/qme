@@ -1,0 +1,234 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Core-QME",
+  "scopeName": "source.qme",
+  "fileTypes": ["qme"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#macros" },
+    { "include": "#qtt_grades" },
+    { "include": "#numbers" },
+    { "include": "#oxcaml_modes" },
+    { "include": "#secret_modifier" },
+    { "include": "#effects_keywords" },
+    { "include": "#lazy_keywords" },
+    { "include": "#verification_keywords" },
+    { "include": "#declarations_and_control" },
+    { "include": "#booleans" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#function_calls" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.qme",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.line.semicolon.qme",
+          "match": ";\\s*expect-error:.*$"
+        },
+        {
+          "include": "#block_comment"
+        }
+      ]
+    },
+    "block_comment": {
+      "name": "comment.block.qme",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block_comment" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.qme",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.qme",
+          "match": "\\\\[ntr\"\\\\0]"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "name": "entity.name.function.macro.qme",
+          "match": "#(?:probe|diagram|view|[A-Za-z_][A-Za-z0-9_]*)"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.qme",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.qme",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?\\b"
+        },
+        {
+          "name": "constant.numeric.float.scientific.qme",
+          "match": "\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.qme",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "qtt_grades": {
+      "patterns": [
+        {
+          "name": "storage.modifier.grade.qme",
+          "match": "\\b(?:Aff|Rel|omega)\\b"
+        },
+        {
+          "match": "(:\\s*)(0|1)\\b(?=\\s+(?:unique|aliased|once|many|local|global|secret|[A-Z]))",
+          "captures": {
+            "2": { "name": "storage.modifier.grade.qme" }
+          }
+        }
+      ]
+    },
+    "oxcaml_modes": {
+      "patterns": [
+        {
+          "name": "storage.modifier.mode.qme",
+          "match": "\\b(?:unique|aliased|once|many|local|global|pure)\\b"
+        }
+      ]
+    },
+    "secret_modifier": {
+      "patterns": [
+        {
+          "name": "storage.modifier.secret.qme",
+          "match": "\\bsecret\\b"
+        }
+      ]
+    },
+    "effects_keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.effect.qme",
+          "match": "\\b(?:effect|op|provide|with|perform|defer|resume|region|context_local)\\b"
+        },
+        {
+          "name": "support.type.cfl.qme",
+          "match": "\\b(?:LinearOneShot|AbortiveOneShot|Multishot)\\b"
+        }
+      ]
+    },
+    "lazy_keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.lazy.qme",
+          "match": "\\b(?:lazy|thunk|force)\\b"
+        },
+        {
+          "name": "keyword.operator.pipe.qme",
+          "match": "\\|>"
+        }
+      ]
+    },
+    "verification_keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.verification.qme",
+          "match": "\\b(?:spec|predicate|invariant|ensures|proof|decreases|assert|defeq|forall|exists|zoom|zoom_chain|proven|claim|witness|collapse|preserve|mode|via|edges|allow_ts_lift|sequential_bounded|obs)\\b"
+        },
+        {
+          "name": "constant.language.badge.qme",
+          "match": "\\b(?:TI|TS|LIVE)\\b"
+        }
+      ]
+    },
+    "declarations_and_control": {
+      "patterns": [
+        {
+          "name": "storage.type.declaration.qme",
+          "match": "\\b(?:fn|comptime|extern|struct|enum|let|mut)\\b"
+        },
+        {
+          "name": "keyword.control.qme",
+          "match": "\\b(?:if|else|for|in|while|loop|break|continue|return|match|where)\\b"
+        }
+      ]
+    },
+    "booleans": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.qme",
+          "match": "\\b(?:true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.qme",
+          "match": "\\b(?:Int|Nat|Float|U8|U32|U64|I64|Usize|Bool|String|Unit|Array|Cap|Lazy|Stream|View|Seq|Vec|Option|Result|IO)\\b"
+        },
+        {
+          "name": "entity.name.type.qme",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.qme",
+          "match": "\\b(?:declassify_ct|print_int|print_str|print_float|read_file|write_file|old|range|filter|map|take|fold|sum)\\b"
+        }
+      ]
+    },
+    "function_calls": {
+      "patterns": [
+        {
+          "name": "entity.name.function.qme",
+          "match": "\\b[a-z_][A-Za-z0-9_']*(?=\\s*\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.range.qme",
+          "match": "\\.\\.=|\\.\\."
+        },
+        {
+          "name": "keyword.operator.arrow.qme",
+          "match": "->|=>|:="
+        },
+        {
+          "name": "keyword.operator.comparison.qme",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.qme",
+          "match": "&&|\\|\\|"
+        },
+        {
+          "name": "keyword.operator.bitwise.qme",
+          "match": "<<|>>|[&|^!]"
+        },
+        {
+          "name": "keyword.operator.arithmetic.qme",
+          "match": "[+\\-*/%=<>]"
+        },
+        {
+          "name": "keyword.operator.path.qme",
+          "match": "::"
+        }
+      ]
+    }
+  }
+}

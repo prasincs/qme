@@ -1,0 +1,32 @@
+[package]
+name = "qme-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+default-run = "qme-web"
+description = "100% Pure-Rust Leptos 0.8 CSR Wasm web site, interactive .qme Playground, and live .qme-to-.wasm Runner for Core-QME."
+
+[[bin]]
+name = "qme-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "build_showcase_wasm"
+path = "src/bin/build_showcase_wasm.rs"
+
+[dependencies]
+qme-core.workspace = true
+qme-smt.workspace = true
+qme-viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+leptos.workspace = true
+leptos_router.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+js-sys.workspace = true
+console_error_panic_hook.workspace = true

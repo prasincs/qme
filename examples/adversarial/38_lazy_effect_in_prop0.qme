@@ -1,0 +1,22 @@
+// expect-error: E-FireTriangle
+// expect-error: E-Obs0-Isolation
+// Adversarial 38 (Wave 5): Effectful `lazy { ... }` is classified `TermKind::EffectfulComp`
+// and rejected in `Prop_0` (`spec` predicates, `proof { defeq(...) }`) and `Obs_0` (`obs { #probe(...) }`).
+
+effect Choice : Multishot {
+  op flip() -> Bool
+}
+
+spec BadLazySpec {
+  predicate leaks(p: String) := lazy { write_file(p, p) };
+}
+
+fn bad_lazy_fire_triangle(ch: Cap<Choice>, p: String) -> () ! (Choice + IO) {
+  proof {
+    defeq(lazy { perform ch.flip() }, lazy { true });
+  }
+  obs {
+    #probe(lazy { print_int(1) });
+  }
+  return ();
+}

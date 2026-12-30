@@ -1,0 +1,115 @@
+// Core-QME Wave 5 Demo: Rust-Compatible Functional & Lazy Surface
+// Showcases:
+// 1. Expression-bodied functions (`fn name(...) -> Ret = expr;`)
+// 2. Left-associative pipe operator (`|>`)
+// 3. Functional FBIP struct update (`StructName { ..base, field: val }`)
+// 4. Rust-syntax local closures (`|x: Int| expr`, `|x, y| { ... }`, `|| expr`)
+// 5. Explicit CBPV `lazy { ... }` & `force(t)`:
+//    - `1 once Lazy<T>` / `Aff once Lazy<T>` (zero-box single-force, dead-branch 0 executions)
+//    - `many Lazy<T>` (stack-allocated memoization, body runs at most once)
+// 6. Fused zero-allocation lazy streams (`range`, `filter`, `map`, `take`, `fold`, `sum`)
+
+struct ChannelState {
+  cap: Int,
+  len: Int,
+  tx_closed: Bool,
+}
+
+fn square(x: Int) -> Int = x * x;
+
+fn double(x: Int) -> Int = x * 2;
+
+fn add(x: Int, y: Int) -> Int = x + y;
+
+fn is_even(x: Int) -> Bool = x % 2 == 0;
+
+fn pipe_arith_demo(x: Int) -> Int =
+  x + 1 |> double |> add(3) |> square;
+
+fn fbip_struct_update_demo(cap: Int, init_len: Int) -> (Int, Int, Bool) {
+  let ch: unique ChannelState = ChannelState { cap: cap, len: init_len, tx_closed: false };
+  let ch2: unique ChannelState = ChannelState { ..ch, len: init_len + 1 };
+  let ch3: unique ChannelState = ChannelState { ..ch2, tx_closed: true };
+  obs { #probe(ch3.cap, ch3.len, ch3.tx_closed); }
+  return (ch3.cap, ch3.len, ch3.tx_closed);
+}
+
+fn closure_demo(base: Int) -> Int {
+  let offset: Int = base * 2;
+  let affine = |x: Int| x * 3 + offset;
+  let combine = |a: Int, b: Int| {
+    let s: Int = a + b;
+    s * 2
+  };
+  let zero_arg = || offset + 7;
+  let v1: Int = 5 |> affine;
+  let v2: Int = combine(v1, zero_arg());
+  return v2;
+}
+
+// Verifies `once Lazy<T>` dead-branch (0 executions) vs live-branch (1 execution)
+// and `many Lazy<T>` memoization (body executes once across 3 `force` calls).
+fn lazy_semantics_demo(take_live: Bool, seed: Int) -> (Int, Int, Int, Int, Int) {
+  let mut once_runs: Int = 0;
+  let mut dead_runs: Int = 0;
+  let mut memo_runs: Int = 0;
+
+  let dead_thunk: Aff once Lazy<Int> = lazy {
+    dead_runs = dead_runs + 1;
+    9999
+  };
+  let live_thunk: Aff once Lazy<Int> = lazy {
+    once_runs = once_runs + 1;
+    seed * 10 + 7
+  };
+
+  let mut chosen: Int = 0;
+  if take_live {
+    chosen = force(live_thunk);
+  } else {
+    chosen = force(dead_thunk);
+  }
+
+  let exact_once: 1 once Lazy<Int> = lazy {
+    once_runs = once_runs + 1;
+    chosen + 1
+  };
+  let exact_val: Int = exact_once |> force;
+
+  let memo: many Lazy<Int> = lazy {
+    memo_runs = memo_runs + 1;
+    seed * seed + 42
+  };
+  let m1: Int = force(memo);
+  let m2: Int = force(memo);
+  let m3: Int = memo |> force;
+
+  obs { #probe(exact_val, m1, once_runs, dead_runs, memo_runs); }
+  return (exact_val, m1 + m2 + m3, once_runs, dead_runs, memo_runs);
+}
+
+fn stream_pipeline_demo(n: Int, k: Int) -> Int =
+  range(0, n)
+    |> filter(|x| x % 2 == 0)
+    |> map(|x| x * x)
+    |> take(k)
+    |> fold(0, |acc, x| acc + x);
+
+fn huge_range_lazy_take_demo() -> Int =
+  range(0, 1000000000)
+    |> filter(|x| x % 2 == 0)
+    |> map(|x| x * x)
+    |> take(10)
+    |> sum;
+
+fn named_fn_stream_demo(n: Int) -> Int =
+  range(1, n)
+    |> filter(is_even)
+    |> map(square)
+    |> sum;
+
+fn bench_fused_pipeline(n: Int) -> Int =
+  range(0, n)
+    |> filter(|x| x % 2 == 0)
+    |> map(|x| (x * 3 + 1))
+    |> fold(0, |acc, x| acc + x);

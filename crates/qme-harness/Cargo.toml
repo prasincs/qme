@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+default-run = "qme-harness"
 description = "Standalone Pure-Rust Three-Gate runner, governance validator, preflight checker, and runnable M0 demo for Core-QME."
+
+[[bin]]
+name = "qme-harness"
+path = "src/main.rs"
+
+[[bin]]
+name = "qme"
+path = "src/bin/qme.rs"
 
 [dependencies]
 agent-client-protocol = { version = "5.10.0", default-features = false }

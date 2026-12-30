@@ -543,7 +543,10 @@ fn collect_calls_and_provides_expr(
                 collect_calls_and_provides_expr(a, calls, provides);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_calls_and_provides_expr(b, calls, provides);
+            }
             for (_, v) in fields {
                 collect_calls_and_provides_expr(v, calls, provides);
             }
@@ -576,6 +579,7 @@ fn collect_calls_and_provides_expr(
         }
         Expr::Closure { body, .. }
         | Expr::Thunk { body, .. }
+        | Expr::Lazy { body, .. }
         | Expr::Forall { body, .. }
         | Expr::Exists { body, .. } => {
             collect_calls_and_provides_expr(body, calls, provides);
@@ -1337,6 +1341,7 @@ fn collect_type_expr_refs(ty: &TypeExpr, out: &mut BTreeSet<String>) {
                 out.insert(eff.clone());
             }
         }
+        TypeKind::Lazy(inner) => collect_type_expr_refs(inner, out),
         _ => {}
     }
 }

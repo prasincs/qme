@@ -282,7 +282,10 @@ impl DebugZoomCollector {
                     self.walk_expr(a);
                 }
             }
-            Expr::StructLit { fields, .. } => {
+            Expr::StructLit { fields, base, .. } => {
+                if let Some(b) = base {
+                    self.walk_expr(b);
+                }
                 for (_, v) in fields {
                     self.walk_expr(v);
                 }
@@ -337,6 +340,7 @@ impl DebugZoomCollector {
             }
             Expr::Closure { body, .. }
             | Expr::Thunk { body, .. }
+            | Expr::Lazy { body, .. }
             | Expr::Forall { body, .. }
             | Expr::Exists { body, .. } => {
                 self.walk_expr(body);

@@ -407,7 +407,18 @@ impl Parser {
             TypeExpr::unit()
         };
         let effects = self.parse_optional_effect_row()?;
-        let body = self.parse_block()?;
+        let body = if self.eat(&TokenKind::Eq) {
+            let expr = self.parse_expr()?;
+            let e_span = expr.span();
+            self.eat(&TokenKind::Semi);
+            Block {
+                stmts: Vec::new(),
+                tail_expr: Some(Box::new(expr)),
+                span: e_span,
+            }
+        } else {
+            self.parse_block()?
+        };
         Ok(FnDecl {
             is_comptime,
             name,
@@ -1006,6 +1017,12 @@ impl Parser {
                 self.expect(TokenKind::Gt)?;
                 TypeKind::Cap(eff_name)
             }
+            "Lazy" => {
+                self.expect(TokenKind::Lt)?;
+                let inner = Box::new(self.parse_type()?);
+                self.expect(TokenKind::Gt)?;
+                TypeKind::Lazy(inner)
+            }
             _ => {
                 let mut type_args = Vec::new();
                 let mut value_indices = Vec::new();
@@ -1047,7 +1064,7 @@ impl Parser {
             TokenKind::Ident(s) => {
                 if matches!(
                     s.as_str(),
-                    "perform" | "thunk" | "true" | "false" | "region" | "provide"
+                    "perform" | "thunk" | "lazy" | "true" | "false" | "region" | "provide"
                 ) {
                     return true;
                 }
@@ -1432,7 +1449,7 @@ impl Parser {
     }
 
     fn parse_implies(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_or()?;
+        let mut lhs = self.parse_pipe()?;
         while self.eat(&TokenKind::FatArrow) {
             let span = lhs.span();
             let rhs = self.parse_implies()?;
@@ -1441,6 +1458,39 @@ impl Parser {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    /// Left-associative pipe operator `|>`:
+    /// `a |> f` lowers to `f(a)`, `a |> f(b, c)` lowers to `f(a, b, c)`.
+    /// Lower precedence than arithmetic/comparison/logical ops so `x + 1 |> double |> add(3)` works cleanly.
+    fn parse_pipe(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_or()?;
+        while self.eat(&TokenKind::PipeGt) {
+            let span = lhs.span();
+            let rhs = self.parse_or()?;
+            lhs = match rhs {
+                Expr::Var(callee, _) => Expr::Call {
+                    callee,
+                    args: vec![lhs],
+                    span,
+                },
+                Expr::Call {
+                    callee, mut args, ..
+                } => {
+                    args.insert(0, lhs);
+                    Expr::Call { callee, args, span }
+                }
+                other => {
+                    return Err(ParseError {
+                        message: format!(
+                            "right-hand side of `|>` must be a function name or call, found `{other}`"
+                        ),
+                        span: other.span(),
+                    });
+                }
             };
         }
         Ok(lhs)
@@ -1827,6 +1877,79 @@ impl Parser {
             return Ok(Expr::Thunk { body, span });
         }
 
+        // Explicit CBPV lazy thunk: `lazy { ... }` (or `lazy(expr)`)
+        if self.is_kw("lazy")
+            && matches!(self.peek_n(1).kind, TokenKind::LBrace | TokenKind::LParen)
+        {
+            self.bump();
+            let body = if matches!(self.peek().kind, TokenKind::LBrace) {
+                Box::new(Expr::Block(self.parse_block()?))
+            } else {
+                self.expect(TokenKind::LParen)?;
+                let prev_no_struct = self.no_struct_literal;
+                self.no_struct_literal = false;
+                let inner = Box::new(self.parse_expr()?);
+                self.no_struct_literal = prev_no_struct;
+                self.expect(TokenKind::RParen)?;
+                inner
+            };
+            return Ok(Expr::Lazy { body, span });
+        }
+
+        // Rust-syntax zero-arg local closure `|| body` (in expression-start position, never logical OR)
+        if self.eat(&TokenKind::OrOr) {
+            let body = Box::new(self.parse_expr()?);
+            return Ok(Expr::Closure {
+                mode: Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local),
+                params: Vec::new(),
+                body,
+                span,
+            });
+        }
+
+        // Rust-syntax local closure `|x: Int, y| body`
+        if self.eat(&TokenKind::Pipe) {
+            let mut params = Vec::new();
+            while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
+                let p_span = self.span();
+                let _is_mut = self.eat_kw("mut");
+                let (prefix_grade, prefix_mode, prefix_secret) = self.try_parse_qualifiers(true);
+                let (pname, _) = self.expect_ident()?;
+                let ty = if self.eat(&TokenKind::Colon) {
+                    self.parse_type()?
+                } else {
+                    TypeExpr::infer()
+                };
+                let grade = prefix_grade.unwrap_or(ty.grade);
+                let mode = combine_mode_override(prefix_mode, ty.mode);
+                let is_secret = prefix_secret || ty.is_secret;
+                params.push(Param {
+                    name: pname,
+                    grade,
+                    mode,
+                    is_secret,
+                    ty: TypeExpr {
+                        grade,
+                        mode,
+                        is_secret,
+                        kind: ty.kind,
+                    },
+                    span: p_span,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(TokenKind::Pipe)?;
+            let body = Box::new(self.parse_expr()?);
+            return Ok(Expr::Closure {
+                mode: Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local),
+                params,
+                body,
+                span,
+            });
+        }
+
         // `defeq(lhs, rhs)`
         if self.eat_kw("defeq") {
             self.expect(TokenKind::LParen)?;
@@ -1948,7 +2071,7 @@ impl Parser {
                 } else if !self.no_struct_literal
                     && matches!(self.peek().kind, TokenKind::LBrace)
                     && full_name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                    && (matches!(self.peek_n(1).kind, TokenKind::RBrace)
+                    && (matches!(self.peek_n(1).kind, TokenKind::RBrace | TokenKind::DotDot)
                         || (matches!(self.peek_n(1).kind, TokenKind::Ident(_))
                             && matches!(self.peek_n(2).kind, TokenKind::Colon)))
                 {
@@ -1956,7 +2079,24 @@ impl Parser {
                     let prev_no_struct = self.no_struct_literal;
                     self.no_struct_literal = false;
                     let mut fields = Vec::new();
+                    let mut base: Option<Box<Expr>> = None;
                     while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        if self.eat(&TokenKind::DotDot) {
+                            if base.is_some() {
+                                self.no_struct_literal = prev_no_struct;
+                                return Err(ParseError {
+                                    message: format!(
+                                        "duplicate struct update base `..` in `{full_name}`"
+                                    ),
+                                    span: self.span(),
+                                });
+                            }
+                            base = Some(Box::new(self.parse_expr()?));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
                         let (fname, _) = self.expect_ident()?;
                         self.expect(TokenKind::Colon)?;
                         let fval = self.parse_expr()?;
@@ -1970,6 +2110,7 @@ impl Parser {
                     Ok(Expr::StructLit {
                         name: full_name,
                         fields,
+                        base,
                         span,
                     })
                 } else {

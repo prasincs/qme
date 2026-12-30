@@ -212,6 +212,7 @@ fn expr_has_effect_ops(expr: &Expr) -> bool {
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
         | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. }
         | Expr::Forall { body: operand, .. }
         | Expr::Exists { body: operand, .. } => expr_has_effect_ops(operand),
         Expr::Call { callee, args, .. } => {
@@ -219,7 +220,10 @@ fn expr_has_effect_ops(expr: &Expr) -> bool {
                 || args.iter().any(expr_has_effect_ops)
         }
         Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => args.iter().any(expr_has_effect_ops),
-        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_effect_ops(v)),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().is_some_and(expr_has_effect_ops)
+                || fields.iter().any(|(_, v)| expr_has_effect_ops(v))
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -305,6 +309,7 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
         | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. }
         | Expr::Forall { body: operand, .. }
         | Expr::Exists { body: operand, .. } => collect_expr_callees(operand, out),
         Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
@@ -312,7 +317,10 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_expr_callees(a, out);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_expr_callees(b, out);
+            }
             for (_, v) in fields {
                 collect_expr_callees(v, out);
             }
@@ -526,6 +534,7 @@ impl ComptimeFolder {
                 ret: Box::new(self.fold_type(ret, const_env)),
                 effects: effects.clone(),
             },
+            TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(self.fold_type(inner, const_env))),
             other => other.clone(),
         };
         TypeExpr {
@@ -872,12 +881,20 @@ impl ComptimeFolder {
                 elems.iter().map(|e| self.fold_expr(e, const_env)).collect(),
                 *span,
             ),
-            Expr::StructLit { name, fields, span } => Expr::StructLit {
+            Expr::StructLit {
+                name,
+                fields,
+                base,
+                span,
+            } => Expr::StructLit {
                 name: name.clone(),
                 fields: fields
                     .iter()
                     .map(|(k, v)| (k.clone(), self.fold_expr(v, const_env)))
                     .collect(),
+                base: base
+                    .as_ref()
+                    .map(|b| Box::new(self.fold_expr(b, const_env))),
                 span: *span,
             },
             Expr::Match {
@@ -976,6 +993,10 @@ impl ComptimeFolder {
                 body: Box::new(self.fold_expr(body, const_env)),
                 span: *span,
             },
+            Expr::Lazy { body, span } => Expr::Lazy {
+                body: Box::new(self.fold_expr(body, const_env)),
+                span: *span,
+            },
             Expr::ObsProbe { args, span } => Expr::ObsProbe {
                 args: args.iter().map(|a| self.fold_expr(a, const_env)).collect(),
                 span: *span,
@@ -1055,9 +1076,13 @@ impl ComptimeFolder {
             Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
                 elems.iter().all(|e| self.is_const_expr(e, const_env))
             }
-            Expr::StructLit { fields, .. } => fields
-                .iter()
-                .all(|(_, v)| self.is_const_expr(v, const_env)),
+            Expr::StructLit { fields, base, .. } => {
+                base.as_deref()
+                    .is_none_or(|b| self.is_const_expr(b, const_env))
+                    && fields
+                        .iter()
+                        .all(|(_, v)| self.is_const_expr(v, const_env))
+            }
             Expr::Field { base, .. } => self.is_const_expr(base, const_env),
             Expr::Index { base, index, .. } => {
                 self.is_const_expr(base, const_env) && self.is_const_expr(index, const_env)
@@ -1103,6 +1128,7 @@ pub fn eval_value_to_expr(val: &EvalValue, span: Span) -> Expr {
                 .iter()
                 .map(|(k, v)| (k.clone(), eval_value_to_expr(v, span)))
                 .collect(),
+            base: None,
             span,
         },
         EvalValue::Enum {
@@ -1121,5 +1147,6 @@ pub fn eval_value_to_expr(val: &EvalValue, span: Span) -> Expr {
                 }
             }
         }
+        EvalValue::Closure(_) | EvalValue::Lazy(_) | EvalValue::Stream(_) => Expr::Unit(span),
     }
 }

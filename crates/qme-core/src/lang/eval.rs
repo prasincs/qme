@@ -13,6 +13,44 @@ use crate::lang::ast::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
+/// Captured closure environment and body for runtime evaluation.
+#[derive(Debug, Clone)]
+pub struct EvalClosureData {
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub captured_env: BTreeMap<String, EvalValue>,
+    pub captured_cells: BTreeMap<String, usize>,
+    pub captured_caps: BTreeMap<String, usize>,
+}
+
+/// Runtime callable value (local closure or named top-level function).
+#[derive(Debug, Clone)]
+pub enum EvalCallable {
+    Closure(Box<EvalClosureData>),
+    NamedFn(String),
+}
+
+/// True lazy pull-based stream state for `range` / `filter` / `map` / `take`.
+#[derive(Debug, Clone)]
+pub enum EvalStream {
+    Range {
+        cur: i128,
+        end: i128,
+    },
+    Filter {
+        inner: Box<EvalStream>,
+        pred: Box<EvalCallable>,
+    },
+    Map {
+        inner: Box<EvalStream>,
+        func: Box<EvalCallable>,
+    },
+    Take {
+        inner: Box<EvalStream>,
+        remaining: usize,
+    },
+}
+
 /// Runtime value produced by pure evaluation of a `.qme` function.
 #[derive(Debug, Clone)]
 pub enum EvalValue {
@@ -32,6 +70,9 @@ pub enum EvalValue {
         variant: String,
         fields: Vec<EvalValue>,
     },
+    Closure(Box<EvalCallable>),
+    Lazy(usize),
+    Stream(Box<EvalStream>),
 }
 
 impl PartialEq for EvalValue {
@@ -66,6 +107,7 @@ impl PartialEq for EvalValue {
                     fields: f2,
                 },
             ) => e1 == e2 && v1 == v2 && f1 == f2,
+            (Self::Lazy(a), Self::Lazy(b)) => a == b,
             _ => false,
         }
     }
@@ -129,6 +171,9 @@ impl fmt::Display for EvalValue {
                 }
                 Ok(())
             }
+            Self::Closure(_) => write!(f, "<closure>"),
+            Self::Lazy(id) => write!(f, "<lazy#{id}>"),
+            Self::Stream(_) => write!(f, "<stream>"),
         }
     }
 }
@@ -363,12 +408,18 @@ fn erase_expr(expr: &Expr) -> Expr {
         Expr::ArrayLit(elems, span) => {
             Expr::ArrayLit(elems.iter().map(erase_expr).collect(), *span)
         }
-        Expr::StructLit { name, fields, span } => Expr::StructLit {
+        Expr::StructLit {
+            name,
+            fields,
+            base,
+            span,
+        } => Expr::StructLit {
             name: name.clone(),
             fields: fields
                 .iter()
                 .map(|(k, v)| (k.clone(), erase_expr(v)))
                 .collect(),
+            base: base.as_ref().map(|b| Box::new(erase_expr(b))),
             span: *span,
         },
         Expr::Match {
@@ -438,6 +489,10 @@ fn erase_expr(expr: &Expr) -> Expr {
             span: *span,
         },
         Expr::Thunk { body, span } => Expr::Thunk {
+            body: Box::new(erase_expr(body)),
+            span: *span,
+        },
+        Expr::Lazy { body, span } => Expr::Lazy {
             body: Box::new(erase_expr(body)),
             span: *span,
         },
@@ -719,6 +774,7 @@ pub fn eval_program_fn_with_hooks(
         cells: Vec::new(),
         active_cells: BTreeMap::new(),
         active_resumes: Vec::new(),
+        lazies: Vec::new(),
     };
 
     let mut env = BTreeMap::new();
@@ -857,6 +913,17 @@ struct EvalHandlerState {
     replay_prefix: Option<(Vec<EvalValue>, usize)>,
 }
 
+#[derive(Debug, Clone)]
+enum LazyState {
+    Unevaluated {
+        body: Expr,
+        captured_env: BTreeMap<String, EvalValue>,
+        captured_cells: BTreeMap<String, usize>,
+        captured_caps: BTreeMap<String, usize>,
+    },
+    Evaluated(EvalValue),
+}
+
 struct EvalCtx<'a> {
     fns: &'a BTreeMap<String, FnDecl>,
     effects: BTreeMap<String, EffectDecl>,
@@ -870,6 +937,7 @@ struct EvalCtx<'a> {
     cells: Vec<EvalValue>,
     active_cells: BTreeMap<String, usize>,
     active_resumes: Vec<ActiveResume>,
+    lazies: Vec<LazyState>,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -887,6 +955,7 @@ impl<'a> EvalCtx<'a> {
             cells: Vec::new(),
             active_cells: BTreeMap::new(),
             active_resumes: Vec::new(),
+            lazies: Vec::new(),
         }
     }
 
@@ -985,7 +1054,7 @@ fn default_value_for_type_in_ctx(ty: &TypeExpr, ctx: &EvalCtx<'_>, depth: usize)
                 EvalValue::Int(0)
             }
         }
-        TypeKind::Fn { .. } => EvalValue::Unit,
+        TypeKind::Fn { .. } | TypeKind::Lazy(_) | TypeKind::Infer => EvalValue::Unit,
     }
 }
 
@@ -1278,7 +1347,8 @@ fn collect_free_vars_expr_eval(
         }
         Expr::Unary { operand, .. }
         | Expr::Field { base: operand, .. }
-        | Expr::Thunk { body: operand, .. } => collect_free_vars_expr_eval(operand, bound, out),
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => collect_free_vars_expr_eval(operand, bound, out),
         Expr::Index { base, index, .. } => {
             collect_free_vars_expr_eval(base, bound, out);
             collect_free_vars_expr_eval(index, bound, out);
@@ -1298,7 +1368,10 @@ fn collect_free_vars_expr_eval(
                 collect_free_vars_expr_eval(a, bound, out);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_free_vars_expr_eval(b, bound, out);
+            }
             for (_, v) in fields {
                 collect_free_vars_expr_eval(v, bound, out);
             }
@@ -1973,8 +2046,22 @@ fn eval_expr(
                     | "vec_len"
                     | "vec_get"
                     | "vec_set"
+                    | "force"
+                    | "range"
+                    | "filter"
+                    | "map"
+                    | "take"
+                    | "fold"
+                    | "sum"
             ) {
                 return eval_extended_builtin(callee, args, env, ctx, fuel);
+            }
+            if let Some(EvalValue::Closure(callable)) = eval_env_get(callee, env, ctx) {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(eval_expr(a, env, ctx, fuel)?);
+                }
+                return eval_apply_callable(&callable, eval_args, ctx, fuel);
             }
             if let Some(target_fn) = ctx.fns.get(callee) {
                 if target_fn.params.len() != args.len() {
@@ -2147,8 +2234,24 @@ fn eval_expr(
             }
             Ok(EvalValue::Array(vals))
         }
-        Expr::StructLit { name, fields, .. } => {
-            let mut map = BTreeMap::new();
+        Expr::StructLit {
+            name, fields, base, ..
+        } => {
+            let mut map = if let Some(base_expr) = base {
+                match eval_expr(base_expr, env, ctx, fuel)? {
+                    EvalValue::Struct {
+                        name: bname,
+                        fields: bfields,
+                    } if bname == *name => bfields,
+                    other => {
+                        return Err(eval_err(format!(
+                            "struct update `{name} {{ .. }}` expected `{name}`, got {other}"
+                        )));
+                    }
+                }
+            } else {
+                BTreeMap::new()
+            };
             for (k, vexpr) in fields {
                 let v = eval_expr(vexpr, env, ctx, fuel)?;
                 map.insert(k.clone(), v);
@@ -2240,11 +2343,93 @@ fn eval_expr(
             ..
         } => eval_provide_expr(cap_name, effect_name, clauses, body, env, ctx, fuel),
         Expr::Perform { cap, op, args, .. } => eval_perform_expr(cap, op, args, env, ctx, fuel),
+        Expr::Closure { params, body, .. } => eval_closure_expr(params, body, env, ctx),
+        Expr::Lazy { body, .. } => eval_lazy_expr(body, env, ctx),
         Expr::Block(body) => eval_block(body, env, ctx, fuel),
         other => Err(eval_err(format!(
             "pure evaluator does not execute `{other}`"
         ))),
     }
+}
+
+#[inline(never)]
+fn eval_closure_expr(
+    params: &[crate::lang::ast::Param],
+    body: &Expr,
+    env: &BTreeMap<String, EvalValue>,
+    ctx: &mut EvalCtx<'_>,
+) -> Result<EvalValue, EvalErr> {
+    let mut bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+    let mut free = BTreeSet::new();
+    collect_free_vars_expr_eval(body, &bound, &mut free);
+    let mut mutated = BTreeSet::new();
+    collect_mutated_vars_expr_eval(body, &mut bound, &mut mutated);
+    let mut captured_env = BTreeMap::new();
+    let mut captured_cells = BTreeMap::new();
+    for v in free {
+        if let Some(&cid) = ctx.active_cells.get(&v) {
+            captured_cells.insert(v.clone(), cid);
+            if let Some(val) = ctx.cells.get(cid).cloned() {
+                captured_env.insert(v, val);
+            }
+        } else if let Some(val) = env.get(&v).cloned() {
+            if mutated.contains(&v) {
+                let cid = ctx.cells.len();
+                ctx.cells.push(val.clone());
+                ctx.active_cells.insert(v.clone(), cid);
+                captured_cells.insert(v.clone(), cid);
+            }
+            captured_env.insert(v, val);
+        }
+    }
+    Ok(EvalValue::Closure(Box::new(EvalCallable::Closure(
+        Box::new(EvalClosureData {
+            params: params.iter().map(|p| p.name.clone()).collect(),
+            body: body.clone(),
+            captured_env,
+            captured_cells,
+            captured_caps: ctx.cap_bindings.clone(),
+        }),
+    ))))
+}
+
+#[inline(never)]
+fn eval_lazy_expr(
+    body: &Expr,
+    env: &BTreeMap<String, EvalValue>,
+    ctx: &mut EvalCtx<'_>,
+) -> Result<EvalValue, EvalErr> {
+    let mut bound = BTreeSet::new();
+    let mut free = BTreeSet::new();
+    collect_free_vars_expr_eval(body, &bound, &mut free);
+    let mut mutated = BTreeSet::new();
+    collect_mutated_vars_expr_eval(body, &mut bound, &mut mutated);
+    let mut captured_env = BTreeMap::new();
+    let mut captured_cells = BTreeMap::new();
+    for v in free {
+        if let Some(&cid) = ctx.active_cells.get(&v) {
+            captured_cells.insert(v.clone(), cid);
+            if let Some(val) = ctx.cells.get(cid).cloned() {
+                captured_env.insert(v, val);
+            }
+        } else if let Some(val) = env.get(&v).cloned() {
+            if mutated.contains(&v) {
+                let cid = ctx.cells.len();
+                ctx.cells.push(val.clone());
+                ctx.active_cells.insert(v.clone(), cid);
+                captured_cells.insert(v.clone(), cid);
+            }
+            captured_env.insert(v, val);
+        }
+    }
+    let id = ctx.lazies.len();
+    ctx.lazies.push(LazyState::Unevaluated {
+        body: body.clone(),
+        captured_env,
+        captured_cells,
+        captured_caps: ctx.cap_bindings.clone(),
+    });
+    Ok(EvalValue::Lazy(id))
 }
 
 #[inline(never)]
@@ -2497,7 +2682,463 @@ fn eval_extended_builtin(
         *slot = val;
         return Ok(EvalValue::Array(elems));
     }
+    if callee == "force" && args.len() == 1 {
+        let id = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Lazy(id) => id,
+            other => return Err(eval_err(format!("force expected Lazy<T>, got {other}"))),
+        };
+        let state = ctx
+            .lazies
+            .get(id)
+            .cloned()
+            .ok_or_else(|| eval_err(format!("invalid lazy thunk id #{id}")))?;
+        return match state {
+            LazyState::Evaluated(v) => Ok(v),
+            LazyState::Unevaluated {
+                body,
+                mut captured_env,
+                captured_cells,
+                captured_caps,
+            } => {
+                let mut merged_cells = ctx.active_cells.clone();
+                for (k, v) in captured_cells {
+                    merged_cells.insert(k, v);
+                }
+                let saved_cells = std::mem::replace(&mut ctx.active_cells, merged_cells);
+                let saved_caps = std::mem::replace(&mut ctx.cap_bindings, captured_caps);
+                let res = eval_expr(&body, &mut captured_env, ctx, fuel);
+                ctx.active_cells = saved_cells;
+                ctx.cap_bindings = saved_caps;
+                let val = match res {
+                    Ok(v) | Err(EvalErr::Return(v)) => v,
+                    Err(other) => return Err(other),
+                };
+                if let Some(slot) = ctx.lazies.get_mut(id) {
+                    *slot = LazyState::Evaluated(val.clone());
+                }
+                Ok(val)
+            }
+        };
+    }
+    if callee == "range" && args.len() == 2 {
+        let lo = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Int(n) => n,
+            other => return Err(eval_err(format!("range start expected Int, got {other}"))),
+        };
+        let hi = match eval_expr(&args[1], env, ctx, fuel)? {
+            EvalValue::Int(n) => n,
+            other => return Err(eval_err(format!("range end expected Int, got {other}"))),
+        };
+        return Ok(EvalValue::Stream(Box::new(EvalStream::Range {
+            cur: lo,
+            end: hi,
+        })));
+    }
+    if callee == "filter" && args.len() == 2 {
+        let inner = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Stream(s) => s,
+            other => return Err(eval_err(format!("filter expected Stream, got {other}"))),
+        };
+        let pred = eval_callable_arg(&args[1], env, ctx, fuel)?;
+        return Ok(EvalValue::Stream(Box::new(EvalStream::Filter {
+            inner,
+            pred: Box::new(pred),
+        })));
+    }
+    if callee == "map" && args.len() == 2 {
+        let inner = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Stream(s) => s,
+            other => return Err(eval_err(format!("map expected Stream, got {other}"))),
+        };
+        let func = eval_callable_arg(&args[1], env, ctx, fuel)?;
+        return Ok(EvalValue::Stream(Box::new(EvalStream::Map {
+            inner,
+            func: Box::new(func),
+        })));
+    }
+    if callee == "take" && args.len() == 2 {
+        let inner = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Stream(s) => s,
+            other => return Err(eval_err(format!("take expected Stream, got {other}"))),
+        };
+        let n = match eval_expr(&args[1], env, ctx, fuel)? {
+            EvalValue::Int(n) => if n <= 0 { 0 } else { n as usize },
+            other => return Err(eval_err(format!("take count expected Int, got {other}"))),
+        };
+        return Ok(EvalValue::Stream(Box::new(EvalStream::Take {
+            inner,
+            remaining: n,
+        })));
+    }
+    if callee == "fold" && args.len() == 3 {
+        let mut stream = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Stream(s) => *s,
+            other => return Err(eval_err(format!("fold expected Stream, got {other}"))),
+        };
+        let mut acc = eval_expr(&args[1], env, ctx, fuel)?;
+        let step = eval_callable_arg(&args[2], env, ctx, fuel)?;
+        while let Some(item) = stream_next(&mut stream, ctx, fuel)? {
+            acc = eval_apply_callable(&step, vec![acc, item], ctx, fuel)?;
+        }
+        return Ok(acc);
+    }
+    if callee == "sum" && args.len() == 1 {
+        let mut stream = match eval_expr(&args[0], env, ctx, fuel)? {
+            EvalValue::Stream(s) => *s,
+            other => return Err(eval_err(format!("sum expected Stream, got {other}"))),
+        };
+        let mut acc_int: i128 = 0;
+        let mut acc_float: Option<f64> = None;
+        while let Some(item) = stream_next(&mut stream, ctx, fuel)? {
+            match item {
+                EvalValue::Int(n) => {
+                    if let Some(ref mut af) = acc_float {
+                        *af += n as f64;
+                    } else {
+                        acc_int = acc_int
+                            .checked_add(n)
+                            .ok_or_else(|| eval_err("integer overflow in sum"))?;
+                    }
+                }
+                EvalValue::Float(x) => {
+                    let cur = acc_float.unwrap_or(acc_int as f64);
+                    acc_float = Some(cur + x);
+                }
+                other => {
+                    return Err(eval_err(format!(
+                        "sum expected numeric stream element, got {other}"
+                    )));
+                }
+            }
+        }
+        return match acc_float {
+            Some(f) => Ok(EvalValue::Float(f)),
+            None => Ok(EvalValue::Int(acc_int)),
+        };
+    }
     Err(eval_err(format!("invalid arity for builtin `{callee}`")))
+}
+
+fn eval_callable_arg(
+    expr: &Expr,
+    env: &mut BTreeMap<String, EvalValue>,
+    ctx: &mut EvalCtx<'_>,
+    fuel: &mut usize,
+) -> Result<EvalCallable, EvalErr> {
+    if let Expr::Var(name, _) = expr
+        && eval_env_get(name, env, ctx).is_none()
+        && ctx.fns.contains_key(name)
+    {
+        return Ok(EvalCallable::NamedFn(name.clone()));
+    }
+    match eval_expr(expr, env, ctx, fuel)? {
+        EvalValue::Closure(c) => Ok(*c),
+        other => Err(eval_err(format!(
+            "expected closure or function name, got {other}"
+        ))),
+    }
+}
+
+fn eval_apply_callable(
+    callable: &EvalCallable,
+    arg_vals: Vec<EvalValue>,
+    ctx: &mut EvalCtx<'_>,
+    fuel: &mut usize,
+) -> Result<EvalValue, EvalErr> {
+    if *fuel == 0 {
+        return Err(eval_err("fuel exhausted while calling closure"));
+    }
+    *fuel -= 1;
+    match callable {
+        EvalCallable::Closure(data) => {
+            let EvalClosureData {
+                params,
+                body,
+                captured_env,
+                captured_cells,
+                captured_caps,
+            } = data.as_ref();
+            if params.len() != arg_vals.len() {
+                return Err(eval_err(format!(
+                    "closure expected {} arg(s), got {}",
+                    params.len(),
+                    arg_vals.len()
+                )));
+            }
+            let mut call_env = captured_env.clone();
+            let mut merged_cells = ctx.active_cells.clone();
+            for (k, v) in captured_cells {
+                merged_cells.insert(k.clone(), *v);
+            }
+            for (p, v) in params.iter().zip(arg_vals) {
+                merged_cells.remove(p);
+                call_env.insert(p.clone(), v);
+            }
+            let saved_cells = std::mem::replace(&mut ctx.active_cells, merged_cells);
+            let saved_caps = std::mem::replace(&mut ctx.cap_bindings, captured_caps.clone());
+            let res = eval_expr(body, &mut call_env, ctx, fuel);
+            ctx.active_cells = saved_cells;
+            ctx.cap_bindings = saved_caps;
+            match res {
+                Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+                Err(other) => Err(other),
+            }
+        }
+        EvalCallable::NamedFn(callee) => {
+            let target_fn = ctx
+                .fns
+                .get(callee)
+                .ok_or_else(|| eval_err(format!("unknown function `{callee}`")))?;
+            if target_fn.params.len() != arg_vals.len() {
+                return Err(eval_err(format!(
+                    "function `{callee}` expected {} arg(s), got {}",
+                    target_fn.params.len(),
+                    arg_vals.len()
+                )));
+            }
+            let mut call_env = BTreeMap::new();
+            for (param, val) in target_fn.params.iter().zip(arg_vals) {
+                call_env.insert(param.name.clone(), val);
+            }
+            let saved_caps = std::mem::take(&mut ctx.cap_bindings);
+            let saved_cells = std::mem::take(&mut ctx.active_cells);
+            let res = eval_block(&target_fn.body, &mut call_env, ctx, fuel);
+            ctx.active_cells = saved_cells;
+            ctx.cap_bindings = saved_caps;
+            match res {
+                Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
+                Err(other) => Err(other),
+            }
+        }
+    }
+}
+
+fn stream_next(
+    stream: &mut EvalStream,
+    ctx: &mut EvalCtx<'_>,
+    fuel: &mut usize,
+) -> Result<Option<EvalValue>, EvalErr> {
+    if *fuel == 0 {
+        return Err(eval_err("fuel exhausted while pulling from lazy stream"));
+    }
+    *fuel -= 1;
+    match stream {
+        EvalStream::Range { cur, end } => {
+            if *cur < *end {
+                let v = *cur;
+                *cur += 1;
+                Ok(Some(EvalValue::Int(v)))
+            } else {
+                Ok(None)
+            }
+        }
+        EvalStream::Take { inner, remaining } => {
+            if *remaining == 0 {
+                return Ok(None);
+            }
+            match stream_next(inner, ctx, fuel)? {
+                Some(v) => {
+                    *remaining -= 1;
+                    Ok(Some(v))
+                }
+                None => Ok(None),
+            }
+        }
+        EvalStream::Filter { inner, pred } => loop {
+            let Some(v) = stream_next(inner, ctx, fuel)? else {
+                return Ok(None);
+            };
+            match eval_apply_callable(pred, vec![v.clone()], ctx, fuel)? {
+                EvalValue::Bool(true) => return Ok(Some(v)),
+                EvalValue::Bool(false) => continue,
+                other => {
+                    return Err(eval_err(format!(
+                        "filter predicate expected Bool, got {other}"
+                    )));
+                }
+            }
+        },
+        EvalStream::Map { inner, func } => {
+            let Some(v) = stream_next(inner, ctx, fuel)? else {
+                return Ok(None);
+            };
+            let mapped = eval_apply_callable(func, vec![v], ctx, fuel)?;
+            Ok(Some(mapped))
+        }
+    }
+}
+
+fn collect_mutated_vars_block_eval(
+    block: &Block,
+    bound: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut inner = bound.clone();
+    for s in &block.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+                inner.insert(name.clone());
+            }
+            Stmt::LetTuple {
+                bindings, value, ..
+            } => {
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+                for b in bindings {
+                    if b.name != "_" {
+                        inner.insert(b.name.clone());
+                    }
+                }
+            }
+            Stmt::Assign { name, value, .. } => {
+                if !inner.contains(name) {
+                    out.insert(name.clone());
+                }
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                if !inner.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_mutated_vars_expr_eval(index, &mut inner, out);
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                if !inner.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+                collect_mutated_vars_expr_eval(value, &mut inner, out);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_mutated_vars_expr_eval(cleanup, &mut inner, out);
+                collect_mutated_vars_block_eval(body, &mut inner, out);
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                collect_mutated_vars_expr_eval(start, &mut inner, out);
+                collect_mutated_vars_expr_eval(end, &mut inner, out);
+                let mut fb = inner.clone();
+                fb.insert(var.clone());
+                collect_mutated_vars_block_eval(body, &mut fb, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_mutated_vars_expr_eval(cond, &mut inner, out);
+                collect_mutated_vars_block_eval(body, &mut inner, out);
+            }
+            Stmt::Loop { body, .. } => collect_mutated_vars_block_eval(body, &mut inner, out),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_mutated_vars_expr_eval(cond, &mut inner, out);
+                collect_mutated_vars_block_eval(then_block, &mut inner, out);
+                if let Some(eb) = else_block {
+                    collect_mutated_vars_block_eval(eb, &mut inner, out);
+                }
+            }
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::ObsBlock { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_mutated_vars_expr_eval(tail, &mut inner, out);
+    }
+}
+
+fn collect_mutated_vars_expr_eval(
+    expr: &Expr,
+    bound: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Block(b) | Expr::Region { body: b, .. } => {
+            collect_mutated_vars_block_eval(b, bound, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                let mut cb = bound.clone();
+                for p in &c.params {
+                    cb.insert(p.name.clone());
+                }
+                collect_mutated_vars_block_eval(&c.body, &mut cb, out);
+            }
+            collect_mutated_vars_block_eval(body, bound, out);
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            collect_mutated_vars_expr_eval(lhs, bound, out);
+            collect_mutated_vars_expr_eval(rhs, bound, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
+            collect_mutated_vars_expr_eval(operand, bound, out);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_mutated_vars_expr_eval(base, bound, out);
+            collect_mutated_vars_expr_eval(index, bound, out);
+        }
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_mutated_vars_expr_eval(a, bound, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_mutated_vars_expr_eval(receiver, bound, out);
+            for a in args {
+                collect_mutated_vars_expr_eval(a, bound, out);
+            }
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_mutated_vars_expr_eval(b, bound, out);
+            }
+            for (_, v) in fields {
+                collect_mutated_vars_expr_eval(v, bound, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_mutated_vars_expr_eval(scrutinee, bound, out);
+            for arm in arms {
+                let mut ab = bound.clone();
+                collect_pattern_vars_eval(&arm.pattern, &mut ab);
+                if let Some(g) = &arm.guard {
+                    collect_mutated_vars_expr_eval(g, &mut ab, out);
+                }
+                collect_mutated_vars_expr_eval(&arm.body, &mut ab, out);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut cb = bound.clone();
+            for p in params {
+                cb.insert(p.name.clone());
+            }
+            collect_mutated_vars_expr_eval(body, &mut cb, out);
+        }
+        _ => {}
+    }
 }
 
 #[inline(never)]

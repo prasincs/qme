@@ -7,6 +7,7 @@ members = [
     "crates/qme-viz",
     "crates/qme-harness",
     "crates/qme-hooks",
+    "crates/qme-web",
 ]
 
 [workspace.package]
@@ -22,8 +23,48 @@ sha2 = "0.10"
 thiserror = "2.0"
 toml = "0.8"
 
+# Pure-Rust Wasm UI stack (exact prasincs/akshar CSR stack)
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_router = "0.8.17"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "HtmlSelectElement",
+    "Location",
+    "Performance",
+    "Response",
+    "Url",
+    "Blob",
+    "BlobPropertyBag",
+    "Clipboard",
+    "Navigator",
+    "HtmlAnchorElement",
+    "console",
+] }
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+
 qme-core = { path = "crates/qme-core" }
 qme-hooks = { path = "crates/qme-hooks" }
 qme-salsa = { path = "crates/qme-salsa" }
 qme-smt = { path = "crates/qme-smt" }
 qme-viz = { path = "crates/qme-viz" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false

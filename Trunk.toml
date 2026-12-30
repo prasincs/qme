@@ -1,0 +1,12 @@
+[build]
+target = "crates/qme-web/index.html"
+dist = "target/trunk-dist"
+public_url = "/"
+release = false
+
+[watch]
+watch = ["crates/qme-web", "crates/qme-core", "crates/qme-smt", "crates/qme-viz"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080

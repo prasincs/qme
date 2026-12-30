@@ -395,6 +395,25 @@ Status legend:
 - **Backtrack / Migration Path:**
   - All Wave 4/4.5 checks and backend flags (`--backend cranelift|rust`, `--opt-level`) are strictly additive; Wave 5 can cleanly layer Rust-compatible functional/lazy syntax (`|>`, `|x|` closures, `{ ..s, f: v }`, `lazy`/`force`) atop the same verified frontend.
 
+---
 
-
-
+## ADR-027: Milestone 1 (`v0.1 Public Alpha`) — Wave 5 Functional/Lazy Syntax, Standalone `qme` CLI & LSP, Blood-Style `qme-web` Wasm Playground, & Roast #6 Closure
+- **Decision ID & Status:** `ADR-027` — **Accepted (Milestone 1 Complete; 10/10 Independent Verification PASS, 292/292 Tests, 76/76 `.qme` Suite, 71/71 Audited Lean Theorems, 0 Console Errors in Live Chrome CDP WebMCP Audit)**
+- **Context & Tradeoff:** Completed all public-alpha readiness tracks tracked under GitHub Milestone 1 (`v0.1 Public Alpha`, Issues `#1–#6`) while preserving Pure-Rust workspace hygiene (`#![forbid(unsafe_code)]` across all 7 crates, zero Node.js/Python/C++ build chains, `specs/SHA256SUMS` `7/7 OK`):
+  1. **Wave 5 Rust-Compatible Functional & Lazy Syntax (`crates/qme-core/`, `examples/functional_lazy_demo.qme`):**
+     - Added pipe operator (`|>`), single-expression function bodies (`fn f(...) -> T = expr;`), FBIP functional struct update (`Point { ..p, x: 10 }`), Rust-syntax local closures (`|x| expr`), explicit CBPV `lazy { ... }` / `force(t)` (`once` zero-box `FnOnce` vs `many` stack `QmeManyLazy`), and fused zero-allocation lazy streams (`range |> filter |> map |> take |> fold/sum`, `1.0422x` vs hand-written Rust loop at `n=5M`, `0 B` Grade-0 `.text` diff).
+     - Closed all 7 Roast #6 Track A bugs (`R6-1..R6-7`): `smt_facts` invalidation across `Expr::Lazy`/`Expr::Closure`, capture checking inside `Expr::Lazy` (closing block-wrapped bypass & fixing valid `1 once Lazy` FP), `Locality::Local` propagation on `Expr::Lazy`, pre-bound effectful/IO `Lazy<T>` tracking across `Obs_0`/`Prop_0`/`Multishot`, bare fn ref parameter/effect checks in stream combinators, FBIP `base` side-effect preservation / unsigned `take(n)` / `move ||` escaping `Lazy`, and Unicode char `col` tracking in `lexer.rs`.
+  2. **Standalone `qme` CLI & Rust-Style Caret Diagnostics (`crates/qme-harness/src/{bin/qme.rs, diagnostics.rs}`):**
+     - Added `[[bin]] name = "qme"` (with `default-run = "qme-harness"` preserving backward compatibility) supporting `qme check`, `run`, `build`, `test`, `viz`, and `lsp`, multi-line caret diagnostics with category help hints and EOF clamping, quiet `qme run --backend rust` stdout, and flexible flag ordering.
+  3. **Incremental Pure-Rust LSP & Static Editor Grammars (`crates/qme-harness/src/lsp.rs`, `editors/`):**
+     - Implemented JSON-RPC 2.0 stdio LSP (`qme lsp`) backed by `QmeSalsaDb` + `qme-core::lang::lexer` (`publishDiagnostics`, `semanticTokens/full`, `hover`, `documentSymbol`, `definition`, `completion`, 16 MiB `Content-Length` cap, resilient `-32700` Parse Error recovery).
+     - Added static TextMate (`editors/textmate/qme.tmLanguage.json`), Neovim (`editors/neovim/`), and Helix (`editors/helix/languages.toml`) grammars requiring zero JS/Node build tooling; deferred optional CodeMirror 6 (~150 KB) + Tree-sitter upgrade to Milestone 2 (Issue `#9`).
+  4. **Blood-Style Pure-Rust Browser Wasm Playground & WebMCP (`crates/qme-web/`):**
+     - Added 7th workspace crate `crates/qme-web` mirroring `prasincs/akshar`'s exact `Leptos 0.8` CSR + `leptos_router` + `Trunk` + `[profile.wasm-release]` + GitHub Pages (`.github/workflows/pages.yml`) + Netlify PR preview (`netlify.toml`, `.github/workflows/netlify-preview.yml`) + WebMCP bridge (`src/webmcp.rs` registering `navigator.modelContext` + `window.__qmeWebMcp` with 8 tools).
+     - Ships 6 real `.qme -> .wasm` showcase binaries + `async_channel_l3_no_obs.wasm` (`25,597 B == 25,597 B`, `0 B` SHA-256 live browser proof, HTTP `fetch` primary + `include_bytes!` fallback), live `qme-core::lang::lexer` highlighting (UTF-8-safe), live `oxiz` SMT checking, in-browser evaluator, and `Obs_0` SVG projections — verified live in headless Chrome CDP across all 8 WebMCP tools with `CONSOLE_ERRORS=0`.
+  5. **Public Documentation, Writeup Tracking, & CI Hardening:**
+     - Authored `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/writeup_notes.md`, refreshed `walkthrough.md`, removed untracked legacy `PROJECT.md`, scrubbed all `/home/antigravity` fixture paths, and fixed the debug-profile wall-clock flake in `m4_cranelift_tests.rs:796` (`#[cfg(not(debug_assertions))]`).
+- **Assumptions / Backtrack Triggers:**
+  1. Remaining systems-completeness work is tracked transparently in GitHub Milestone 2 (`v0.2 Systems Completeness`, Issues `#7–#11`): Cranelift structs/enums/strings/handlers/DWARF (`#7`), multi-file codegen linker & stdlib (`#8`), Tree-sitter + optional CodeMirror 6 (`#9`), Stage C Lean 4 manifest freeze via `/plan` (`#10`), and colorless-async ergonomics (`using`/`defer`, `! ρ` inference, `epoll`/`io_uring` reactor, `#11`).
+- **Backtrack / Migration Path:**
+  - `crates/qme-web` is an additive CSR crate; removing or replacing the UI shell never touches `qme-core`, `qme-salsa`, `qme-smt`, or `proofs/`. `qme-harness` keeps `default-run = "qme-harness"` so all existing scripts/CI commands continue working unchanged.

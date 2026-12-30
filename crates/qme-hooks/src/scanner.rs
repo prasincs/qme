@@ -1603,14 +1603,14 @@ mod tests {
 
     #[test]
     fn normalizes_traversal_absolute_and_subdirectory_cwd_paths() {
-        let root = Path::new("/home/antigravity/prasincs/core-qme");
+        let root = Path::new("/workspace/core-qme");
         assert_eq!(
             normalize_to_workspace_rel("./specs/../specs/core_qme_calculus.md", root),
             "specs/core_qme_calculus.md"
         );
         assert_eq!(
             normalize_to_workspace_rel(
-                "/home/antigravity/prasincs/core-qme/benchmarks/frozen/benchmark_targets.toml",
+                "/workspace/core-qme/benchmarks/frozen/benchmark_targets.toml",
                 root
             ),
             "benchmarks/frozen/benchmark_targets.toml"

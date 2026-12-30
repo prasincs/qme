@@ -269,6 +269,8 @@ fn strip_spans_type(ty: &TypeExpr) -> TypeExpr {
             ret: Box::new(strip_spans_type(ret)),
             effects: effects.clone(),
         },
+        TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(strip_spans_type(inner))),
+        TypeKind::Infer => TypeKind::Infer,
     };
     TypeExpr {
         grade: ty.grade,
@@ -558,12 +560,15 @@ fn strip_spans_expr(expr: &Expr) -> Expr {
         Expr::ArrayLit(elems, _) => {
             Expr::ArrayLit(elems.iter().map(strip_spans_expr).collect(), ZERO_SPAN)
         }
-        Expr::StructLit { name, fields, .. } => Expr::StructLit {
+        Expr::StructLit {
+            name, fields, base, ..
+        } => Expr::StructLit {
             name: name.clone(),
             fields: fields
                 .iter()
                 .map(|(k, v)| (k.clone(), strip_spans_expr(v)))
                 .collect(),
+            base: base.as_ref().map(|b| Box::new(strip_spans_expr(b))),
             span: ZERO_SPAN,
         },
         Expr::Match {
@@ -623,6 +628,10 @@ fn strip_spans_expr(expr: &Expr) -> Expr {
             span: ZERO_SPAN,
         },
         Expr::Thunk { body, .. } => Expr::Thunk {
+            body: Box::new(strip_spans_expr(body)),
+            span: ZERO_SPAN,
+        },
+        Expr::Lazy { body, .. } => Expr::Lazy {
             body: Box::new(strip_spans_expr(body)),
             span: ZERO_SPAN,
         },
@@ -811,6 +820,8 @@ fn collect_deps_type(ty: &TypeExpr, out: &mut BTreeSet<String>) {
                 out.insert(eff.clone());
             }
         }
+        TypeKind::Lazy(inner) => collect_deps_type(inner, out),
+        TypeKind::Infer => {}
     }
 }
 
@@ -964,8 +975,13 @@ fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_deps_expr(a, out);
             }
         }
-        Expr::StructLit { name, fields, .. } => {
+        Expr::StructLit {
+            name, fields, base, ..
+        } => {
             out.insert(name.clone());
+            if let Some(b) = base {
+                collect_deps_expr(b, out);
+            }
             for (_, v) in fields {
                 collect_deps_expr(v, out);
             }
@@ -1007,7 +1023,10 @@ fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             }
             collect_deps_expr(body, out);
         }
-        Expr::Thunk { body, .. } | Expr::Forall { body, .. } | Expr::Exists { body, .. } => {
+        Expr::Thunk { body, .. }
+        | Expr::Lazy { body, .. }
+        | Expr::Forall { body, .. }
+        | Expr::Exists { body, .. } => {
             collect_deps_expr(body, out);
         }
     }
@@ -1121,7 +1140,10 @@ fn collect_obs_expr(expr: &Expr, out: &mut Vec<ObsProbeMarker>) {
                 collect_obs_expr(a, out);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_obs_expr(b, out);
+            }
             for (_, v) in fields {
                 collect_obs_expr(v, out);
             }
@@ -1159,6 +1181,7 @@ fn collect_obs_expr(expr: &Expr, out: &mut Vec<ObsProbeMarker>) {
         }
         Expr::Closure { body, .. }
         | Expr::Thunk { body, .. }
+        | Expr::Lazy { body, .. }
         | Expr::Forall { body, .. }
         | Expr::Exists { body, .. } => collect_obs_expr(body, out),
         Expr::ObsProbe { args, .. } => {

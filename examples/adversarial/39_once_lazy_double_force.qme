@@ -1,0 +1,16 @@
+// expect-error: E-QTT-Linearity
+// expect-error: E-QTT-LinearDrop
+// Adversarial 39 (Wave 5): Zero-box single-force `1 once Lazy<T>` rejects double-force
+// (`E-QTT-Linearity`) and dropping an unforced `1 once Lazy<T>` (`E-QTT-LinearDrop`).
+
+fn double_force_once_lazy(x: Int) -> Int {
+  let t: 1 once Lazy<Int> = lazy { x * 2 + 1 };
+  let a: Int = force(t);
+  let b: Int = force(t);
+  return a + b;
+}
+
+fn drop_unused_once_lazy(x: Int) -> Int {
+  let unused: 1 once Lazy<Int> = lazy { x + 100 };
+  return x;
+}

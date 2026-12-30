@@ -323,6 +323,24 @@ impl TypeExpr {
         }
     }
 
+    pub fn lazy(inner: TypeExpr) -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Lazy(Box::new(inner)),
+        }
+    }
+
+    pub fn infer() -> Self {
+        Self {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Infer,
+        }
+    }
+
     pub fn is_view(&self) -> bool {
         matches!(self.kind, TypeKind::View)
     }
@@ -369,6 +387,10 @@ pub enum TypeKind {
         ret: Box<TypeExpr>,
         effects: Vec<String>,
     },
+    /// Explicit CBPV suspended thunk type `Lazy<T>` (`once Lazy<T>` single-force or `many Lazy<T>` memoized).
+    Lazy(Box<TypeExpr>),
+    /// Inferred parameter type (e.g. untyped Rust-syntax closure parameter `|x| x * x`).
+    Infer,
 }
 
 /// Explicit Event-B witness declaration `witness name := expr;` (first-class pure `Prop_0` expr).
@@ -781,10 +803,12 @@ pub enum Expr {
     Tuple(Vec<Expr>, Span),
     /// Array literal `[e1, e2, e3]`
     ArrayLit(Vec<Expr>, Span),
-    /// Struct literal `Point { x: 1, y: 2 }`
+    /// Struct literal `Point { x: 1, y: 2 }` or functional FBIP struct update `Point { ..p, x: 1 }`
     StructLit {
         name: String,
         fields: Vec<(String, Expr)>,
+        #[serde(default)]
+        base: Option<Box<Expr>>,
         span: Span,
     },
     /// Exhaustive/wildcard pattern matching expression `match scrutinee { pat => body, ... }`
@@ -816,7 +840,7 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
-    /// Mode-annotated closure: `fn[many](x: Int) => expr` or `fn[once]() => expr`
+    /// Mode-annotated closure: `fn[many](x: Int) => expr` or Rust-syntax local closure `|x: Int| expr`
     Closure {
         mode: Mode,
         params: Vec<Param>,
@@ -825,6 +849,11 @@ pub enum Expr {
     },
     /// CBPV thunk value `thunk(expr)`
     Thunk {
+        body: Box<Expr>,
+        span: Span,
+    },
+    /// Explicit CBPV lazy thunk `lazy { expr }` (`once Lazy<T>` single-force or `many Lazy<T>` memoized)
+    Lazy {
         body: Box<Expr>,
         span: Span,
     },
@@ -886,6 +915,7 @@ impl Expr {
             | Self::Perform { span: s, .. }
             | Self::Closure { span: s, .. }
             | Self::Thunk { span: s, .. }
+            | Self::Lazy { span: s, .. }
             | Self::ObsProbe { span: s, .. }
             | Self::ObsDiagram { span: s, .. }
             | Self::DefEq { span: s, .. }
@@ -967,8 +997,16 @@ impl fmt::Display for Expr {
                 }
                 write!(f, "]")
             }
-            Self::StructLit { name, fields, .. } => {
+            Self::StructLit {
+                name, fields, base, ..
+            } => {
                 write!(f, "{name} {{ ")?;
+                if let Some(b) = base {
+                    write!(f, "..{b}")?;
+                    if !fields.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                }
                 for (i, (k, v)) in fields.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
@@ -1007,6 +1045,7 @@ impl fmt::Display for Expr {
             }
             Self::Closure { mode, body, .. } => write!(f, "fn[{mode}](...) => {body}"),
             Self::Thunk { body, .. } => write!(f, "thunk({body})"),
+            Self::Lazy { body, .. } => write!(f, "lazy {{ {body} }}"),
             Self::ObsProbe { args, .. } => {
                 write!(f, "#probe(")?;
                 for (i, a) in args.iter().enumerate() {

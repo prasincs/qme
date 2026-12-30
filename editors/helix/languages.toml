@@ -1,0 +1,17 @@
+# Core-QME language & incremental LSP configuration for Helix.
+# Copy or merge into `~/.config/helix/languages.toml`.
+
+[language-server.qme-lsp]
+command = "qme"
+args = ["lsp"]
+
+[[language]]
+name = "qme"
+scope = "source.qme"
+injection-regex = "qme"
+file-types = ["qme"]
+roots = ["Cargo.toml", ".git"]
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["qme-lsp"]

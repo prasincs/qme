@@ -279,7 +279,8 @@ fn count_grade0_in_expr(expr: &Expr) -> usize {
         Expr::Unary { operand, .. }
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
-        | Expr::Thunk { body: operand, .. } => count_grade0_in_expr(operand),
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => count_grade0_in_expr(operand),
         Expr::Call { args, .. }
         | Expr::Tuple(args, _)
         | Expr::ArrayLit(args, _)
@@ -288,7 +289,13 @@ fn count_grade0_in_expr(expr: &Expr) -> usize {
             count_grade0_in_expr(receiver) + args.iter().map(count_grade0_in_expr).sum::<usize>()
         }
         Expr::Index { base, index, .. } => count_grade0_in_expr(base) + count_grade0_in_expr(index),
-        Expr::StructLit { fields, .. } => fields.iter().map(|(_, v)| count_grade0_in_expr(v)).sum(),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().map_or(0, count_grade0_in_expr)
+                + fields
+                    .iter()
+                    .map(|(_, v)| count_grade0_in_expr(v))
+                    .sum::<usize>()
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -334,6 +341,10 @@ enum LoweredTy {
     Struct(String, Vec<LoweredTy>),
     Enum(String, Vec<LoweredTy>),
     Tuple(Vec<LoweredTy>),
+    LazyOnce(Box<LoweredTy>),
+    LazyMany(Box<LoweredTy>),
+    Stream(Box<LoweredTy>),
+    Closure(Vec<LoweredTy>, Box<LoweredTy>),
     Unknown,
 }
 
@@ -356,7 +367,11 @@ impl LoweredTy {
             | Self::TypeParam(_)
             | Self::Array(_)
             | Self::Struct(_, _)
-            | Self::Enum(_, _) => false,
+            | Self::Enum(_, _)
+            | Self::LazyOnce(_)
+            | Self::LazyMany(_)
+            | Self::Stream(_)
+            | Self::Closure(_, _) => false,
         }
     }
 
@@ -381,7 +396,11 @@ impl LoweredTy {
 
     fn has_unknown(&self) -> bool {
         match self {
-            Self::Unknown => true,
+            Self::Unknown
+            | Self::LazyOnce(_)
+            | Self::LazyMany(_)
+            | Self::Stream(_)
+            | Self::Closure(_, _) => true,
             Self::Array(e) => e.has_unknown(),
             Self::Struct(_, args) | Self::Enum(_, args) | Self::Tuple(args) => {
                 args.iter().any(Self::has_unknown)
@@ -424,6 +443,15 @@ impl LoweredTy {
                     format!("({})", parts.join(", "))
                 }
             }
+            Self::LazyOnce(inner) => format!("impl FnOnce() -> {}", inner.to_owned_rust(int_ty)),
+            Self::LazyMany(inner) => format!("impl QmeLazyForce<{}>", inner.to_owned_rust(int_ty)),
+            Self::Stream(inner) => {
+                format!("impl Iterator<Item = {}>", inner.to_owned_rust(int_ty))
+            }
+            Self::Closure(params, ret) => {
+                let ps: Vec<String> = params.iter().map(|p| p.to_owned_rust(int_ty)).collect();
+                format!("impl Fn({}) -> {}", ps.join(", "), ret.to_owned_rust(int_ty))
+            }
         }
     }
 
@@ -432,6 +460,10 @@ impl LoweredTy {
             Self::Str => "&str".to_string(),
             Self::Array(elem) => format!("&[{}]", elem.to_owned_rust(int_ty)),
             Self::TypeParam(t) => format!("&{}", escape_ident(t)),
+            Self::LazyMany(inner) => {
+                format!("&impl QmeLazyForce<{}>", inner.to_owned_rust(int_ty))
+            }
+            Self::LazyOnce(_) | Self::Stream(_) | Self::Closure(_, _) => self.to_owned_rust(int_ty),
             Self::Struct(_, _) | Self::Enum(_, _) | Self::Tuple(_) => {
                 format!("&{}", self.to_owned_rust(int_ty))
             }
@@ -586,7 +618,9 @@ fn add_expr_reads(expr: &Expr, out: &mut LiveSet) {
                 add_expr_reads(base, out);
             }
         }
-        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
+        Expr::Unary { operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
             add_expr_reads(operand, out);
         }
         Expr::Binary { lhs, rhs, .. } => {
@@ -611,7 +645,10 @@ fn add_expr_reads(expr: &Expr, out: &mut LiveSet) {
             add_expr_reads(base, out);
             add_expr_reads(index, out);
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                add_expr_reads(b, out);
+            }
             for (_, v) in fields {
                 add_expr_reads(v, out);
             }
@@ -873,6 +910,7 @@ struct RustEmitter<'a> {
     fn_sigs: BTreeMap<String, FnSig>,
     uses_carry_split: bool,
     uses_carry_split_signed: bool,
+    uses_many_lazy: bool,
     active_type_params: RefCell<BTreeSet<String>>,
     active_ret_ty: RefCell<LoweredTy>,
     active_fn_can_abort: RefCell<bool>,
@@ -880,6 +918,7 @@ struct RustEmitter<'a> {
     active_resume: RefCell<Option<CodegenResume>>,
     abort_targets: RefCell<Vec<AbortTarget>>,
     active_defers: RefCell<Vec<DeferFrame>>,
+    lazy_mutated_vars: RefCell<BTreeSet<String>>,
 }
 
 impl<'a> RustEmitter<'a> {
@@ -918,7 +957,8 @@ impl<'a> RustEmitter<'a> {
         let has_extern_fns = !extern_fns.is_empty();
         let boxed_enum_fields = compute_boxed_enum_fields(&structs, &enums);
         let fn_sigs = compute_fn_signatures(&fns, &extern_fns, &structs, &enums, &effects);
-        let (uses_carry_split, uses_carry_split_signed) = scan_builtin_helpers(&fns);
+        let (uses_carry_split, uses_carry_split_signed, uses_many_lazy) =
+            scan_builtin_helpers(&fns);
 
         Self {
             program,
@@ -933,6 +973,7 @@ impl<'a> RustEmitter<'a> {
             fn_sigs,
             uses_carry_split,
             uses_carry_split_signed,
+            uses_many_lazy,
             active_type_params: RefCell::new(BTreeSet::new()),
             active_ret_ty: RefCell::new(LoweredTy::Unit),
             active_fn_can_abort: RefCell::new(false),
@@ -940,6 +981,7 @@ impl<'a> RustEmitter<'a> {
             active_resume: RefCell::new(None),
             abort_targets: RefCell::new(Vec::new()),
             active_defers: RefCell::new(Vec::new()),
+            lazy_mutated_vars: RefCell::new(BTreeSet::new()),
         }
     }
 
@@ -1205,6 +1247,12 @@ impl<'a> RustEmitter<'a> {
             let _ = writeln!(
                 out,
                 "#[inline(always)]\nfn __qme_carry_split_signed(x: {it}, w: {it}) -> ({it}, {it}) {{\n    let wu = w as u32;\n    let modulus = (1_{it}).wrapping_shl(wu);\n    let half = (1_{it}).wrapping_shl(wu - 1);\n    let mut lo = x.rem_euclid(modulus);\n    let mut hi = x.div_euclid(modulus);\n    if lo > half {{\n        lo -= modulus;\n        hi += 1_{it};\n    }}\n    (lo, hi)\n}}\n"
+            );
+        }
+
+        if self.uses_many_lazy {
+            out.push_str(
+                "pub struct QmeManyLazy<T, F> {\n    cell: std::cell::RefCell<(Option<F>, Option<T>)>,\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeManyLazy<T, F> {\n    #[inline(always)]\n    pub fn new(f: F) -> Self {\n        Self { cell: std::cell::RefCell::new((Some(f), None)) }\n    }\n    #[inline(always)]\n    pub fn qme_force(&self) -> T {\n        {\n            let g = self.cell.borrow();\n            if let Some(ref v) = g.1 {\n                return v.clone();\n            }\n        }\n        let f = self.cell.borrow_mut().0.take().expect(\"QmeManyLazy re-entrant force\");\n        let v = f();\n        self.cell.borrow_mut().1 = Some(v.clone());\n        v\n    }\n}\n\npub trait QmeLazyForce<T> {\n    fn qme_force(&self) -> T;\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeLazyForce<T> for QmeManyLazy<T, F> {\n    #[inline(always)]\n    fn qme_force(&self) -> T {\n        QmeManyLazy::qme_force(self)\n    }\n}\n\n",
             );
         }
 
@@ -1696,6 +1744,10 @@ impl<'a> RustEmitter<'a> {
             func.body.clone()
         };
 
+        let mut lazy_muts = BTreeSet::new();
+        collect_lazy_mutated_vars_block(&body_to_emit, &mut lazy_muts);
+        *self.lazy_mutated_vars.borrow_mut() = lazy_muts;
+
         let mut tmp_counter = 0usize;
         let live_out = LiveSet::new();
         let res = self.emit_block_contents(
@@ -1708,6 +1760,7 @@ impl<'a> RustEmitter<'a> {
             &mut tmp_counter,
             out,
         );
+        self.lazy_mutated_vars.borrow_mut().clear();
         if res.is_ok()
             && returns_result
             && body_to_emit.tail_expr.is_none()
@@ -2171,15 +2224,72 @@ impl<'a> RustEmitter<'a> {
                 let mut live_after_rhs = live_after.clone();
                 kill_var(&mut live_after_rhs, name);
 
+                let ident = escape_ident(name);
+
+                // Specialize `let t: [1/Aff] once Lazy<T> = lazy { ... };` (zero-box FnOnce)
+                // and `let t: [many] Lazy<T> = lazy { ... };` (zero-box stack QmeManyLazy).
+                if let Expr::Lazy { body, .. } = value {
+                    let is_once = mode.linearity == Linearity::Once
+                        || ty
+                            .as_ref()
+                            .is_some_and(|t| t.mode.linearity == Linearity::Once);
+                    let inner_ty = match ty.as_ref().map(|t| self.lower_type(t)) {
+                        Some(LoweredTy::LazyOnce(i) | LoweredTy::LazyMany(i)) => *i,
+                        _ => self.infer_expr_ty(body, env),
+                    };
+                    let body_s =
+                        self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                    let use_move = !expr_captures_local_cell(body, env);
+                    let mv = if use_move { "move " } else { "" };
+                    if is_once {
+                        let _ = writeln!(out, "{pad}let {ident} = {mv}|| {body_s};");
+                        env.insert(
+                            name.clone(),
+                            VarInfo::owned(LoweredTy::LazyOnce(Box::new(inner_ty))),
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {ident} = QmeManyLazy::new({mv}|| {body_s});"
+                        );
+                        env.insert(
+                            name.clone(),
+                            VarInfo::owned(LoweredTy::LazyMany(Box::new(inner_ty))),
+                        );
+                    }
+                    return Ok(());
+                }
+
                 let is_borrow_init = is_borrow_expr(value, env);
                 let inferred_ty = ty
                     .as_ref()
                     .map(|t| self.lower_type(t))
                     .unwrap_or_else(|| self.infer_expr_ty(value, env));
 
+                // Promote mutable locals mutated inside `lazy { ... }` / closures to `RefCell`
+                // so multiple thunks and the enclosing scope share safe interior mutability (`#![forbid(unsafe_code)]`).
+                if *mutable && self.lazy_mutated_vars.borrow().contains(name) {
+                    let val_ty = self.infer_expr_ty(value, env);
+                    let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
+                    let rhs_s = self.coerce_int_str(rhs_s, &val_ty, &inferred_ty);
+                    let ty_ann = if !inferred_ty.has_unknown() {
+                        format!(": std::cell::RefCell<{}>", inferred_ty.to_owned_rust(it))
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {ident}{ty_ann} = std::cell::RefCell::new({rhs_s});"
+                    );
+                    env.insert(
+                        name.clone(),
+                        VarInfo::captured(inferred_ty, CaptureKind::LocalCell(ident)),
+                    );
+                    return Ok(());
+                }
+
                 let needs_mut = *mutable || mode.uniqueness == Uniqueness::Unique;
                 let mut_kw = if needs_mut { "mut " } else { "" };
-                let ident = escape_ident(name);
 
                 if is_borrow_init && !needs_mut {
                     let rhs_s = self.emit_borrow_expr(value, env, &live_after_rhs, tmp_counter)?;
@@ -3062,18 +3172,38 @@ impl<'a> RustEmitter<'a> {
                 }
                 Ok(format!("vec![{}]", parts.join(", ")))
             }
-            Expr::StructLit { name, fields, .. } => {
-                let mut parts = Vec::with_capacity(fields.len());
+            Expr::StructLit {
+                name, fields, base, ..
+            } => {
+                let mut parts = Vec::with_capacity(fields.len() + usize::from(base.is_some()));
                 for (i, (fname, fexpr)) in fields.iter().enumerate() {
                     let mut live_i = live_after.clone();
                     for (_, rem) in &fields[i + 1..] {
                         add_expr_reads(rem, &mut live_i);
+                    }
+                    if let Some(b) = base {
+                        add_expr_reads(b, &mut live_i);
                     }
                     let val_ty = self.infer_expr_ty(fexpr, env);
                     let mut val_s = self.emit_expr_owned(fexpr, env, &live_i, tmp_counter)?;
                     let expected_fty = self.lookup_struct_field_ty(name, &[], fname);
                     val_s = self.coerce_int_str(val_s, &val_ty, &expected_fty);
                     parts.push(format!("{}: {val_s}", escape_ident(fname)));
+                }
+                if let Some(b) = base {
+                    let all_overridden = self
+                        .structs
+                        .get(name)
+                        .is_some_and(|st| fields.len() >= st.fields.len());
+                    let base_s = self.emit_expr_owned(b, env, live_after, tmp_counter)?;
+                    if all_overridden {
+                        return Ok(format!(
+                            "{{ let _ = {base_s}; {} {{ {} }} }}",
+                            escape_ident(name),
+                            parts.join(", ")
+                        ));
+                    }
+                    parts.push(format!("..{base_s}"));
                 }
                 Ok(format!("{} {{ {} }}", escape_ident(name), parts.join(", ")))
             }
@@ -3223,11 +3353,15 @@ impl<'a> RustEmitter<'a> {
                 let mut inner_env = env.clone();
                 for p in params {
                     let pty = self.lower_type(&p.ty);
-                    pparts.push(format!(
-                        "{}: {}",
-                        escape_ident(&p.name),
-                        pty.to_owned_rust(it)
-                    ));
+                    if pty.has_unknown() {
+                        pparts.push(escape_ident(&p.name));
+                    } else {
+                        pparts.push(format!(
+                            "{}: {}",
+                            escape_ident(&p.name),
+                            pty.to_owned_rust(it)
+                        ));
+                    }
                     inner_env.insert(p.name.clone(), VarInfo::owned(pty));
                 }
                 let body_s = self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
@@ -3236,6 +3370,20 @@ impl<'a> RustEmitter<'a> {
             Expr::Thunk { body, .. } => {
                 let body_s = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
                 Ok(format!("|| {body_s}"))
+            }
+            Expr::Lazy { body, .. } => {
+                let body_s = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                let mv = if expr_captures_local_cell(body, env) {
+                    ""
+                } else {
+                    "move "
+                };
+                let ret_is_once = matches!(*self.active_ret_ty.borrow(), LoweredTy::LazyOnce(_));
+                if ret_is_once {
+                    Ok(format!("{mv}|| {body_s}"))
+                } else {
+                    Ok(format!("QmeManyLazy::new({mv}|| {body_s})"))
+                }
             }
         }
     }
@@ -4243,6 +4391,219 @@ impl<'a> RustEmitter<'a> {
                 "{{ let {ti} = ({i_s}) as usize; let {tx} = {x_s}; let mut {tv} = {v_s}; {tv}[{ti}] = {tx}; {tv} }}"
             ));
         }
+        if callee == "force" && args.len() == 1 {
+            let arg_ty = self.infer_expr_ty(&args[0], env);
+            match arg_ty {
+                LoweredTy::LazyOnce(_) => {
+                    let arg_s = self.emit_expr_owned(&args[0], env, live_after, tmp_counter)?;
+                    return Ok(format!("({arg_s})()"));
+                }
+                _ => {
+                    let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+                    return Ok(format!("({arg_s}).qme_force()"));
+                }
+            }
+        }
+        if callee == "range" && args.len() == 2 {
+            let mut live_after_lo = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_lo);
+            let lo_ty = self.infer_expr_ty(&args[0], env);
+            let hi_ty = self.infer_expr_ty(&args[1], env);
+            let lo_s = self.coerce_int_str(
+                self.emit_expr(&args[0], env, &live_after_lo, tmp_counter)?,
+                &lo_ty,
+                &LoweredTy::Int,
+            );
+            let hi_s = self.coerce_int_str(
+                self.emit_expr(&args[1], env, live_after, tmp_counter)?,
+                &hi_ty,
+                &LoweredTy::Int,
+            );
+            return Ok(format!("(({lo_s})..({hi_s}))"));
+        }
+        if callee == "filter" && args.len() == 2 {
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                LoweredTy::Stream(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let stream_s = self.emit_expr_owned(&args[0], env, &live_after_s, tmp_counter)?;
+            let pred_s = match &args[1] {
+                Expr::Closure { params, body, .. } if params.len() == 1 => {
+                    let p = &params[0];
+                    let pident = escape_ident(&p.name);
+                    let mut inner_env = env.clone();
+                    if elem_ty.is_copy() {
+                        inner_env.insert(p.name.clone(), VarInfo::owned(elem_ty.clone()));
+                        let body_s =
+                            self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                        format!("|&{pident}| {body_s}")
+                    } else {
+                        inner_env.insert(p.name.clone(), VarInfo::borrowed(elem_ty.clone()));
+                        let body_s =
+                            self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                        format!("|{pident}| {body_s}")
+                    }
+                }
+                Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                    let fident = escape_ident(fn_name);
+                    if elem_ty.is_copy() {
+                        format!("|&__qme_x| {fident}(__qme_x)")
+                    } else {
+                        format!("|__qme_x| {fident}(__qme_x)")
+                    }
+                }
+                other => {
+                    let cs = self.emit_expr(other, env, live_after, tmp_counter)?;
+                    if elem_ty.is_copy() {
+                        format!("|&__qme_x| ({cs})(__qme_x)")
+                    } else {
+                        format!("|__qme_x| ({cs})(__qme_x)")
+                    }
+                }
+            };
+            return Ok(format!("({stream_s}).filter({pred_s})"));
+        }
+        if callee == "map" && args.len() == 2 {
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                LoweredTy::Stream(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let stream_s = self.emit_expr_owned(&args[0], env, &live_after_s, tmp_counter)?;
+            let fn_s = match &args[1] {
+                Expr::Closure { params, body, .. } if params.len() == 1 => {
+                    let p = &params[0];
+                    let pident = escape_ident(&p.name);
+                    let mut inner_env = env.clone();
+                    inner_env.insert(p.name.clone(), VarInfo::owned(elem_ty.clone()));
+                    let body_s =
+                        self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                    format!("|{pident}| {body_s}")
+                }
+                Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                    escape_ident(fn_name)
+                }
+                other => {
+                    let cs = self.emit_expr(other, env, live_after, tmp_counter)?;
+                    format!("|__qme_x| ({cs})(__qme_x)")
+                }
+            };
+            return Ok(format!("({stream_s}).map({fn_s})"));
+        }
+        if callee == "take" && args.len() == 2 {
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            let stream_s = self.emit_expr_owned(&args[0], env, &live_after_s, tmp_counter)?;
+            let count_s = if let Expr::Int(k, _) = &args[1]
+                && *k >= 0
+            {
+                format!("{k}_usize")
+            } else {
+                let cnt_ty = self.infer_expr_ty(&args[1], env);
+                let cs = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
+                if cnt_ty.is_unsigned_int() {
+                    format!("(({cs}) as usize)")
+                } else {
+                    format!("(({cs}).max(0) as usize)")
+                }
+            };
+            return Ok(format!("({stream_s}).take({count_s})"));
+        }
+        if callee == "fold" && args.len() == 3 {
+            if let Some(fused) = self.try_emit_fused_range_pipeline(
+                &args[0],
+                Some((&args[1], &args[2])),
+                env,
+                live_after,
+                tmp_counter,
+            )? {
+                return Ok(fused);
+            }
+            let mut live_after_s = live_after.clone();
+            add_expr_reads(&args[1], &mut live_after_s);
+            add_expr_reads(&args[2], &mut live_after_s);
+            let mut live_after_init = live_after.clone();
+            add_expr_reads(&args[2], &mut live_after_init);
+            let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                LoweredTy::Stream(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let acc_ty = self.infer_expr_ty(&args[1], env);
+            let stream_s = self.emit_expr_owned(&args[0], env, &live_after_s, tmp_counter)?;
+            let init_s = self.emit_expr_owned(&args[1], env, &live_after_init, tmp_counter)?;
+            let step_s = match &args[2] {
+                Expr::Closure { params, body, .. } if params.len() == 2 => {
+                    let pa = &params[0];
+                    let px = &params[1];
+                    let mut inner_env = env.clone();
+                    inner_env.insert(pa.name.clone(), VarInfo::owned(acc_ty.clone()));
+                    inner_env.insert(px.name.clone(), VarInfo::owned(elem_ty.clone()));
+                    let body_s =
+                        self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                    format!(
+                        "|{}, {}| {body_s}",
+                        escape_ident(&pa.name),
+                        escape_ident(&px.name)
+                    )
+                }
+                Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                    escape_ident(fn_name)
+                }
+                other => {
+                    let cs = self.emit_expr(other, env, live_after, tmp_counter)?;
+                    format!("|__qme_a, __qme_x| ({cs})(__qme_a, __qme_x)")
+                }
+            };
+            return Ok(format!("({stream_s}).fold({init_s}, {step_s})"));
+        }
+        if callee == "sum" && args.len() == 1 {
+            if let Some(fused) = self.try_emit_fused_range_pipeline(
+                &args[0],
+                None,
+                env,
+                live_after,
+                tmp_counter,
+            )? {
+                return Ok(fused);
+            }
+            let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                LoweredTy::Stream(et) => *et,
+                _ => LoweredTy::Int,
+            };
+            let stream_s = self.emit_expr_owned(&args[0], env, live_after, tmp_counter)?;
+            let sum_ty = match elem_ty {
+                LoweredTy::Float => "f64",
+                _ => it,
+            };
+            return Ok(format!("({stream_s}).sum::<{sum_ty}>()"));
+        }
+
+        // Local closure variable call `f(args...)`
+        if let Some(VarInfo {
+            ty: LoweredTy::Closure(param_tys, _),
+            ..
+        }) = env.get(callee)
+        {
+            let mut emitted_args = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let mut live_i = live_after.clone();
+                for rem in &args[i + 1..] {
+                    add_expr_reads(rem, &mut live_i);
+                }
+                let pty = param_tys.get(i).cloned().unwrap_or(LoweredTy::Unknown);
+                let arg_ty = self.infer_expr_ty(arg, env);
+                let s = self.emit_expr_owned(arg, env, &live_i, tmp_counter)?;
+                emitted_args.push(self.coerce_int_str(s, &arg_ty, &pty));
+            }
+            return Ok(format!(
+                "({})({})",
+                escape_ident(callee),
+                emitted_args.join(", ")
+            ));
+        }
 
         // User-defined or extern function call with borrow/move/clone/capability dispatch.
         if let Some(sig) = self.fn_sigs.get(callee) {
@@ -4328,6 +4689,258 @@ impl<'a> RustEmitter<'a> {
         Err(format!(
             "unknown callee `{callee}` during native Rust codegen"
         ))
+    }
+
+    /// Deforests a complete `range(lo, hi) |> (filter | map | take)* |> (fold | sum)` pipeline
+    /// directly into a single zero-allocation Rust `for` loop so LLVM auto-vectorizes it
+    /// identically to hand-written Rust (`~1.00x`).
+    fn try_emit_fused_range_pipeline(
+        &self,
+        stream_expr: &Expr,
+        fold_args: Option<(&Expr, &Expr)>,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<Option<String>, String> {
+        enum Stage<'a> {
+            Filter(&'a Expr),
+            Map(&'a Expr),
+            Take(&'a Expr),
+        }
+
+        let mut stages = Vec::new();
+        let mut cur = stream_expr;
+        let (lo_expr, hi_expr) = loop {
+            match cur {
+                Expr::Call { callee, args, .. } if callee == "range" && args.len() == 2 => {
+                    stages.reverse();
+                    break (&args[0], &args[1]);
+                }
+                Expr::Call { callee, args, .. } if callee == "filter" && args.len() == 2 => {
+                    stages.push(Stage::Filter(&args[1]));
+                    cur = &args[0];
+                }
+                Expr::Call { callee, args, .. } if callee == "map" && args.len() == 2 => {
+                    stages.push(Stage::Map(&args[1]));
+                    cur = &args[0];
+                }
+                Expr::Call { callee, args, .. } if callee == "take" && args.len() == 2 => {
+                    stages.push(Stage::Take(&args[1]));
+                    cur = &args[0];
+                }
+                _ => return Ok(None),
+            }
+        };
+
+        let it = self.int_ty();
+        let mut init_live = live_after.clone();
+        add_expr_reads(stream_expr, &mut init_live);
+        if let Some((init_e, step_e)) = fold_args {
+            add_expr_reads(init_e, &mut init_live);
+            add_expr_reads(step_e, &mut init_live);
+        }
+
+        let lo_ty = self.infer_expr_ty(lo_expr, env);
+        let hi_ty = self.infer_expr_ty(hi_expr, env);
+        let lo_s = self.coerce_int_str(
+            self.emit_expr(lo_expr, env, &init_live, tmp_counter)?,
+            &lo_ty,
+            &LoweredTy::Int,
+        );
+        let hi_s = self.coerce_int_str(
+            self.emit_expr(hi_expr, env, &init_live, tmp_counter)?,
+            &hi_ty,
+            &LoweredTy::Int,
+        );
+
+        let acc_var = next_tmp(tmp_counter, "acc");
+        let mut elem_ty = LoweredTy::Int;
+        let mut pre_stmts = Vec::new();
+        let mut pre_guards = Vec::new();
+        let mut body_stmts = Vec::new();
+        let mut post_step_stmts = Vec::new();
+        let mut open_if_braces = 0usize;
+
+        let mut cur_var = next_tmp(tmp_counter, "x");
+        let loop_var = cur_var.clone();
+
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            match stage {
+                Stage::Filter(pred_expr) => {
+                    let cond_s = match pred_expr {
+                        Expr::Closure { params, body, .. } if params.len() == 1 => {
+                            let mut inner_env = env.clone();
+                            inner_env.insert(
+                                params[0].name.clone(),
+                                VarInfo::owned(elem_ty.clone()),
+                            );
+                            let p_ident = escape_ident(&params[0].name);
+                            let pred_body = self.emit_expr(
+                                body,
+                                &inner_env,
+                                &LiveSet::new(),
+                                tmp_counter,
+                            )?;
+                            if p_ident == cur_var {
+                                pred_body
+                            } else {
+                                format!("{{ let {p_ident} = {cur_var}; {pred_body} }}")
+                            }
+                        }
+                        Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                            let fident = escape_ident(fn_name);
+                            if elem_ty.is_copy() {
+                                format!("{fident}({cur_var})")
+                            } else {
+                                format!("{fident}(&{cur_var})")
+                            }
+                        }
+                        other => {
+                            let cs = self.emit_expr(other, env, &init_live, tmp_counter)?;
+                            format!("({cs})({cur_var})")
+                        }
+                    };
+                    body_stmts.push(format!("if {cond_s} {{"));
+                    open_if_braces += 1;
+                }
+                Stage::Map(fn_expr) => {
+                    let next_var = next_tmp(tmp_counter, "m");
+                    let (mapped_s, next_ty) = match fn_expr {
+                        Expr::Closure { params, body, .. } if params.len() == 1 => {
+                            let mut inner_env = env.clone();
+                            inner_env.insert(
+                                params[0].name.clone(),
+                                VarInfo::owned(elem_ty.clone()),
+                            );
+                            let nty = self.infer_expr_ty(body, &inner_env);
+                            let p_ident = escape_ident(&params[0].name);
+                            let map_body = self.emit_expr_owned(
+                                body,
+                                &inner_env,
+                                &LiveSet::new(),
+                                tmp_counter,
+                            )?;
+                            let expr_s = if p_ident == cur_var {
+                                map_body
+                            } else {
+                                format!("{{ let {p_ident} = {cur_var}; {map_body} }}")
+                            };
+                            (expr_s, nty)
+                        }
+                        Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                            let fident = escape_ident(fn_name);
+                            let nty = self.fn_sigs[fn_name].ret_ty.clone();
+                            (format!("{fident}({cur_var})"), nty)
+                        }
+                        other => {
+                            let cs = self.emit_expr(other, env, &init_live, tmp_counter)?;
+                            let nty = match self.infer_expr_ty(other, env) {
+                                LoweredTy::Closure(_, ret) => *ret,
+                                _ => LoweredTy::Int,
+                            };
+                            (format!("({cs})({cur_var})"), nty)
+                        }
+                    };
+                    body_stmts.push(format!("let {next_var} = {mapped_s};"));
+                    cur_var = next_var;
+                    elem_ty = next_ty;
+                }
+                Stage::Take(cnt_expr) => {
+                    let rem_var = next_tmp(tmp_counter, "rem");
+                    let cnt_s = if let Expr::Int(k, _) = cnt_expr
+                        && *k >= 0
+                    {
+                        format!("{k}_usize")
+                    } else {
+                        let cnt_ty = self.infer_expr_ty(cnt_expr, env);
+                        let cs = self.emit_expr(cnt_expr, env, &init_live, tmp_counter)?;
+                        if cnt_ty.is_unsigned_int() {
+                            format!("(({cs}) as usize)")
+                        } else {
+                            format!("(({cs}).max(0) as usize)")
+                        }
+                    };
+                    pre_stmts.push(format!("let mut {rem_var}: usize = {cnt_s};"));
+                    pre_guards.push(format!("{rem_var} > 0"));
+                    if stage_idx + 1 == stages.len() {
+                        post_step_stmts.push(format!("{rem_var} -= 1; if {rem_var} == 0 {{ break; }}"));
+                    } else {
+                        body_stmts.push(format!("if {rem_var} == 0 {{ break; }} {rem_var} -= 1;"));
+                    }
+                }
+            }
+        }
+
+        let (init_decl, step_stmt) = if let Some((init_expr, step_expr)) = fold_args {
+            let acc_ty = self.infer_expr_ty(init_expr, env);
+            let init_s = self.emit_expr_owned(init_expr, env, &init_live, tmp_counter)?;
+            let step_s = match step_expr {
+                Expr::Closure { params, body, .. } if params.len() == 2 => {
+                    let mut inner_env = env.clone();
+                    inner_env.insert(params[0].name.clone(), VarInfo::owned(acc_ty.clone()));
+                    inner_env.insert(params[1].name.clone(), VarInfo::owned(elem_ty.clone()));
+                    let pa = escape_ident(&params[0].name);
+                    let px = escape_ident(&params[1].name);
+                    let step_body = self.emit_expr_owned(
+                        body,
+                        &inner_env,
+                        &LiveSet::new(),
+                        tmp_counter,
+                    )?;
+                    format!(
+                        "{acc_var} = {{ let {pa} = {acc_var}; let {px} = {cur_var}; {step_body} }};"
+                    )
+                }
+                Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                    format!("{acc_var} = {}({acc_var}, {cur_var});", escape_ident(fn_name))
+                }
+                other => {
+                    let cs = self.emit_expr(other, env, &init_live, tmp_counter)?;
+                    format!("{acc_var} = ({cs})({acc_var}, {cur_var});")
+                }
+            };
+            (format!("let mut {acc_var} = {init_s};"), step_s)
+        } else {
+            let zero = match elem_ty {
+                LoweredTy::Float => "0.0_f64".to_string(),
+                _ => format!("0_{it}"),
+            };
+            (
+                format!("let mut {acc_var} = {zero};"),
+                format!("{acc_var} += {cur_var};"),
+            )
+        };
+
+        let mut out = String::from("{ ");
+        out.push_str(&init_decl);
+        for ps in &pre_stmts {
+            out.push(' ');
+            out.push_str(ps);
+        }
+        if !pre_guards.is_empty() {
+            let _ = write!(out, " if {} {{", pre_guards.join(" && "));
+        }
+        let _ = write!(out, " for {loop_var} in ({lo_s})..({hi_s}) {{ ");
+        for bs in &body_stmts {
+            out.push_str(bs);
+            out.push(' ');
+        }
+        out.push_str(&step_stmt);
+        for ps in &post_step_stmts {
+            out.push(' ');
+            out.push_str(ps);
+        }
+        for _ in 0..open_if_braces {
+            out.push_str(" }");
+        }
+        out.push_str(" }");
+        if !pre_guards.is_empty() {
+            out.push_str(" }");
+        }
+        out.push(' ');
+        out.push_str(&acc_var);
+        out.push_str(" }");
+        Ok(Some(out))
     }
 
     fn emit_method_call(
@@ -5400,6 +6013,55 @@ impl<'a> RustEmitter<'a> {
                 if matches!(callee.as_str(), "print_str" | "print_int" | "print_float") {
                     return LoweredTy::Unit;
                 }
+                if callee == "force" && args.len() == 1 {
+                    return match self.infer_expr_ty(&args[0], env) {
+                        LoweredTy::LazyOnce(inner) | LoweredTy::LazyMany(inner) => *inner,
+                        _ => LoweredTy::Unknown,
+                    };
+                }
+                if callee == "range" {
+                    return LoweredTy::Stream(Box::new(LoweredTy::Int));
+                }
+                if matches!(callee.as_str(), "filter" | "take") && !args.is_empty() {
+                    return self.infer_expr_ty(&args[0], env);
+                }
+                if callee == "map" && args.len() == 2 {
+                    let elem_ty = match self.infer_expr_ty(&args[0], env) {
+                        LoweredTy::Stream(et) => *et,
+                        _ => LoweredTy::Int,
+                    };
+                    let out_ty = match &args[1] {
+                        Expr::Closure { params, body, .. } if params.len() == 1 => {
+                            let mut inner_env = env.clone();
+                            inner_env.insert(params[0].name.clone(), VarInfo::owned(elem_ty));
+                            self.infer_expr_ty(body, &inner_env)
+                        }
+                        Expr::Var(fn_name, _) if self.fn_sigs.contains_key(fn_name) => {
+                            self.fn_sigs[fn_name].ret_ty.clone()
+                        }
+                        other => match self.infer_expr_ty(other, env) {
+                            LoweredTy::Closure(_, ret) => *ret,
+                            _ => LoweredTy::Int,
+                        },
+                    };
+                    return LoweredTy::Stream(Box::new(out_ty));
+                }
+                if callee == "fold" && args.len() >= 2 {
+                    return self.infer_expr_ty(&args[1], env);
+                }
+                if callee == "sum" && args.len() == 1 {
+                    return match self.infer_expr_ty(&args[0], env) {
+                        LoweredTy::Stream(et) => *et,
+                        _ => LoweredTy::Int,
+                    };
+                }
+                if let Some(VarInfo {
+                    ty: LoweredTy::Closure(_, ret),
+                    ..
+                }) = env.get(callee)
+                {
+                    return (**ret).clone();
+                }
                 if let Some(sig) = self.fn_sigs.get(callee) {
                     if sig.type_params.is_empty() {
                         return sig.ret_ty.clone();
@@ -5455,7 +6117,7 @@ impl<'a> RustEmitter<'a> {
                 LoweredTy::Tuple(elems) => field
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| elems.get(i).cloned())
+                    .and_then(|idx| elems.get(idx).cloned())
                     .unwrap_or(LoweredTy::Unknown),
                 LoweredTy::Struct(sname, sargs) => {
                     self.lookup_struct_field_ty(&sname, &sargs, field)
@@ -5472,12 +6134,22 @@ impl<'a> RustEmitter<'a> {
                     .unwrap_or(LoweredTy::Int);
                 LoweredTy::Array(Box::new(elem_ty))
             }
-            Expr::StructLit { name, fields, .. } => {
+            Expr::StructLit {
+                name, fields, base, ..
+            } => {
                 if let Some(st) = self.structs.get(name)
                     && !st.type_params.is_empty()
                 {
                     let tps: BTreeSet<String> = st.type_params.iter().cloned().collect();
                     let mut subst = BTreeMap::new();
+                    if let Some(b) = base
+                        && let LoweredTy::Struct(bn, bargs) = self.infer_expr_ty(b, env)
+                        && bn == *name
+                    {
+                        for (tp, ba) in st.type_params.iter().zip(bargs) {
+                            subst.entry(tp.clone()).or_insert(ba);
+                        }
+                    }
                     for (fname, fexpr) in fields {
                         if let Some(sf) = st.fields.iter().find(|f| f.name == *fname) {
                             let pat = lower_type_expr(&sf.ty, &self.structs, &self.enums, &tps);
@@ -5524,7 +6196,22 @@ impl<'a> RustEmitter<'a> {
                 }
                 LoweredTy::Unknown
             }
-            Expr::Closure { .. } | Expr::Thunk { .. } => LoweredTy::Unknown,
+            Expr::Closure { params, body, .. } => {
+                let mut inner_env = env.clone();
+                let mut ptys = Vec::with_capacity(params.len());
+                for p in params {
+                    let pty = self.lower_type(&p.ty);
+                    inner_env.insert(p.name.clone(), VarInfo::owned(pty.clone()));
+                    ptys.push(pty);
+                }
+                let rty = self.infer_expr_ty(body, &inner_env);
+                LoweredTy::Closure(ptys, Box::new(rty))
+            }
+            Expr::Thunk { .. } => LoweredTy::Unknown,
+            Expr::Lazy { body, .. } => {
+                let inner = self.infer_expr_ty(body, env);
+                LoweredTy::LazyMany(Box::new(inner))
+            }
         }
     }
 
@@ -5704,6 +6391,12 @@ fn lower_type_expr(
                     .map(|t| lower_type_expr(t, structs, enums, type_params))
                     .unwrap_or(LoweredTy::Int);
                 LoweredTy::Array(Box::new(elem))
+            } else if name == "Stream" {
+                let elem = type_args
+                    .first()
+                    .map(|t| lower_type_expr(t, structs, enums, type_params))
+                    .unwrap_or(LoweredTy::Int);
+                LoweredTy::Stream(Box::new(elem))
             } else if structs.contains_key(name) {
                 let args = type_args
                     .iter()
@@ -5720,7 +6413,22 @@ fn lower_type_expr(
                 LoweredTy::Int
             }
         }
-        TypeKind::Fn { .. } => LoweredTy::Unknown,
+        TypeKind::Fn { params, ret, .. } => LoweredTy::Closure(
+            params
+                .iter()
+                .map(|p| lower_type_expr(p, structs, enums, type_params))
+                .collect(),
+            Box::new(lower_type_expr(ret, structs, enums, type_params)),
+        ),
+        TypeKind::Lazy(inner) => {
+            let lowered = lower_type_expr(inner, structs, enums, type_params);
+            if ty.mode.linearity == Linearity::Once {
+                LoweredTy::LazyOnce(Box::new(lowered))
+            } else {
+                LoweredTy::LazyMany(Box::new(lowered))
+            }
+        }
+        TypeKind::Infer => LoweredTy::Unknown,
     }
 }
 
@@ -6195,9 +6903,9 @@ fn expr_needs_owned(
         | Expr::Forall { .. }
         | Expr::Exists { .. } => false,
         Expr::Var(name, _) => in_owned_pos && tracked.contains(name),
-        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
-            expr_needs_owned(operand, tracked, owned, false)
-        }
+        Expr::Unary { operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => expr_needs_owned(operand, tracked, owned, false),
         Expr::Binary { lhs, rhs, .. } => {
             expr_needs_owned(lhs, tracked, owned, false)
                 || expr_needs_owned(rhs, tracked, owned, false)
@@ -6215,9 +6923,13 @@ fn expr_needs_owned(
         Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => elems
             .iter()
             .any(|e| expr_needs_owned(e, tracked, owned, true)),
-        Expr::StructLit { fields, .. } => fields
-            .iter()
-            .any(|(_, v)| expr_needs_owned(v, tracked, owned, true)),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref()
+                .is_some_and(|b| expr_needs_owned(b, tracked, owned, true))
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_needs_owned(v, tracked, owned, true))
+        }
         Expr::Call { callee, args, .. } => {
             if callee == "Array::clone"
                 || matches!(
@@ -6384,66 +7096,91 @@ fn is_borrow_expr(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
     }
 }
 
-fn scan_builtin_helpers(fns: &[&FnDecl]) -> (bool, bool) {
+fn scan_builtin_helpers(fns: &[&FnDecl]) -> (bool, bool, bool) {
     let mut cs = false;
     let mut css = false;
+    let mut many_lazy = false;
     for f in fns {
-        scan_block_helpers(&f.body, &mut cs, &mut css);
+        for p in &f.params {
+            if matches!(p.ty.kind, TypeKind::Lazy(_)) && p.mode.linearity != Linearity::Once {
+                many_lazy = true;
+            }
+        }
+        if matches!(f.ret_ty.kind, TypeKind::Lazy(_)) && f.ret_ty.mode.linearity != Linearity::Once
+        {
+            many_lazy = true;
+        }
+        scan_block_helpers(&f.body, &mut cs, &mut css, &mut many_lazy);
     }
-    (cs, css)
+    (cs, css, many_lazy)
 }
 
-fn scan_block_helpers(block: &Block, cs: &mut bool, css: &mut bool) {
+fn scan_block_helpers(block: &Block, cs: &mut bool, css: &mut bool, many_lazy: &mut bool) {
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { value, .. }
-            | Stmt::LetTuple { value, .. }
+            Stmt::Let {
+                mode, ty, value, ..
+            } => {
+                if let Expr::Lazy { body, .. } = value {
+                    let is_once = mode.linearity == Linearity::Once
+                        || ty
+                            .as_ref()
+                            .is_some_and(|t| t.mode.linearity == Linearity::Once);
+                    if !is_once {
+                        *many_lazy = true;
+                    }
+                    scan_expr_helpers(body, cs, css, many_lazy);
+                } else {
+                    scan_expr_helpers(value, cs, css, many_lazy);
+                }
+            }
+            Stmt::LetTuple { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::FieldAssign { value, .. }
-            | Stmt::Return { value, .. } => scan_expr_helpers(value, cs, css),
+            | Stmt::Return { value, .. } => scan_expr_helpers(value, cs, css, many_lazy),
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
-                scan_expr_helpers(index, cs, css);
-                scan_expr_helpers(value, cs, css);
+                scan_expr_helpers(index, cs, css, many_lazy);
+                scan_expr_helpers(value, cs, css, many_lazy);
             }
             Stmt::Defer { cleanup, body, .. } => {
-                scan_expr_helpers(cleanup, cs, css);
-                scan_block_helpers(body, cs, css);
+                scan_expr_helpers(cleanup, cs, css, many_lazy);
+                scan_block_helpers(body, cs, css, many_lazy);
             }
             Stmt::For {
                 start, end, body, ..
             } => {
-                scan_expr_helpers(start, cs, css);
-                scan_expr_helpers(end, cs, css);
-                scan_block_helpers(body, cs, css);
+                scan_expr_helpers(start, cs, css, many_lazy);
+                scan_expr_helpers(end, cs, css, many_lazy);
+                scan_block_helpers(body, cs, css, many_lazy);
             }
             Stmt::While { cond, body, .. } => {
-                scan_expr_helpers(cond, cs, css);
-                scan_block_helpers(body, cs, css);
+                scan_expr_helpers(cond, cs, css, many_lazy);
+                scan_block_helpers(body, cs, css, many_lazy);
             }
-            Stmt::Loop { body, .. } => scan_block_helpers(body, cs, css),
+            Stmt::Loop { body, .. } => scan_block_helpers(body, cs, css, many_lazy),
             Stmt::If {
                 cond,
                 then_block,
                 else_block,
                 ..
             } => {
-                scan_expr_helpers(cond, cs, css);
-                scan_block_helpers(then_block, cs, css);
+                scan_expr_helpers(cond, cs, css, many_lazy);
+                scan_block_helpers(then_block, cs, css, many_lazy);
                 if let Some(eb) = else_block {
-                    scan_block_helpers(eb, cs, css);
+                    scan_block_helpers(eb, cs, css, many_lazy);
                 }
             }
-            Stmt::Expr { expr, .. } => scan_expr_helpers(expr, cs, css),
+            Stmt::Expr { expr, .. } => scan_expr_helpers(expr, cs, css, many_lazy),
             Stmt::ObsBlock { .. } | Stmt::ProofBlock { .. } => {}
         }
     }
     if let Some(tail) = &block.tail_expr {
-        scan_expr_helpers(tail, cs, css);
+        scan_expr_helpers(tail, cs, css, many_lazy);
     }
 }
 
-fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool) {
+fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool, many_lazy: &mut bool) {
     match expr {
         Expr::Call { callee, args, .. } => {
             if callee == "carry_split" {
@@ -6452,56 +7189,374 @@ fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool) {
                 *css = true;
             }
             for a in args {
-                scan_expr_helpers(a, cs, css);
+                scan_expr_helpers(a, cs, css, many_lazy);
             }
         }
         Expr::Binary { lhs, rhs, .. } => {
-            scan_expr_helpers(lhs, cs, css);
-            scan_expr_helpers(rhs, cs, css);
+            scan_expr_helpers(lhs, cs, css, many_lazy);
+            scan_expr_helpers(rhs, cs, css, many_lazy);
         }
         Expr::Unary { operand, .. }
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
-        | Expr::Thunk { body: operand, .. } => scan_expr_helpers(operand, cs, css),
+        | Expr::Thunk { body: operand, .. } => scan_expr_helpers(operand, cs, css, many_lazy),
+        Expr::Lazy { body, .. } => {
+            *many_lazy = true;
+            scan_expr_helpers(body, cs, css, many_lazy);
+        }
         Expr::MethodCall { receiver, args, .. } => {
-            scan_expr_helpers(receiver, cs, css);
+            scan_expr_helpers(receiver, cs, css, many_lazy);
             for a in args {
-                scan_expr_helpers(a, cs, css);
+                scan_expr_helpers(a, cs, css, many_lazy);
             }
         }
         Expr::Index { base, index, .. } => {
-            scan_expr_helpers(base, cs, css);
-            scan_expr_helpers(index, cs, css);
+            scan_expr_helpers(base, cs, css, many_lazy);
+            scan_expr_helpers(index, cs, css, many_lazy);
         }
         Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
             for a in args {
-                scan_expr_helpers(a, cs, css);
+                scan_expr_helpers(a, cs, css, many_lazy);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                scan_expr_helpers(b, cs, css, many_lazy);
+            }
             for (_, v) in fields {
-                scan_expr_helpers(v, cs, css);
+                scan_expr_helpers(v, cs, css, many_lazy);
             }
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            scan_expr_helpers(scrutinee, cs, css);
+            scan_expr_helpers(scrutinee, cs, css, many_lazy);
             for a in arms {
                 if let Some(g) = &a.guard {
-                    scan_expr_helpers(g, cs, css);
+                    scan_expr_helpers(g, cs, css, many_lazy);
                 }
-                scan_expr_helpers(&a.body, cs, css);
+                scan_expr_helpers(&a.body, cs, css, many_lazy);
             }
         }
         Expr::Region { body, .. } | Expr::Block(body) => {
-            scan_block_helpers(body, cs, css);
+            scan_block_helpers(body, cs, css, many_lazy);
         }
         Expr::Provide { clauses, body, .. } => {
             for c in clauses {
-                scan_block_helpers(&c.body, cs, css);
+                scan_block_helpers(&c.body, cs, css, many_lazy);
             }
-            scan_block_helpers(body, cs, css);
+            scan_block_helpers(body, cs, css, many_lazy);
+        }
+        _ => {}
+    }
+}
+
+/// Returns true iff `expr` references any variable currently stored in a `LocalCell` (RefCell)
+/// or borrowed ref, in which case a lazy closure should borrow (`||`) rather than `move ||`.
+fn expr_captures_local_cell(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+    let mut reads = LiveSet::new();
+    add_expr_reads(expr, &mut reads);
+    let mut written = BTreeSet::new();
+    collect_written_vars_in_expr(expr, &BTreeSet::new(), &mut written);
+    for v in &written {
+        if let Some(info) = env.get(v)
+            && matches!(info.capture, CaptureKind::LocalCell(_) | CaptureKind::SelfCell)
+        {
+            return true;
+        }
+    }
+    for lp in &reads {
+        let v = match lp {
+            LivePlace::Whole(v) | LivePlace::Field(v, _) => v,
+        };
+        if let Some(info) = env.get(v)
+            && (matches!(info.capture, CaptureKind::LocalCell(_) | CaptureKind::SelfCell)
+                || info.is_borrowed)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collects outer mutable variable names that are mutated inside any `Expr::Lazy` or `Expr::Closure`
+/// within `block`, so codegen promotes them to `std::cell::RefCell<T>` (`CaptureKind::LocalCell`).
+fn collect_lazy_mutated_vars_block(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. }
+            | Stmt::Expr { expr: value, .. } => collect_lazy_mutated_vars_expr(value, out),
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_lazy_mutated_vars_expr(index, out);
+                collect_lazy_mutated_vars_expr(value, out);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_lazy_mutated_vars_expr(cleanup, out);
+                collect_lazy_mutated_vars_block(body, out);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_lazy_mutated_vars_expr(start, out);
+                collect_lazy_mutated_vars_expr(end, out);
+                collect_lazy_mutated_vars_block(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_lazy_mutated_vars_expr(cond, out);
+                collect_lazy_mutated_vars_block(body, out);
+            }
+            Stmt::Loop { body, .. } => collect_lazy_mutated_vars_block(body, out),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_lazy_mutated_vars_expr(cond, out);
+                collect_lazy_mutated_vars_block(then_block, out);
+                if let Some(eb) = else_block {
+                    collect_lazy_mutated_vars_block(eb, out);
+                }
+            }
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_lazy_mutated_vars_expr(tail, out);
+    }
+}
+
+fn collect_lazy_mutated_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Lazy { body, .. } => {
+            collect_written_vars_in_expr(body, &BTreeSet::new(), out);
+        }
+        Expr::Closure { params, body, .. } => {
+            let bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            collect_written_vars_in_expr(body, &bound, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_lazy_mutated_vars_expr(lhs, out);
+            collect_lazy_mutated_vars_expr(rhs, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Thunk { body: operand, .. } => collect_lazy_mutated_vars_expr(operand, out),
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_lazy_mutated_vars_expr(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_lazy_mutated_vars_expr(receiver, out);
+            for a in args {
+                collect_lazy_mutated_vars_expr(a, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_lazy_mutated_vars_expr(base, out);
+            collect_lazy_mutated_vars_expr(index, out);
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_lazy_mutated_vars_expr(b, out);
+            }
+            for (_, v) in fields {
+                collect_lazy_mutated_vars_expr(v, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_lazy_mutated_vars_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_lazy_mutated_vars_expr(g, out);
+                }
+                collect_lazy_mutated_vars_expr(&a.body, out);
+            }
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => collect_lazy_mutated_vars_block(body, out),
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                collect_lazy_mutated_vars_block(&c.body, out);
+            }
+            collect_lazy_mutated_vars_block(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_written_vars_in_block(
+    block: &Block,
+    bound: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut inner = bound.clone();
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                collect_written_vars_in_expr(value, &inner, out);
+                inner.insert(name.clone());
+            }
+            Stmt::LetTuple {
+                bindings, value, ..
+            } => {
+                collect_written_vars_in_expr(value, &inner, out);
+                for b in bindings {
+                    if b.name != "_" {
+                        inner.insert(b.name.clone());
+                    }
+                }
+            }
+            Stmt::Assign { name, value, .. } => {
+                if !inner.contains(name) {
+                    out.insert(name.clone());
+                }
+                collect_written_vars_in_expr(value, &inner, out);
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                if !inner.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_written_vars_in_expr(index, &inner, out);
+                collect_written_vars_in_expr(value, &inner, out);
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                if !inner.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_written_vars_in_expr(value, &inner, out);
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+                collect_written_vars_in_expr(value, &inner, out);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_written_vars_in_expr(cleanup, &inner, out);
+                collect_written_vars_in_block(body, &inner, out);
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                collect_written_vars_in_expr(start, &inner, out);
+                collect_written_vars_in_expr(end, &inner, out);
+                let mut fb = inner.clone();
+                fb.insert(var.clone());
+                collect_written_vars_in_block(body, &fb, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_written_vars_in_expr(cond, &inner, out);
+                collect_written_vars_in_block(body, &inner, out);
+            }
+            Stmt::Loop { body, .. } => collect_written_vars_in_block(body, &inner, out),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_written_vars_in_expr(cond, &inner, out);
+                collect_written_vars_in_block(then_block, &inner, out);
+                if let Some(eb) = else_block {
+                    collect_written_vars_in_block(eb, &inner, out);
+                }
+            }
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_written_vars_in_expr(tail, &inner, out);
+    }
+}
+
+fn collect_written_vars_in_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Block(b) | Expr::Region { body: b, .. } => collect_written_vars_in_block(b, bound, out),
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                let mut cb = bound.clone();
+                for p in &c.params {
+                    cb.insert(p.name.clone());
+                }
+                collect_written_vars_in_block(&c.body, &cb, out);
+            }
+            collect_written_vars_in_block(body, bound, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_written_vars_in_expr(lhs, bound, out);
+            collect_written_vars_in_expr(rhs, bound, out);
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => collect_written_vars_in_expr(operand, bound, out),
+        Expr::Call { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_written_vars_in_expr(a, bound, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_written_vars_in_expr(receiver, bound, out);
+            for a in args {
+                collect_written_vars_in_expr(a, bound, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_written_vars_in_expr(base, bound, out);
+            collect_written_vars_in_expr(index, bound, out);
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_written_vars_in_expr(b, bound, out);
+            }
+            for (_, v) in fields {
+                collect_written_vars_in_expr(v, bound, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_written_vars_in_expr(scrutinee, bound, out);
+            for a in arms {
+                let mut ab = bound.clone();
+                collect_pattern_vars(&a.pattern, &mut ab);
+                if let Some(g) = &a.guard {
+                    collect_written_vars_in_expr(g, &ab, out);
+                }
+                collect_written_vars_in_expr(&a.body, &ab, out);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut cb = bound.clone();
+            for p in params {
+                cb.insert(p.name.clone());
+            }
+            collect_written_vars_in_expr(body, &cb, out);
         }
         _ => {}
     }

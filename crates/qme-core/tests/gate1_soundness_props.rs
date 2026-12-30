@@ -1664,14 +1664,17 @@ fn expr_contains_grade0(expr: &Expr) -> bool {
         | Expr::Str(_, _)
         | Expr::Var(_, _) => false,
         Expr::Binary { lhs, rhs, .. } => expr_contains_grade0(lhs) || expr_contains_grade0(rhs),
-        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
-            expr_contains_grade0(operand)
-        }
+        Expr::Unary { operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => expr_contains_grade0(operand),
         Expr::Call { args, .. }
         | Expr::Tuple(args, _)
         | Expr::ArrayLit(args, _)
         | Expr::Perform { args, .. } => args.iter().any(expr_contains_grade0),
-        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_contains_grade0(v)),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().is_some_and(expr_contains_grade0)
+                || fields.iter().any(|(_, v)| expr_contains_grade0(v))
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {

@@ -37,8 +37,10 @@ jobs:
         run: sha256sum -c specs/SHA256SUMS
       - name: Build fail-closed qme-hooks release binary
         run: cargo build --release -p qme-hooks
-      - name: Strict Clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Strict Clippy lints (native + wasm32)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p qme-web --target wasm32-unknown-unknown -- -D warnings
       - name: Workspace unit, integration, and doc tests (non-Lean)
         run: cargo test --workspace -- --skip gate2_runs_end_to_end_and_passes_on_workspace --skip gate2_fails_closed_on_banned_lean_sorry_in_isolated_workspace
       - name: Governance & .qme adversarial soundness suite
@@ -81,7 +83,11 @@ jobs:
           cargo test --release -p qme-core --test m4_soundness_smt -- --nocapture
           cargo test --release -p qme-core --test m4_compiled_effects -- --nocapture
           cargo test --release -p qme-core --test m4_user_handlers_and_io -- --nocapture
+          cargo test --release -p qme-core --test m5_functional_lazy -- --nocapture
           cargo test --release -p qme-harness --test m4_cranelift_tests -- --nocapture
+          cargo test --release -p qme-harness --test m5_cli_tests -- --nocapture
+          cargo test --release -p qme-harness --test m5_lsp_tests -- --nocapture
+          cargo test --release -p qme-web -- --nocapture
           cargo test --release -p qme-core --test tree_perf_bench -- --nocapture
           cargo test --release -p qme-core --test native_codegen_bench -- --nocapture
           cargo test --release -p qme-salsa --test cross_module_compile_scale -- --nocapture

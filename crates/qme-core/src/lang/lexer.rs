@@ -49,6 +49,7 @@ pub enum TokenKind {
     OrOr,
     Arrow,
     FatArrow,
+    PipeGt,
     Eof,
 }
 
@@ -107,8 +108,12 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
             i += 2;
             col += 2;
             while i < len && bytes[i] != b'\n' {
-                i += 1;
-                col += 1;
+                if let Some(ch) = source[i..].chars().next() {
+                    i += ch.len_utf8();
+                    col += 1;
+                } else {
+                    break;
+                }
             }
             extract_expect_directive(&source[start..i], &mut expected_errors);
             continue;
@@ -122,8 +127,12 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
             i += 1;
             col += 1;
             while i < len && bytes[i] != b'\n' {
-                i += 1;
-                col += 1;
+                if let Some(ch) = source[i..].chars().next() {
+                    i += ch.len_utf8();
+                    col += 1;
+                } else {
+                    break;
+                }
             }
             extract_expect_directive(&source[start..i], &mut expected_errors);
             continue;
@@ -148,9 +157,11 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
                     depth -= 1;
                     i += 2;
                     col += 2;
-                } else {
-                    i += 1;
+                } else if let Some(ch) = source[i..].chars().next() {
+                    i += ch.len_utf8();
                     col += 1;
+                } else {
+                    break;
                 }
             }
             if depth > 0 {
@@ -190,6 +201,7 @@ pub fn lex(source: &str) -> Result<LexOutput, LexError> {
                 (b'!', b'=') => Some(TokenKind::BangEq),
                 (b'&', b'&') => Some(TokenKind::AndAnd),
                 (b'|', b'|') => Some(TokenKind::OrOr),
+                (b'|', b'>') => Some(TokenKind::PipeGt),
                 (b'-', b'>') => Some(TokenKind::Arrow),
                 (b'=', b'>') => Some(TokenKind::FatArrow),
                 _ => None,

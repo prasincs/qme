@@ -339,6 +339,9 @@ struct Checker {
     resume_stack: Vec<ResumeContext>,
     handler_mutated_stack: Vec<BTreeSet<String>>,
     multishot_outer_ids_stack: Vec<BTreeSet<u64>>,
+    expected_lazy_linearity: Vec<Linearity>,
+    lazy_purity_by_binding: BTreeMap<u64, (BTreeSet<String>, bool)>,
+    fn_ret_lazy_purity: BTreeMap<String, (BTreeSet<String>, bool)>,
     smt_discharged: usize,
 }
 
@@ -716,6 +719,8 @@ impl Checker {
             Universe::Exec
         };
 
+        self.expected_lazy_linearity
+            .push(func.ret_ty.mode.linearity);
         let block_res = self.check_block(
             &func.body,
             &mut env,
@@ -728,6 +733,15 @@ impl Checker {
             &mut smt_facts,
             &func.name,
         );
+        self.expected_lazy_linearity.pop();
+
+        if matches!(unwrap_refined(&func.ret_ty).kind, TypeKind::Lazy(_)) {
+            let (leffs, lio) = self.block_lazy_purity(&func.body, &env);
+            if lio || !leffs.is_empty() {
+                self.fn_ret_lazy_purity
+                    .insert(func.name.clone(), (leffs, lio));
+            }
+        }
 
         // Enforce tail-expression return type compatibility when the function body yields a tail expression
         if let Some(ref tail) = func.body.tail_expr
@@ -784,17 +798,32 @@ impl Checker {
         if b.grade.is_erased() || b.cap_effect.is_some() {
             return;
         }
-        let requires_use =
-            b.mode.linearity == Linearity::Once || matches!(b.grade, Grade::One | Grade::Rel);
+        let requires_use = matches!(b.grade, Grade::One | Grade::Rel)
+            || (b.mode.linearity == Linearity::Once && b.grade != Grade::Aff);
         if requires_use && b.min_runtime_uses == 0 {
-            self.emit(
-                "E-QTT-Linearity",
-                format!(
-                    "linear/once binding `{}` (grade {}, mode {}) was never consumed before scope exit",
-                    b.name, b.grade, b.mode
-                ),
-                span,
-            );
+            let is_lazy = b
+                .ty
+                .as_ref()
+                .is_some_and(|t| matches!(unwrap_refined(t).kind, TypeKind::Lazy(_)));
+            if is_lazy {
+                self.emit(
+                    "E-QTT-LinearDrop",
+                    format!(
+                        "unused linear/once lazy thunk `{}` (grade {}, mode {}) was dropped without calling `force({})`",
+                        b.name, b.grade, b.mode, b.name
+                    ),
+                    span,
+                );
+            } else {
+                self.emit(
+                    "E-QTT-Linearity",
+                    format!(
+                        "linear/once binding `{}` (grade {}, mode {}) was never consumed before scope exit",
+                        b.name, b.grade, b.mode
+                    ),
+                    span,
+                );
+            }
         }
     }
 
@@ -841,6 +870,16 @@ impl Checker {
                     } else {
                         Universe::Exec
                     };
+                    let target_lazy_lin = if mode.linearity == Linearity::Once
+                        || ty
+                            .as_ref()
+                            .is_some_and(|t| t.mode.linearity == Linearity::Once)
+                    {
+                        Linearity::Once
+                    } else {
+                        Linearity::Many
+                    };
+                    self.expected_lazy_linearity.push(target_lazy_lin);
                     let val_info = self.check_expr(
                         value,
                         env,
@@ -850,6 +889,8 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
+                    self.expected_lazy_linearity.pop();
+                    let val_lazy_purity = self.expr_lazy_purity(value, env);
                     if let Err(err) = check_universe_flow(
                         val_info.universe,
                         binding_universe,
@@ -925,8 +966,13 @@ impl Checker {
                         }
                     }
 
+                    let binding_id = self.fresh_id();
+                    if val_lazy_purity.1 || !val_lazy_purity.0.is_empty() {
+                        self.lazy_purity_by_binding
+                            .insert(binding_id, val_lazy_purity);
+                    }
                     let binding = Binding {
-                    id: self.fresh_id(),
+                        id: binding_id,
                         name: name.clone(),
                         mutable: *mutable,
                         ty: resolved_ty,
@@ -1395,8 +1441,8 @@ impl Checker {
                             {
                                 continue;
                             }
-                            let requires_use = b.mode.linearity == Linearity::Once
-                                || matches!(b.grade, Grade::One | Grade::Rel);
+                            let requires_use = matches!(b.grade, Grade::One | Grade::Rel)
+                                || (b.mode.linearity == Linearity::Once && b.grade != Grade::Aff);
                             if requires_use && b.min_runtime_uses == 0 {
                                 self.emit(
                                     "E-QTT-LinearDrop",
@@ -1417,6 +1463,8 @@ impl Checker {
                     }
                 }
                 Stmt::Return { value, span } => {
+                    self.expected_lazy_linearity
+                        .push(expected_ret_ty.map_or(Linearity::Many, |t| t.mode.linearity));
                     let info = self.check_expr(
                         value,
                         env,
@@ -1426,6 +1474,7 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
+                    self.expected_lazy_linearity.pop();
                     if let Err(err) = check_universe_flow(
                         info.universe,
                         target_universe,
@@ -1458,8 +1507,8 @@ impl Checker {
                         if b.grade.is_erased() || b.cap_effect.is_some() {
                             continue;
                         }
-                        let requires_use = b.mode.linearity == Linearity::Once
-                            || matches!(b.grade, Grade::One | Grade::Rel);
+                        let requires_use = matches!(b.grade, Grade::One | Grade::Rel)
+                            || (b.mode.linearity == Linearity::Once && b.grade != Grade::Aff);
                         if requires_use && b.min_runtime_uses == 0 {
                             let defer_note = if b.has_lexical_defer {
                                 " (abort-only `defer` does not run on normal `return`)"
@@ -2487,8 +2536,8 @@ impl Checker {
             Expr::Call { callee, args, span } => {
                 let mut seen_unique_args: BTreeSet<String> = BTreeSet::new();
                 let mut any_arg_secret = false;
-                let mut arg_infos = Vec::with_capacity(args.len());
-                for arg in args {
+                let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(args.len());
+                for (arg_idx, arg) in args.iter().enumerate() {
                     if ctx_universe == Universe::Exec
                         && let Expr::Var(name, arg_span) = arg
                         && let Some(b) = env.get(name)
@@ -2505,15 +2554,127 @@ impl Checker {
                             *arg_span,
                         );
                     }
-                    let a_info = self.check_expr(
-                        arg,
-                        env,
-                        allowed_effects,
-                        ctx_universe,
-                        recorded_bindings,
-                        fn_meta,
-                        smt_facts,
-                    );
+                    // Bidirectional type inference for stream combinator callables (`filter`, `map`, `fold`):
+                    // hydrate `TypeKind::Infer` closure parameters from the stream element / accumulator types,
+                    // and resolve bare function-name references (e.g. `|> map(square)`).
+                    let expected_fn_param_tys: Option<Vec<TypeExpr>> =
+                        if matches!(callee.as_str(), "filter" | "map") && arg_idx == 1 {
+                            let elem_ty = arg_infos
+                                .first()
+                                .and_then(|i| i.ty.as_ref())
+                                .and_then(stream_elem_type)
+                                .unwrap_or_else(TypeExpr::int);
+                            Some(vec![elem_ty])
+                        } else if callee == "fold" && arg_idx == 2 {
+                            let elem_ty = arg_infos
+                                .first()
+                                .and_then(|i| i.ty.as_ref())
+                                .and_then(stream_elem_type)
+                                .unwrap_or_else(TypeExpr::int);
+                            let acc_ty = arg_infos
+                                .get(1)
+                                .and_then(|i| i.ty.clone())
+                                .unwrap_or_else(TypeExpr::int);
+                            Some(vec![acc_ty, elem_ty])
+                        } else {
+                            None
+                        };
+
+                    let a_info = if let Some(ref exp_params) = expected_fn_param_tys {
+                        match arg {
+                            Expr::Closure {
+                                mode,
+                                params,
+                                body,
+                                span: cspan,
+                            } => {
+                                let hydrated_params: Vec<crate::lang::ast::Param> = params
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(pi, p)| {
+                                        if matches!(p.ty.kind, TypeKind::Infer) {
+                                            let inferred = exp_params
+                                                .get(pi)
+                                                .cloned()
+                                                .unwrap_or_else(TypeExpr::int);
+                                            crate::lang::ast::Param {
+                                                name: p.name.clone(),
+                                                grade: p.grade,
+                                                mode: p.mode,
+                                                is_secret: p.is_secret,
+                                                ty: TypeExpr {
+                                                    grade: p.grade,
+                                                    mode: p.mode,
+                                                    is_secret: p.is_secret || inferred.is_secret,
+                                                    kind: inferred.kind,
+                                                },
+                                                span: p.span,
+                                            }
+                                        } else {
+                                            p.clone()
+                                        }
+                                    })
+                                    .collect();
+                                let hydrated = Expr::Closure {
+                                    mode: *mode,
+                                    params: hydrated_params,
+                                    body: body.clone(),
+                                    span: *cspan,
+                                };
+                                self.check_expr(
+                                    &hydrated,
+                                    env,
+                                    allowed_effects,
+                                    ctx_universe,
+                                    recorded_bindings,
+                                    fn_meta,
+                                    smt_facts,
+                                )
+                            }
+                            Expr::Var(fn_name, _)
+                                if !env.contains_key(fn_name)
+                                    && self.fn_sigs.contains_key(fn_name) =>
+                            {
+                                let sig = &self.fn_sigs[fn_name];
+                                ExprInfo {
+                                    ty: Some(TypeExpr {
+                                        grade: Grade::Omega,
+                                        mode: Mode::global_shared(),
+                                        is_secret: false,
+                                        kind: TypeKind::Fn {
+                                            closure_mode: Mode::global_shared(),
+                                            params: sig.params.clone(),
+                                            ret: Box::new(sig.ret_ty.clone()),
+                                            effects: sig.effects.clone(),
+                                        },
+                                    }),
+                                    universe: Universe::Exec,
+                                    mode: Mode::global_shared(),
+                                    cap_effect: None,
+                                    is_secret: false,
+                                }
+                            }
+                            _ => self.check_expr(
+                                arg,
+                                env,
+                                allowed_effects,
+                                ctx_universe,
+                                recorded_bindings,
+                                fn_meta,
+                                smt_facts,
+                            ),
+                        }
+                    } else {
+                        self.check_expr(
+                            arg,
+                            env,
+                            allowed_effects,
+                            ctx_universe,
+                            recorded_bindings,
+                            fn_meta,
+                            smt_facts,
+                        )
+                    };
                     if a_info.is_secret {
                         any_arg_secret = true;
                     }
@@ -3044,7 +3205,12 @@ impl Checker {
                     is_secret: any_secret,
                 }
             }
-            Expr::StructLit { name, fields, span } => {
+            Expr::StructLit {
+                name,
+                fields,
+                base,
+                span,
+            } => {
                 let struct_decl = self.structs.get(name).cloned();
                 if let Some(ref decl) = struct_decl {
                     let expected: BTreeSet<&str> =
@@ -3066,13 +3232,15 @@ impl Checker {
                             );
                         }
                     }
-                    for req in &expected {
-                        if !provided.contains(req) {
-                            self.emit(
-                                "E-Struct-Field",
-                                format!("missing field `{req}` in struct literal `{name}`"),
-                                *span,
-                            );
+                    if base.is_none() {
+                        for req in &expected {
+                            if !provided.contains(req) {
+                                self.emit(
+                                    "E-Struct-Field",
+                                    format!("missing field `{req}` in struct literal `{name}`"),
+                                    *span,
+                                );
+                            }
                         }
                     }
                 }
@@ -3080,11 +3248,76 @@ impl Checker {
                 let mut joined_locality = Locality::Global;
                 let mut joined_universe = ctx_universe;
                 let mut any_secret = false;
+                let mut result_uniqueness = Uniqueness::Aliased;
                 let tp_set: BTreeSet<String> = struct_decl
                     .as_ref()
                     .map(|d| d.type_params.iter().cloned().collect())
                     .unwrap_or_default();
                 let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+                if let Some(base_expr) = base {
+                    if ctx_universe == Universe::Exec
+                        && let Expr::Var(vname, _) = base_expr.as_ref()
+                        && let Some(b) = env.get(vname)
+                        && b.mode.uniqueness == Uniqueness::Unique
+                        && b.cap_effect.is_none()
+                        && !b.grade.is_erased()
+                    {
+                        seen_unique.insert(vname.clone());
+                    }
+                    let base_info = self.check_expr(
+                        base_expr,
+                        env,
+                        allowed_effects,
+                        ctx_universe,
+                        recorded_bindings,
+                        fn_meta,
+                        smt_facts,
+                    );
+                    if base_info.mode.uniqueness == Uniqueness::Unique {
+                        result_uniqueness = Uniqueness::Unique;
+                    }
+                    if base_info.mode.locality == Locality::Local {
+                        joined_locality = Locality::Local;
+                    }
+                    any_secret |= base_info.is_secret;
+                    if ctx_universe == Universe::Exec
+                        && let Err(err) = check_universe_flow(
+                            base_info.universe,
+                            Universe::Exec,
+                            &format!("struct `{name}` update base"),
+                        )
+                    {
+                        self.emit("E-Obs0-Isolation", err.to_string(), base_expr.span());
+                    }
+                    if matches!(base_info.universe, Universe::Obs0) {
+                        joined_universe = Universe::Obs0;
+                    }
+                    if let Some(ref bty) = base_info.ty {
+                        match &unwrap_refined(bty).kind {
+                            TypeKind::Named {
+                                name: bname,
+                                type_args: bargs,
+                                ..
+                            } if bname == name => {
+                                if let Some(ref decl) = struct_decl {
+                                    for (tp, ta) in decl.type_params.iter().zip(bargs.iter()) {
+                                        subst.entry(tp.clone()).or_insert_with(|| ta.clone());
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "struct update base in `{name} {{ .. }}` must have type `{name}`, found `{}`",
+                                        format_type_expr(bty)
+                                    ),
+                                    base_expr.span(),
+                                );
+                            }
+                        }
+                    }
+                }
                 for (fname, fexpr) in fields {
                     if ctx_universe == Universe::Exec
                         && let Expr::Var(vname, vspan) = fexpr
@@ -3182,7 +3415,7 @@ impl Checker {
                 ExprInfo {
                     ty: Some(TypeExpr::named_with_args(name, resolved_args)),
                     universe: joined_universe,
-                    mode: Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality),
+                    mode: Mode::new(result_uniqueness, Linearity::Many, joined_locality),
                     cap_effect: None,
                     is_secret: any_secret,
                 }
@@ -3943,18 +4176,19 @@ impl Checker {
                     self.emit("E-Mode-Capture", err.to_string(), *span);
                 }
 
-                // Mark captured single-use bindings as consumed by the closure
-                for (n, _, _) in &captured_owned {
-                    if let Some(b) = env.get_mut(n)
-                        && (b.mode.linearity == Linearity::Once
-                            || matches!(b.grade, Grade::One | Grade::Aff))
-                    {
-                        b.runtime_uses += 1;
-                        b.min_runtime_uses += 1;
-                        b.is_consumed = true;
-                    }
+                // R6-1: Invalidate any outer mutable variable written inside the closure so enclosing
+                // `smt_facts` cannot retain stale equalities (closing SMT ex-falso via closures/streams).
+                let mut closure_mutated = BTreeSet::new();
+                collect_assigned_vars_expr(body, &mut closure_mutated);
+                for p in params {
+                    closure_mutated.remove(&p.name);
+                }
+                for v in &closure_mutated {
+                    smt_facts.invalidate_var(v);
                 }
 
+                // Check body BEFORE marking captured `once`/`1` handles consumed in outer `env`
+                // so a valid `once` closure using its captured linear handle once does not false-positive.
                 let mut body_env = env.clone();
                 let mut body_smt = smt_facts.clone();
                 for p in params {
@@ -3962,7 +4196,7 @@ impl Checker {
                     body_env.insert(
                         p.name.clone(),
                         Binding {
-                    id: self.fresh_id(),
+                            id: self.fresh_id(),
                             name: p.name.clone(),
                             mutable: false,
                             ty: Some(p.ty.clone()),
@@ -3977,13 +4211,14 @@ impl Checker {
                             has_lexical_defer: false,
                             frozen_by_region: 0,
                             runtime_uses: 0,
-                    min_runtime_uses: 0,
+                            min_runtime_uses: 0,
                             is_consumed: false,
                             is_secret: p_secret,
                             declared_secret: p_secret,
                         },
                     );
                 }
+                self.expected_lazy_linearity.push(Linearity::Many);
                 let body_info = self.check_expr(
                     body,
                     &mut body_env,
@@ -3993,6 +4228,20 @@ impl Checker {
                     fn_meta,
                     &mut body_smt,
                 );
+                self.expected_lazy_linearity.pop();
+
+                // Mark captured single-use bindings as consumed in outer `env`
+                for (n, _, _) in &captured_owned {
+                    if let Some(b) = env.get_mut(n)
+                        && (b.mode.linearity == Linearity::Once
+                            || matches!(b.grade, Grade::One | Grade::Aff))
+                    {
+                        b.runtime_uses += 1;
+                        b.min_runtime_uses += 1;
+                        b.is_consumed = true;
+                    }
+                }
+
                 if ctx_universe == Universe::Exec
                     && let Err(err) =
                         check_universe_flow(body_info.universe, Universe::Exec, "closure body")
@@ -4034,6 +4283,130 @@ impl Checker {
                     ty: info.ty,
                     universe: info.universe,
                     mode: Mode::global_shared(),
+                    cap_effect: None,
+                    is_secret: info.is_secret,
+                }
+            }
+            Expr::Lazy { body, span } => {
+                // Fire Triangle & Obs_0 isolation: effectful `lazy { ... }` is forbidden in `Prop_0` and `Obs_0`.
+                if matches!(ctx_universe, Universe::Prop0 | Universe::Obs0) {
+                    let (tk, _, has_te, _) = classify_for_prop0(body, env, &self.effectful_fns);
+                    if matches!(tk, TermKind::EffectfulComp)
+                        || has_te
+                        || expr_calls_impure_io(body, &self.impure_io_fns)
+                    {
+                        if ctx_universe == Universe::Obs0 {
+                            self.emit(
+                                "E-Obs0-Isolation",
+                                "effectful `lazy { ... }` thunk is forbidden inside Grade-0 `Obs_0` observational context",
+                                *span,
+                            );
+                        } else {
+                            self.emit(
+                                "E-FireTriangle",
+                                "effectful `lazy { ... }` thunk is forbidden inside `Prop_0` specification/proof context",
+                                *span,
+                            );
+                        }
+                    }
+                }
+
+                // R6-1: Invalidate any outer mutable variable written inside `lazy { ... }` so
+                // `smt_facts` cannot retain stale equalities after `force(t)` (closing SMT ex-falso).
+                let mut lazy_mutated = BTreeSet::new();
+                collect_assigned_vars_expr(body, &mut lazy_mutated);
+                for v in &lazy_mutated {
+                    smt_facts.invalidate_var(v);
+                }
+
+                // R6-2 & R6-3: Collect free variables, compute captured locality, enforce capture mode
+                // directly inside `Expr::Lazy` (closing block/match wrapper bypasses!), check `body`
+                // BEFORE consuming captured `once`/`1` handles (fixing valid `1 once Lazy` false positive!).
+                let mut bound = BTreeSet::new();
+                let mut free_vars = BTreeSet::new();
+                collect_free_vars(body, &mut bound, &mut free_vars);
+                let mut joined_locality = Locality::Global;
+                let mut captured_owned: Vec<(String, Grade, Mode)> = Vec::new();
+                for v in &free_vars {
+                    if let Some(b) = env.get(v) {
+                        if b.mode.locality == Locality::Local {
+                            joined_locality = Locality::Local;
+                        }
+                        if b.cap_effect.is_none() && !b.is_consumed {
+                            captured_owned.push((b.name.clone(), b.grade, b.mode));
+                        }
+                    }
+                }
+                let target_linearity = self
+                    .expected_lazy_linearity
+                    .last()
+                    .copied()
+                    .unwrap_or(Linearity::Many);
+                if target_linearity == Linearity::Many {
+                    let captured_refs: Vec<(&str, Grade, Mode)> = captured_owned
+                        .iter()
+                        .map(|(n, g, m)| (n.as_str(), *g, *m))
+                        .collect();
+                    let lazy_capture_mode =
+                        Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality);
+                    if let Err(err) = check_closure_capture(lazy_capture_mode, &captured_refs) {
+                        self.emit("E-Mode-Capture", err.to_string(), *span);
+                    }
+                }
+
+                let mut lazy_env = env.clone();
+                let mut lazy_smt = smt_facts.clone();
+                self.expected_lazy_linearity.push(Linearity::Many);
+                let info = self.check_expr(
+                    body,
+                    &mut lazy_env,
+                    allowed_effects,
+                    ctx_universe,
+                    recorded_bindings,
+                    fn_meta,
+                    &mut lazy_smt,
+                );
+                self.expected_lazy_linearity.pop();
+
+                if info.mode.locality == Locality::Local {
+                    joined_locality = Locality::Local;
+                }
+
+                // Consume captured linear/once handles in outer `env` AFTER checking `body`
+                if target_linearity == Linearity::Once {
+                    for (n, _, _) in &captured_owned {
+                        if let Some(b) = env.get_mut(n)
+                            && (b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff))
+                        {
+                            b.runtime_uses += 1;
+                            b.min_runtime_uses += 1;
+                            b.is_consumed = true;
+                        }
+                    }
+                }
+
+                if ctx_universe == Universe::Exec
+                    && let Err(err) =
+                        check_universe_flow(info.universe, Universe::Exec, "lazy thunk body")
+                {
+                    self.emit("E-Obs0-Isolation", err.to_string(), *span);
+                }
+                let lazy_mode = Mode::new(Uniqueness::Aliased, target_linearity, joined_locality);
+                let inner_ty = info.ty.unwrap_or_else(TypeExpr::unit);
+                ExprInfo {
+                    ty: Some(TypeExpr {
+                        grade: Grade::Omega,
+                        mode: lazy_mode,
+                        is_secret: info.is_secret,
+                        kind: TypeKind::Lazy(Box::new(inner_ty)),
+                    }),
+                    universe: if ctx_universe == Universe::Obs0 {
+                        Universe::Obs0
+                    } else {
+                        info.universe
+                    },
+                    mode: lazy_mode,
                     cap_effect: None,
                     is_secret: info.is_secret,
                 }
@@ -4997,6 +5370,462 @@ impl Checker {
                 }
                 return (Some(TypeExpr::unit()), Mode::global_shared());
             }
+            "force" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `force` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (None, Mode::global_shared());
+                }
+                // R6-4: Propagate effect row & impure-IO tag of pre-bound/escaped `Lazy<T>` thunks
+                // into `Prop_0`, `Obs_0`, `Multishot`, and declared effect-row checks!
+                let (lazy_effs, lazy_impure_io) = self.expr_lazy_purity(&args[0], env);
+                if lazy_impure_io || !lazy_effs.is_empty() {
+                    if ctx_universe == Universe::Obs0 {
+                        self.emit(
+                            "E-Obs0-Isolation",
+                            "cannot `force(...)` an effectful/impure `Lazy<T>` thunk inside Grade-0 `Obs_0` context",
+                            span,
+                        );
+                    } else if ctx_universe == Universe::Prop0 {
+                        self.emit(
+                            "E-FireTriangle",
+                            "cannot `force(...)` an effectful/impure `Lazy<T>` thunk inside `Prop_0` specification/proof context",
+                            span,
+                        );
+                    }
+                    if !self.multishot_outer_ids_stack.is_empty() {
+                        self.emit(
+                            "E-CFL-MultishotSideEffect",
+                            "cannot `force(...)` an effectful/impure `Lazy<T>` thunk inside a `Multishot` handler body",
+                            span,
+                        );
+                    }
+                    for eff in &lazy_effs {
+                        if !allowed_effects.contains(eff) {
+                            self.emit(
+                                "E-Effect-Undeclared",
+                                format!(
+                                    "`force(...)` executes a `Lazy<T>` thunk requiring undeclared effect `{eff}`"
+                                ),
+                                span,
+                            );
+                        }
+                    }
+                }
+                if let Some(ref ty) = arg_infos[0].ty {
+                    match &unwrap_refined(ty).kind {
+                        TypeKind::Lazy(inner) => {
+                            return (Some((**inner).clone()), inner.mode);
+                        }
+                        _ => {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `force` expects `Lazy<T>`, found `{}`",
+                                    format_type_expr(ty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                    }
+                }
+                return (None, Mode::global_shared());
+            }
+            "range" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `range` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                } else {
+                    for (idx, a) in arg_infos.iter().enumerate() {
+                        if let Some(ref ty) = a.ty
+                            && !is_int_family(ty)
+                        {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `range` arg {} expects `Int`/`Nat`, found `{}`",
+                                    idx + 1,
+                                    format_type_expr(ty)
+                                ),
+                                args[idx].span(),
+                            );
+                        }
+                    }
+                }
+                return (
+                    Some(TypeExpr::named_with_args("Stream", vec![TypeExpr::int()])),
+                    Mode::global_shared(),
+                );
+            }
+            "filter" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `filter` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (
+                        Some(TypeExpr::named_with_args("Stream", vec![TypeExpr::int()])),
+                        Mode::global_shared(),
+                    );
+                }
+                let elem_ty = match arg_infos[0].ty.as_ref().and_then(stream_elem_type) {
+                    Some(et) => et,
+                    None => {
+                        if let Some(ref sty) = arg_infos[0].ty {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `filter` expects `Stream<T>`, found `{}`",
+                                    format_type_expr(sty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                        TypeExpr::int()
+                    }
+                };
+                if let Some(ref fty) = arg_infos[1].ty {
+                    match &unwrap_refined(fty).kind {
+                        TypeKind::Fn {
+                            params,
+                            ret,
+                            effects,
+                            ..
+                        } => {
+                            if params.len() != 1 {
+                                self.emit(
+                                    "E-Arity-Mismatch",
+                                    format!(
+                                        "`filter` predicate expects 1 parameter, found {}",
+                                        params.len()
+                                    ),
+                                    args[1].span(),
+                                );
+                            } else if !self.types_compatible(&params[0], &elem_ty) {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "`filter` predicate expects parameter of type `{}`, but stream yields `{}`",
+                                        format_type_expr(&params[0]),
+                                        format_type_expr(&elem_ty)
+                                    ),
+                                    args[1].span(),
+                                );
+                            }
+                            if !is_bool_ty(ret) && !matches!(unwrap_refined(ret).kind, TypeKind::Infer) {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "`filter` predicate must return `Bool`, found `{}`",
+                                        format_type_expr(ret)
+                                    ),
+                                    args[1].span(),
+                                );
+                            }
+                            self.check_stream_callable_effects(
+                                "filter",
+                                &args[1],
+                                effects,
+                                allowed_effects,
+                                ctx_universe,
+                            );
+                        }
+                        _ => {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `filter` arg 2 expects predicate closure `|x| -> Bool`, found `{}`",
+                                    format_type_expr(fty)
+                                ),
+                                args[1].span(),
+                            );
+                        }
+                    }
+                }
+                return (
+                    Some(TypeExpr::named_with_args("Stream", vec![elem_ty])),
+                    Mode::global_shared(),
+                );
+            }
+            "map" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `map` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (
+                        Some(TypeExpr::named_with_args("Stream", vec![TypeExpr::int()])),
+                        Mode::global_shared(),
+                    );
+                }
+                let elem_ty = match arg_infos[0].ty.as_ref().and_then(stream_elem_type) {
+                    Some(et) => et,
+                    None => {
+                        if let Some(ref sty) = arg_infos[0].ty {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `map` expects `Stream<T>`, found `{}`",
+                                    format_type_expr(sty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                        TypeExpr::int()
+                    }
+                };
+                let out_elem = match arg_infos[1].ty.as_ref().map(unwrap_refined) {
+                    Some(TypeExpr {
+                        kind:
+                            TypeKind::Fn {
+                                params,
+                                ret,
+                                effects,
+                                ..
+                            },
+                        ..
+                    }) => {
+                        if params.len() != 1 {
+                            self.emit(
+                                "E-Arity-Mismatch",
+                                format!(
+                                    "`map` closure expects 1 parameter, found {}",
+                                    params.len()
+                                ),
+                                args[1].span(),
+                            );
+                        } else if !self.types_compatible(&params[0], &elem_ty) {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "`map` callable expects parameter of type `{}`, but stream yields `{}`",
+                                    format_type_expr(&params[0]),
+                                    format_type_expr(&elem_ty)
+                                ),
+                                args[1].span(),
+                            );
+                        }
+                        self.check_stream_callable_effects(
+                            "map",
+                            &args[1],
+                            effects,
+                            allowed_effects,
+                            ctx_universe,
+                        );
+                        (**ret).clone()
+                    }
+                    Some(other) => {
+                        self.emit(
+                            "E-Type-Mismatch",
+                            format!(
+                                "builtin `map` arg 2 expects closure `|x| -> U`, found `{}`",
+                                format_type_expr(other)
+                            ),
+                            args[1].span(),
+                        );
+                        TypeExpr::int()
+                    }
+                    None => TypeExpr::int(),
+                };
+                return (
+                    Some(TypeExpr::named_with_args("Stream", vec![out_elem])),
+                    Mode::global_shared(),
+                );
+            }
+            "take" => {
+                if args.len() != 2 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `take` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (
+                        Some(TypeExpr::named_with_args("Stream", vec![TypeExpr::int()])),
+                        Mode::global_shared(),
+                    );
+                }
+                let elem_ty = match arg_infos[0].ty.as_ref().and_then(stream_elem_type) {
+                    Some(et) => et,
+                    None => {
+                        if let Some(ref sty) = arg_infos[0].ty {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `take` expects `Stream<T>`, found `{}`",
+                                    format_type_expr(sty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                        TypeExpr::int()
+                    }
+                };
+                if let Some(ref nty) = arg_infos[1].ty
+                    && !is_int_family(nty)
+                {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "builtin `take` count expects `Int`/`Nat`, found `{}`",
+                            format_type_expr(nty)
+                        ),
+                        args[1].span(),
+                    );
+                }
+                return (
+                    Some(TypeExpr::named_with_args("Stream", vec![elem_ty])),
+                    Mode::global_shared(),
+                );
+            }
+            "fold" => {
+                if args.len() != 3 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `fold` expects 3 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (None, Mode::global_shared());
+                }
+                let elem_ty = match arg_infos[0].ty.as_ref().and_then(stream_elem_type) {
+                    Some(et) => et,
+                    None => {
+                        if let Some(ref sty) = arg_infos[0].ty {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `fold` expects `Stream<T>`, found `{}`",
+                                    format_type_expr(sty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                        TypeExpr::int()
+                    }
+                };
+                let init_ty = arg_infos[1].ty.clone();
+                if let Some(ref fty) = arg_infos[2].ty {
+                    match &unwrap_refined(fty).kind {
+                        TypeKind::Fn {
+                            params,
+                            ret,
+                            effects,
+                            ..
+                        } => {
+                            if params.len() != 2 {
+                                self.emit(
+                                    "E-Arity-Mismatch",
+                                    format!(
+                                        "`fold` step closure expects 2 parameters `(acc, x)`, found {}",
+                                        params.len()
+                                    ),
+                                    args[2].span(),
+                                );
+                            } else {
+                                if let Some(ref it) = init_ty
+                                    && !self.types_compatible(&params[0], it)
+                                {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "`fold` step accumulator parameter expects `{}`, found `{}`",
+                                            format_type_expr(&params[0]),
+                                            format_type_expr(it)
+                                        ),
+                                        args[2].span(),
+                                    );
+                                }
+                                if !self.types_compatible(&params[1], &elem_ty) {
+                                    self.emit(
+                                        "E-Type-Mismatch",
+                                        format!(
+                                            "`fold` step element parameter expects `{}`, but stream yields `{}`",
+                                            format_type_expr(&params[1]),
+                                            format_type_expr(&elem_ty)
+                                        ),
+                                        args[2].span(),
+                                    );
+                                }
+                            }
+                            if let Some(ref it) = init_ty
+                                && !self.types_compatible(it, ret)
+                            {
+                                self.emit(
+                                    "E-Type-Mismatch",
+                                    format!(
+                                        "`fold` closure return type `{}` must match accumulator type `{}`",
+                                        format_type_expr(ret),
+                                        format_type_expr(it)
+                                    ),
+                                    args[2].span(),
+                                );
+                            }
+                            self.check_stream_callable_effects(
+                                "fold",
+                                &args[2],
+                                effects,
+                                allowed_effects,
+                                ctx_universe,
+                            );
+                        }
+                        _ => {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `fold` arg 3 expects closure `|acc, x| -> Acc`, found `{}`",
+                                    format_type_expr(fty)
+                                ),
+                                args[2].span(),
+                            );
+                        }
+                    }
+                }
+                return (init_ty, Mode::global_shared());
+            }
+            "sum" => {
+                if args.len() != 1 {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `sum` expects 1 arg(s), got {}", args.len()),
+                        span,
+                    );
+                    return (Some(TypeExpr::int()), Mode::global_shared());
+                }
+                let elem_ty = match arg_infos[0].ty.as_ref().and_then(stream_elem_type) {
+                    Some(et) => et,
+                    None => {
+                        if let Some(ref sty) = arg_infos[0].ty {
+                            self.emit(
+                                "E-Type-Mismatch",
+                                format!(
+                                    "builtin `sum` expects `Stream<Int>`/`Stream<Float>`, found `{}`",
+                                    format_type_expr(sty)
+                                ),
+                                args[0].span(),
+                            );
+                        }
+                        TypeExpr::int()
+                    }
+                };
+                if !is_int_family(&elem_ty) && !is_float_ty(&elem_ty) {
+                    self.emit(
+                        "E-Type-Mismatch",
+                        format!(
+                            "builtin `sum` requires numeric stream element type, found `{}`",
+                            format_type_expr(&elem_ty)
+                        ),
+                        args[0].span(),
+                    );
+                }
+                return (Some(elem_ty), Mode::global_shared());
+            }
             _ => {}
         }
 
@@ -5377,6 +6206,9 @@ impl Checker {
                         .all(|(x, y)| self.unify_type_params(x, y, type_params, subst))
                     && self.unify_type_params(r1, r2, type_params, subst)
             }
+            (TypeKind::Lazy(i1), TypeKind::Lazy(i2)) => {
+                self.unify_type_params(i1, i2, type_params, subst)
+            }
             _ => self.types_compatible(p, a),
         }
     }
@@ -5385,6 +6217,7 @@ impl Checker {
         let e = unwrap_refined(expected);
         let a = unwrap_refined(actual);
         match (&e.kind, &a.kind) {
+            (TypeKind::Infer, _) | (_, TypeKind::Infer) => true,
             (TypeKind::Unit, TypeKind::Unit) => true,
             (TypeKind::Bool, TypeKind::Bool) => true,
             (TypeKind::Float, TypeKind::Float) => true,
@@ -5410,6 +6243,7 @@ impl Checker {
             | (TypeKind::U64, TypeKind::U64 | TypeKind::Nat)
             | (TypeKind::Usize, TypeKind::Usize | TypeKind::Nat) => true,
             (TypeKind::Cap(c1), TypeKind::Cap(c2)) => c1 == c2,
+            (TypeKind::Lazy(i1), TypeKind::Lazy(i2)) => self.types_compatible(i1, i2),
             (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => {
                 t1.len() == t2.len()
                     && t1
@@ -6282,6 +7116,9 @@ impl Checker {
                 }
                 self.check_type_expr(ret, env, _span);
             }
+            TypeKind::Lazy(inner) => {
+                self.check_type_expr(inner, env, _span);
+            }
             _ => {}
         }
     }
@@ -6301,6 +7138,11 @@ impl Checker {
         }
         let (term_kind, universe, has_thunk_effects, has_obs_subterm) =
             classify_for_prop0(expr, env, &self.effectful_fns);
+        let (term_kind, has_thunk_effects) = if self.expr_mentions_impure_lazy(expr, env) {
+            (TermKind::EffectfulComp, true)
+        } else {
+            (term_kind, has_thunk_effects)
+        };
         if let Err(err) = check_prop0_value(
             &format!("{context}: `{expr}`"),
             term_kind,
@@ -6318,6 +7160,389 @@ impl Checker {
                 "E-FireTriangle"
             };
             self.emit(code, err.to_string(), expr.span());
+        }
+    }
+
+    fn check_stream_callable_effects(
+        &mut self,
+        combinator: &str,
+        callable_arg: &Expr,
+        effects: &[String],
+        allowed_effects: &BTreeSet<String>,
+        ctx_universe: Universe,
+    ) {
+        let span = callable_arg.span();
+        for eff in effects {
+            if !allowed_effects.contains(eff) {
+                self.emit(
+                    "E-Effect-Undeclared",
+                    format!(
+                        "`{combinator}` callable requires undeclared effect `{eff}`"
+                    ),
+                    span,
+                );
+            }
+        }
+        if let Expr::Var(fn_name, _) = callable_arg
+            && self.impure_io_fns.contains(fn_name)
+        {
+            if ctx_universe == Universe::Obs0 {
+                self.emit(
+                    "E-Obs0-Isolation",
+                    format!(
+                        "`{combinator}` cannot invoke impure I/O function `{fn_name}` in `Obs_0` context"
+                    ),
+                    span,
+                );
+            } else if ctx_universe == Universe::Prop0 {
+                self.emit(
+                    "E-FireTriangle",
+                    format!(
+                        "`{combinator}` cannot invoke impure I/O function `{fn_name}` in `Prop_0` context"
+                    ),
+                    span,
+                );
+            }
+            if !self.multishot_outer_ids_stack.is_empty() {
+                self.emit(
+                    "E-CFL-MultishotSideEffect",
+                    format!(
+                        "`{combinator}` cannot invoke impure I/O function `{fn_name}` inside a `Multishot` handler body"
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+
+    fn expr_mentions_impure_lazy(&self, expr: &Expr, env: &BTreeMap<String, Binding>) -> bool {
+        match expr {
+            Expr::Var(name, _) => env
+                .get(name)
+                .and_then(|b| self.lazy_purity_by_binding.get(&b.id))
+                .is_some_and(|(effs, io)| *io || !effs.is_empty()),
+            Expr::Call { callee, args, .. } => {
+                self.fn_ret_lazy_purity
+                    .get(callee)
+                    .is_some_and(|(effs, io)| *io || !effs.is_empty())
+                    || args.iter().any(|a| self.expr_mentions_impure_lazy(a, env))
+            }
+            Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+                self.expr_mentions_impure_lazy(lhs, env) || self.expr_mentions_impure_lazy(rhs, env)
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Field { base: operand, .. }
+            | Expr::Thunk { body: operand, .. }
+            | Expr::Lazy { body: operand, .. }
+            | Expr::Closure { body: operand, .. }
+            | Expr::Forall { body: operand, .. }
+            | Expr::Exists { body: operand, .. } => self.expr_mentions_impure_lazy(operand, env),
+            Expr::Index { base, index, .. } => {
+                self.expr_mentions_impure_lazy(base, env)
+                    || self.expr_mentions_impure_lazy(index, env)
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.expr_mentions_impure_lazy(receiver, env)
+                    || args.iter().any(|a| self.expr_mentions_impure_lazy(a, env))
+            }
+            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
+                args.iter().any(|a| self.expr_mentions_impure_lazy(a, env))
+            }
+            Expr::StructLit { fields, base, .. } => {
+                base.as_deref()
+                    .is_some_and(|b| self.expr_mentions_impure_lazy(b, env))
+                    || fields
+                        .iter()
+                        .any(|(_, v)| self.expr_mentions_impure_lazy(v, env))
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.expr_mentions_impure_lazy(scrutinee, env)
+                    || arms.iter().any(|a| {
+                        a.guard
+                            .as_ref()
+                            .is_some_and(|g| self.expr_mentions_impure_lazy(g, env))
+                            || self.expr_mentions_impure_lazy(&a.body, env)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes `(unhandled_effects, is_impure_io)` carried by a `Lazy<T>` expression or binding.
+    fn expr_lazy_purity(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+    ) -> (BTreeSet<String>, bool) {
+        match expr {
+            Expr::Lazy { body, .. } => {
+                let mut effs = BTreeSet::new();
+                let mut impure_io = expr_calls_impure_io(body, &self.impure_io_fns);
+                let handled = BTreeSet::new();
+                self.collect_unhandled_effects_expr(body, env, &handled, &mut effs, &mut impure_io);
+                (effs, impure_io)
+            }
+            Expr::Var(name, _) => env
+                .get(name)
+                .and_then(|b| self.lazy_purity_by_binding.get(&b.id))
+                .cloned()
+                .unwrap_or_default(),
+            Expr::Call { callee, .. } => self
+                .fn_ret_lazy_purity
+                .get(callee)
+                .cloned()
+                .unwrap_or_default(),
+            Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
+                self.block_lazy_purity(b, env)
+            }
+            Expr::Match { arms, .. } => {
+                let mut effs = BTreeSet::new();
+                let mut impure_io = false;
+                for a in arms {
+                    let (ae, aio) = self.expr_lazy_purity(&a.body, env);
+                    effs.extend(ae);
+                    impure_io |= aio;
+                }
+                (effs, impure_io)
+            }
+            _ => (BTreeSet::new(), false),
+        }
+    }
+
+    fn block_lazy_purity(
+        &self,
+        block: &Block,
+        env: &BTreeMap<String, Binding>,
+    ) -> (BTreeSet<String>, bool) {
+        let mut effs = BTreeSet::new();
+        let mut impure_io = false;
+        for s in &block.stmts {
+            match s {
+                Stmt::Return { value, .. } => {
+                    let (ve, vio) = self.expr_lazy_purity(value, env);
+                    effs.extend(ve);
+                    impure_io |= vio;
+                }
+                Stmt::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let (te, tio) = self.block_lazy_purity(then_block, env);
+                    effs.extend(te);
+                    impure_io |= tio;
+                    if let Some(eb) = else_block {
+                        let (ee, eio) = self.block_lazy_purity(eb, env);
+                        effs.extend(ee);
+                        impure_io |= eio;
+                    }
+                }
+                Stmt::Defer { body, .. } => {
+                    let (be, bio) = self.block_lazy_purity(body, env);
+                    effs.extend(be);
+                    impure_io |= bio;
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail_expr {
+            let (te, tio) = self.expr_lazy_purity(tail, env);
+            effs.extend(te);
+            impure_io |= tio;
+        }
+        (effs, impure_io)
+    }
+
+    fn collect_unhandled_effects_block(
+        &self,
+        block: &Block,
+        env: &BTreeMap<String, Binding>,
+        handled_caps: &BTreeSet<String>,
+        effs: &mut BTreeSet<String>,
+        impure_io: &mut bool,
+    ) {
+        for s in &block.stmts {
+            match s {
+                Stmt::Let { value, .. }
+                | Stmt::LetTuple { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::FieldAssign { value, .. }
+                | Stmt::Return { value, .. }
+                | Stmt::Expr { expr: value, .. } => {
+                    self.collect_unhandled_effects_expr(value, env, handled_caps, effs, impure_io);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    self.collect_unhandled_effects_expr(index, env, handled_caps, effs, impure_io);
+                    self.collect_unhandled_effects_expr(value, env, handled_caps, effs, impure_io);
+                }
+                Stmt::Defer { cleanup, body, .. } => {
+                    self.collect_unhandled_effects_expr(
+                        cleanup,
+                        env,
+                        handled_caps,
+                        effs,
+                        impure_io,
+                    );
+                    self.collect_unhandled_effects_block(body, env, handled_caps, effs, impure_io);
+                }
+                Stmt::For {
+                    start, end, body, ..
+                } => {
+                    self.collect_unhandled_effects_expr(start, env, handled_caps, effs, impure_io);
+                    self.collect_unhandled_effects_expr(end, env, handled_caps, effs, impure_io);
+                    self.collect_unhandled_effects_block(body, env, handled_caps, effs, impure_io);
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.collect_unhandled_effects_expr(cond, env, handled_caps, effs, impure_io);
+                    self.collect_unhandled_effects_block(body, env, handled_caps, effs, impure_io);
+                }
+                Stmt::Loop { body, .. } => {
+                    self.collect_unhandled_effects_block(body, env, handled_caps, effs, impure_io);
+                }
+                Stmt::If {
+                    cond,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.collect_unhandled_effects_expr(cond, env, handled_caps, effs, impure_io);
+                    self.collect_unhandled_effects_block(
+                        then_block,
+                        env,
+                        handled_caps,
+                        effs,
+                        impure_io,
+                    );
+                    if let Some(eb) = else_block {
+                        self.collect_unhandled_effects_block(
+                            eb,
+                            env,
+                            handled_caps,
+                            effs,
+                            impure_io,
+                        );
+                    }
+                }
+                Stmt::Break { .. }
+                | Stmt::Continue { .. }
+                | Stmt::ObsBlock { .. }
+                | Stmt::ProofBlock { .. } => {}
+            }
+        }
+        if let Some(tail) = &block.tail_expr {
+            self.collect_unhandled_effects_expr(tail, env, handled_caps, effs, impure_io);
+        }
+    }
+
+    fn collect_unhandled_effects_expr(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+        handled_caps: &BTreeSet<String>,
+        effs: &mut BTreeSet<String>,
+        impure_io: &mut bool,
+    ) {
+        match expr {
+            Expr::Perform { cap, args, .. } => {
+                if !handled_caps.contains(cap)
+                    && let Some(eff_name) = env.get(cap).and_then(|b| b.cap_effect.as_deref())
+                {
+                    effs.insert(eff_name.to_string());
+                    *impure_io = true;
+                }
+                for a in args {
+                    self.collect_unhandled_effects_expr(a, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                if matches!(callee.as_str(), "read_file" | "write_file") {
+                    effs.insert("IO".to_string());
+                    *impure_io = true;
+                } else if matches!(callee.as_str(), "print_str" | "print_int" | "print_float") {
+                    *impure_io = true;
+                } else if callee == "force"
+                    && let Some(a0) = args.first()
+                {
+                    let (fe, fio) = self.expr_lazy_purity(a0, env);
+                    effs.extend(fe);
+                    *impure_io |= fio;
+                } else if let Some(sig) = self.fn_sigs.get(callee) {
+                    for e in &sig.effects {
+                        effs.insert(e.clone());
+                        *impure_io = true;
+                    }
+                    if self.impure_io_fns.contains(callee) {
+                        *impure_io = true;
+                    }
+                }
+                for a in args {
+                    self.collect_unhandled_effects_expr(a, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+                self.collect_unhandled_effects_expr(lhs, env, handled_caps, effs, impure_io);
+                self.collect_unhandled_effects_expr(rhs, env, handled_caps, effs, impure_io);
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Field { base: operand, .. }
+            | Expr::Thunk { body: operand, .. }
+            | Expr::Lazy { body: operand, .. }
+            | Expr::Closure { body: operand, .. } => {
+                self.collect_unhandled_effects_expr(operand, env, handled_caps, effs, impure_io);
+            }
+            Expr::Index { base, index, .. } => {
+                self.collect_unhandled_effects_expr(base, env, handled_caps, effs, impure_io);
+                self.collect_unhandled_effects_expr(index, env, handled_caps, effs, impure_io);
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.collect_unhandled_effects_expr(receiver, env, handled_caps, effs, impure_io);
+                for a in args {
+                    self.collect_unhandled_effects_expr(a, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
+                for a in args {
+                    self.collect_unhandled_effects_expr(a, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::StructLit { fields, base, .. } => {
+                if let Some(b) = base {
+                    self.collect_unhandled_effects_expr(b, env, handled_caps, effs, impure_io);
+                }
+                for (_, v) in fields {
+                    self.collect_unhandled_effects_expr(v, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.collect_unhandled_effects_expr(scrutinee, env, handled_caps, effs, impure_io);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        self.collect_unhandled_effects_expr(g, env, handled_caps, effs, impure_io);
+                    }
+                    self.collect_unhandled_effects_expr(&a.body, env, handled_caps, effs, impure_io);
+                }
+            }
+            Expr::Region { body, .. } | Expr::Block(body) => {
+                self.collect_unhandled_effects_block(body, env, handled_caps, effs, impure_io);
+            }
+            Expr::Provide {
+                cap_name,
+                clauses,
+                body,
+                ..
+            } => {
+                for c in clauses {
+                    self.collect_unhandled_effects_block(&c.body, env, handled_caps, effs, impure_io);
+                }
+                let mut inner_handled = handled_caps.clone();
+                inner_handled.insert(cap_name.clone());
+                self.collect_unhandled_effects_block(body, env, &inner_handled, effs, impure_io);
+            }
+            _ => {}
         }
     }
 
@@ -6362,7 +7587,10 @@ impl Checker {
                     self.collect_expr_effects_inner(a, env, out);
                 }
             }
-            Expr::StructLit { fields, .. } => {
+            Expr::StructLit { fields, base, .. } => {
+                if let Some(b) = base {
+                    self.collect_expr_effects_inner(b, env, out);
+                }
                 for (_, v) in fields {
                     self.collect_expr_effects_inner(v, env, out);
                 }
@@ -6486,6 +7714,7 @@ impl Checker {
             }
             Expr::Closure { .. }
             | Expr::Thunk { .. }
+            | Expr::Lazy { .. }
             | Expr::Forall { .. }
             | Expr::Exists { .. } => {}
             Expr::Unit(_)
@@ -6866,6 +8095,12 @@ fn subst_type(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
                 effects: effects.clone(),
             },
         },
+        TypeKind::Lazy(inner) => TypeExpr {
+            grade: ty.grade,
+            mode: ty.mode,
+            is_secret: ty.is_secret,
+            kind: TypeKind::Lazy(Box::new(subst_type(inner, subst))),
+        },
         _ => ty.clone(),
     }
 }
@@ -6883,6 +8118,15 @@ fn array_elem_type(ty: &TypeExpr) -> Option<TypeExpr> {
         TypeKind::Named {
             name, type_args, ..
         } if matches!(name.as_str(), "Array" | "Vec" | "Seq") => type_args.first().cloned(),
+        _ => None,
+    }
+}
+
+fn stream_elem_type(ty: &TypeExpr) -> Option<TypeExpr> {
+    match &unwrap_refined(ty).kind {
+        TypeKind::Named {
+            name, type_args, ..
+        } if name == "Stream" => Some(type_args.first().cloned().unwrap_or_else(TypeExpr::int)),
         _ => None,
     }
 }
@@ -6923,6 +8167,8 @@ fn format_type_expr(ty: &TypeExpr) -> String {
             let ps: Vec<String> = params.iter().map(format_type_expr).collect();
             format!("fn({}) -> {}", ps.join(", "), format_type_expr(ret))
         }
+        TypeKind::Lazy(inner) => format!("Lazy<{}>", format_type_expr(inner)),
+        TypeKind::Infer => "_".to_string(),
     }
 }
 
@@ -7255,7 +8501,8 @@ fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Unary { operand, .. }
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
-        | Expr::Thunk { body: operand, .. } => {
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
             collect_assigned_vars_expr(operand, out);
         }
         Expr::Index { base, index, .. } => {
@@ -7276,7 +8523,10 @@ fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_assigned_vars_expr(a, out);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_assigned_vars_expr(b, out);
+            }
             for (_, v) in fields {
                 collect_assigned_vars_expr(v, out);
             }
@@ -7401,7 +8651,8 @@ fn collect_var_assigns_in_expr<'a>(
         Expr::Unary { operand, .. }
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
-        | Expr::Thunk { body: operand, .. } => {
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
             collect_var_assigns_in_expr(operand, var, assigned, let_defs, assigns);
         }
         Expr::Index { base, index, .. } => {
@@ -7422,7 +8673,10 @@ fn collect_var_assigns_in_expr<'a>(
                 collect_var_assigns_in_expr(a, var, assigned, let_defs, assigns);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_var_assigns_in_expr(b, var, assigned, let_defs, assigns);
+            }
             for (_, v) in fields {
                 collect_var_assigns_in_expr(v, var, assigned, let_defs, assigns);
             }
@@ -8024,6 +9278,7 @@ fn contains_string_literal(expr: &Expr) -> Option<Span> {
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
         | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. }
         | Expr::Forall { body: operand, .. }
         | Expr::Exists { body: operand, .. } => contains_string_literal(operand),
         Expr::Index { base, index, .. } => {
@@ -8038,9 +9293,10 @@ fn contains_string_literal(expr: &Expr) -> Option<Span> {
         Expr::MethodCall { receiver, args, .. } => {
             contains_string_literal(receiver).or_else(|| args.iter().find_map(contains_string_literal))
         }
-        Expr::StructLit { fields, .. } => {
-            fields.iter().find_map(|(_, v)| contains_string_literal(v))
-        }
+        Expr::StructLit { fields, base, .. } => base
+            .as_deref()
+            .and_then(contains_string_literal)
+            .or_else(|| fields.iter().find_map(|(_, v)| contains_string_literal(v))),
         Expr::Match {
             scrutinee, arms, ..
         } => contains_string_literal(scrutinee).or_else(|| {
@@ -8225,6 +9481,25 @@ fn classify_for_prop0(
             let obs = inner_obs || matches!(inner_u, Universe::Obs0);
             (TermKind::PureValue, Universe::Exec, effectful, obs)
         }
+        Expr::Lazy { body, .. } => {
+            let (inner_kind, inner_u, inner_te, inner_obs) =
+                classify_for_prop0(body, env, effectful_fns);
+            let effectful = inner_te || matches!(inner_kind, TermKind::EffectfulComp);
+            let obs = inner_obs || matches!(inner_u, Universe::Obs0);
+            let kind = if obs {
+                TermKind::ObsView
+            } else if effectful {
+                TermKind::EffectfulComp
+            } else {
+                TermKind::PureValue
+            };
+            (
+                kind,
+                if obs { Universe::Obs0 } else { Universe::Exec },
+                effectful,
+                obs,
+            )
+        }
         Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => merge_prop0(
             classify_for_prop0(lhs, env, effectful_fns),
             classify_for_prop0(rhs, env, effectful_fns),
@@ -8251,13 +9526,16 @@ fn classify_for_prop0(
                 (TermKind::PureValue, Universe::Exec, false, false),
                 merge_prop0,
             ),
-        Expr::StructLit { fields, .. } => fields
-            .iter()
-            .map(|(_, v)| classify_for_prop0(v, env, effectful_fns))
-            .fold(
-                (TermKind::PureValue, Universe::Exec, false, false),
-                merge_prop0,
-            ),
+        Expr::StructLit { fields, base, .. } => {
+            let init = base
+                .as_deref()
+                .map(|b| classify_for_prop0(b, env, effectful_fns))
+                .unwrap_or((TermKind::PureValue, Universe::Exec, false, false));
+            fields
+                .iter()
+                .map(|(_, v)| classify_for_prop0(v, env, effectful_fns))
+                .fold(init, merge_prop0)
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -8415,7 +9693,8 @@ fn expr_calls_impure_io(expr: &Expr, impure_fns: &BTreeSet<String>) -> bool {
         | Expr::Forall { body: operand, .. }
         | Expr::Exists { body: operand, .. }
         | Expr::Closure { body: operand, .. }
-        | Expr::Thunk { body: operand, .. } => expr_calls_impure_io(operand, impure_fns),
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => expr_calls_impure_io(operand, impure_fns),
         Expr::Index { base, index, .. } => {
             expr_calls_impure_io(base, impure_fns) || expr_calls_impure_io(index, impure_fns)
         }
@@ -8426,9 +9705,13 @@ fn expr_calls_impure_io(expr: &Expr, impure_fns: &BTreeSet<String>) -> bool {
         Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
             args.iter().any(|a| expr_calls_impure_io(a, impure_fns))
         }
-        Expr::StructLit { fields, .. } => fields
-            .iter()
-            .any(|(_, v)| expr_calls_impure_io(v, impure_fns)),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref()
+                .is_some_and(|b| expr_calls_impure_io(b, impure_fns))
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_calls_impure_io(v, impure_fns))
+        }
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -8488,7 +9771,9 @@ fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeS
             collect_free_vars(lhs, bound, out);
             collect_free_vars(rhs, bound, out);
         }
-        Expr::Unary { operand, .. } | Expr::Thunk { body: operand, .. } => {
+        Expr::Unary { operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
             collect_free_vars(operand, bound, out);
         }
         Expr::Call { args, .. }
@@ -8500,7 +9785,10 @@ fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeS
                 collect_free_vars(a, bound, out);
             }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_free_vars(b, bound, out);
+            }
             for (_, v) in fields {
                 collect_free_vars(v, bound, out);
             }
