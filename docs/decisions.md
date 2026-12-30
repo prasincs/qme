@@ -455,3 +455,28 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Every `pub fn` wrapper preserves the exact original Rust ABI; disabling any pass in `RustEmitter::new` reverts cleanly to owned `Vec<T>` emission with zero AST, checker, or frozen-spec changes.
 
+---
+
+## ADR-030: Flow-Sensitive OxCaml Uniqueness, Borrowing, 3-Axis Submoding, Mode Crossing, & Cited Literature Soundness Closure
+- **Decision ID & Status:** `ADR-030` — **Accepted (Implemented in `checker.rs`, 82/82 `.qme` Suite + 10/10 Dedicated OxCaml/Literature Integration Tests; Follow-Up `checker/` Modularization Queued Post-PR #14)**
+- **Context & Tradeoff:** Auditing `crates/qme-core/src/lang/checker.rs` against the OxCaml Uniqueness & Modes Reference (`https://oxcaml.org/documentation/uniqueness/reference/`, `https://oxcaml.org/documentation/modes/reference/`, Lorenzen et al. ICFP 2024, Peters et al. 2026) and QME's other cited literature pillars revealed that `unique` had only been enforced for same-call aliasing and `set_inplace` receivers, leaving sequential double-unique moves, post-aliasing mutation, field-level projection trees, 3-axis submoding, `Cap<E>` escape, `LinearOneShot` handler clause purity, `Expr::Thunk` parity, and `zoom` `once` anti-laundering unenforced. To avoid file-split merge conflicts with open PR `#14` (`claude/optimistic-gates-nxkvuh`), all fixes land directly in `checker.rs` first, with a planned follow-up PR splitting `checker.rs` into domain submodules (`checker/{oxcaml_modes,effects_cfl,fire_triangle,smt_refinements,zoom,types,...}.rs`) once PR `#14` merges:
+  1. **OxCaml Uniqueness + Borrowing + Mode Crossing (`UniquenessState`, `check_submode`, `apply_path_uniqueness_use`):**
+     - Tracks per-binding and per-field projection trees (`FreshUnique`, `Aliased(Span)`, `Consumed(Span)`, `PartialFields(BTreeMap<String, UniquenessState>)`) with OxCaml's dual MAY-consume/MAY-alias branch join across `if`/`else` and `match`, syntactic alias tracking for immutable `unique` renames (`let x = r`), independent element modes when matching tuple literals `match (u, a)`, loop outer-unique consumption rejection without reassignment, and `once`-closure consumption of captured `unique` bindings.
+     - Implements **OxCaml Borrowing**: passing a `unique` binding to a `local` (`aliased, many, local`) parameter borrows read-only access without escaping, allowing multiple simultaneous `local` borrows (`fe25519_mul(radix, a, a)`) and restoring `FreshUnique` to the caller upon return, while passing to a `global` `aliased` parameter permanently downgrades the binding to `Aliased` (two-phase initialization).
+     - Enforces full 3-axis `T-SubMode` (`unique <= aliased`, `many <= once`, `global <= local`) across `let`, `assign`, `field_assign`, `index_assign`, `call`, `return`, and `enum` constructors, plus immediate scalar & C-like unit-enum mode crossing (nominal structs and heap containers never cross).
+     - Updated 18 existing `.qme` examples whose read-only helper parameters were previously mis-annotated `unique` to honest OxCaml `local` borrows (and explicit `Array::clone` only where an in-place mutator is intentionally invoked inside a comparison loop).
+  2. **Effekt (OOPSLA 2020) & Blaze (POPL 2026) Second-Class `Cap<E>` Capability Secrecy (`E-Cap-Escape`):**
+     - `Cap<E>` parameters and `provide`-bound capabilities are intrinsically `Locality::Local` and cannot escape into `global` returns, assignments, enums, structs, tuples, closures, `lazy`, or `thunk` values while remaining freely passable downward to helpers and `local` closures.
+  3. **`F°_eff` Control-Flow Linearity (POPL 2024; Tang et al. Met) Handler-Clause Purity (`E-CFL-Violation`):**
+     - `LinearOneShot` handler clauses are statically prevented from invoking unhandled `AbortiveOneShot` or `Multishot` effects that could abort or duplicate their exact-once resumption.
+  4. **CBPV Fire Triangle (Levy 1999; Pédrot & Tabareau POPL 2020) `Expr::Thunk` Parity:**
+     - `Expr::Thunk` now shares full `Prop_0`/`Obs_0` Fire Triangle enforcement, `SmtFactEnv` invalidation, capture mode checks, and `Cap<E>` secrecy with `Expr::Lazy` and `Expr::Closure`.
+  5. **Verified Semantic Zoom Anti-Laundering (`E-Zoom-OnceCollapse`):**
+     - `check_zoom` cross-checks `collapse mode x: low_mode -> high_mode` against the actual declared mode/grade of `x` in `fn_meta.bindings`, blocking `unique -> pure` claims from laundering a `1 once` binding.
+- **Assumptions / Backtrack Triggers:**
+  1. Nominal `struct` types (even scalar-only ones like `struct Token { id: Int }`) intentionally do NOT cross uniqueness or locality so user-defined handles and region-borrowed records remain sound under both axes; immediate register primitives (`Unit`, `Bool`, `Int`, `Nat`, `Float`, `U8`/`U32`/`U64`/`I64`/`Usize`, `Char`) and C-like unit-variant enums cross both axes.
+  2. Once PR `#14` merges, follow up immediately with the pure refactor PR decomposing `checker.rs` into literature-aligned submodules (`checker/mod.rs` + domain modules) with zero behavioral change.
+- **Backtrack / Migration Path:**
+  - All changes are strictly additive static soundness checks in `qme-core::lang::checker`; `specs/SHA256SUMS` (`7/7 OK`), runtime/codegen ABIs, and `ADR-029` safe Rust optimizations remain unchanged.
+
+

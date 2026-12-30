@@ -24,7 +24,7 @@ comptime fn empty_slot() -> Int { return 1000000000000; }
 // 1. Layout 0: Standard Sorted Array `lower_bound` (returns first value >= target, or sentinel)
 // ============================================================================
 
-fn lower_bound_sorted(xs: unique Array<Int, n>, target: Int) -> Int {
+fn lower_bound_sorted(xs: local Array<Int, n>, target: Int) -> Int {
   let n: Nat = xs.len();
   let mut lo: Int = 0;
   let mut hi: Int = n;
@@ -50,7 +50,7 @@ fn lower_bound_sorted(xs: unique Array<Int, n>, target: Int) -> Int {
 // Recursive in-order fill of Eytzinger array `eytz[1..=n]` from sorted `xs[0..n]`.
 // Returns `(eytz, next_sorted_idx)`.
 fn eytzinger_fill(
-  xs: unique Array<Int, n>,
+  xs: local Array<Int, n>,
   eytz: unique Array<Int, np1>,
   k: Int,
   sorted_idx: Int,
@@ -66,7 +66,7 @@ fn eytzinger_fill(
   return eytzinger_fill(xs, e1, 2 * k + 1, cur_i + 1);
 }
 
-fn build_eytzinger(xs: unique Array<Int, n>) -> unique Array<Int, np1> {
+fn build_eytzinger(xs: local Array<Int, n>) -> unique Array<Int, np1> {
   let n: Nat = xs.len();
   let init: unique Array<Int, np1> = Array::fill(n + 1, empty_slot());
   let res: (unique Array<Int, np1>, Int) = eytzinger_fill(xs, init, 1, 0);
@@ -75,7 +75,7 @@ fn build_eytzinger(xs: unique Array<Int, n>) -> unique Array<Int, np1> {
 
 // Cache-friendly Eytzinger search: walks root -> leaf (`k = 2*k + (val < target)`), tracking last
 // node where we branched left (`candidate`), with zero pointer indirection!
-fn lower_bound_eytzinger(eytz: unique Array<Int, np1>, n: Nat, target: Int) -> Int {
+fn lower_bound_eytzinger(eytz: local Array<Int, np1>, n: Nat, target: Int) -> Int {
   let mut k: Int = 1;
   let mut best: Int = empty_slot();
   let mut fuel: Int = n + 2;
@@ -107,7 +107,7 @@ comptime fn btree4_nodes_for_depth3() -> Nat { return 31; }
 // Recursive in-order fill of implicit 4-ary flat B-Tree (exact analogue of Eytzinger for B = 4!).
 // Returns `(tree, next_sorted_idx)`.
 fn btree4_fill(
-  xs: unique Array<Int, n>,
+  xs: local Array<Int, n>,
   tree: unique Array<Int, cap>,
   node: Int,
   max_nodes: Int,
@@ -151,7 +151,7 @@ fn btree4_active_nodes(n: Nat) -> Nat {
   return (n + 3) / 4;
 }
 
-fn build_btree4(xs: unique Array<Int, n>) -> unique Array<Int, cap> {
+fn build_btree4(xs: local Array<Int, n>) -> unique Array<Int, cap> {
   let n: Nat = xs.len();
   let active: Nat = btree4_active_nodes(n);
   let mut tree: unique Array<Int, cap> = Array::fill(active * 4 + 4, empty_slot());
@@ -165,7 +165,7 @@ fn build_btree4(xs: unique Array<Int, n>) -> unique Array<Int, cap> {
 
 // 4-ary SIMD-friendly B-Tree search: compares `target` against all 4 contiguous keys in `node`
 // (lowering to ONE AVX2 `vpcmpgtq` + `vmovmskpd` or RVV `vmslt.vx` + `vcpop.m`!), then descends!
-fn lower_bound_btree4(tree: unique Array<Int, cap>, n: Nat, target: Int) -> Int {
+fn lower_bound_btree4(tree: local Array<Int, cap>, n: Nat, target: Int) -> Int {
   let active: Nat = btree4_active_nodes(n);
   let mut node: Int = 0;
   let mut best: Int = empty_slot();
@@ -193,7 +193,7 @@ fn lower_bound_btree4(tree: unique Array<Int, cap>, n: Nat, target: Int) -> Int 
 }
 
 // Unified layout-polymorphic lookup dispatcher (0=Sorted, 1=Eytzinger, 2=4-ary B-Tree).
-fn lookup_tree_poly(layout: Int, buf: unique Array<Int, m>, n: Nat, target: Int) -> Int {
+fn lookup_tree_poly(layout: Int, buf: local Array<Int, m>, n: Nat, target: Int) -> Int {
   if layout == 0 {
     return lower_bound_sorted(buf, target);
   }

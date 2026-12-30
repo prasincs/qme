@@ -1,0 +1,13 @@
+// expect-error: E-Mode-UniqueViolation
+// Adversarial 40 (OxCaml Uniqueness Reference): Sequential double-consumption of a
+// `unique` array must be rejected by flow-sensitive uniqueness tracking.
+
+fn consume_unique(buf: unique Array<Int, 4>) -> Int {
+  return buf[0];
+}
+
+fn bad_double_unique(buf: unique Array<Int, 4>) -> Int {
+  let a: Int = consume_unique(buf);
+  let b: Int = consume_unique(buf);
+  return a + b;
+}

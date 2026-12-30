@@ -83,8 +83,8 @@ fn sr_mul(sr: Int, edge_w: Int, x_val: Int) -> Int {
 fn spmv_dense(
   sr: Int,
   n: Nat,
-  mat: unique Array<Int, nn>,
-  x: unique Array<Int, n>,
+  mat: local Array<Int, nn>,
+  x: local Array<Int, n>,
 ) -> unique Array<Int, n> {
   let zero: Int = sr_zero(sr);
   let mut y: unique Array<Int, n> = Array::fill(n, zero);
@@ -103,10 +103,10 @@ fn spmv_dense(
 fn spmv_csr(
   sr: Int,
   n: Nat,
-  row_ptr: unique Array<Int, np1>,
-  col_idx: unique Array<Int, nnz>,
-  vals: unique Array<Int, nnz>,
-  x: unique Array<Int, n>,
+  row_ptr: local Array<Int, np1>,
+  col_idx: local Array<Int, nnz>,
+  vals: local Array<Int, nnz>,
+  x: local Array<Int, n>,
 ) -> unique Array<Int, n> {
   let zero: Int = sr_zero(sr);
   let mut y: unique Array<Int, n> = Array::fill(n, zero);
@@ -129,9 +129,9 @@ fn spmv_ellpack(
   sr: Int,
   n: Nat,
   width: Nat,
-  ell_cols: unique Array<Int, nw>,
-  ell_vals: unique Array<Int, nw>,
-  x: unique Array<Int, n>,
+  ell_cols: local Array<Int, nw>,
+  ell_vals: local Array<Int, nw>,
+  x: local Array<Int, n>,
 ) -> unique Array<Int, n> {
   let zero: Int = sr_zero(sr);
   let mut y: unique Array<Int, n> = Array::fill(n, zero);

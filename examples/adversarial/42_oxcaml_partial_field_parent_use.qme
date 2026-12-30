@@ -1,0 +1,22 @@
+// expect-error: E-Mode-UniqueViolation
+// Adversarial 42 (OxCaml Uniqueness Reference): Consuming a child field `r.a` uniquely
+// invalidates using the enclosing parent record `r` uniquely (even through syntactic alias `x`).
+
+struct Pair {
+  a: unique Array<Int, 4>,
+  b: unique Array<Int, 4>,
+}
+
+fn consume_arr(x: unique Array<Int, 4>) -> Int {
+  return x[0];
+}
+
+fn consume_pair(p: unique Pair) -> Int {
+  return p.a[0];
+}
+
+fn bad_partial_parent_use(r: unique Pair) -> Int {
+  let x: unique Pair = r;
+  let _ = consume_arr(x.a);
+  return consume_pair(r);
+}

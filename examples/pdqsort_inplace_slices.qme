@@ -54,7 +54,7 @@ fn insertion_sort_range(
 // Scoped read-only median-of-three pivot selection: borrows `arr` inside `region r`
 // and exits the region cleanly before any subsequent mutation (satisfies `E-Mode-BorrowFrozen`).
 fn median3_value(
-  arr: unique Array<Int, n>,
+  arr: local Array<Int, n>,
   lo: Int,
   mid: Int,
   hi: Int,
@@ -129,7 +129,7 @@ fn quicksort_range(
 }
 
 // Scoped read-only sortedness verification obeying parent freeze during `region r`.
-fn is_sorted_checked(arr: unique Array<Int, n>) -> Bool {
+fn is_sorted_checked(arr: local Array<Int, n>) -> Bool {
   let n: Nat = arr.len();
   if n <= 1 {
     return true;

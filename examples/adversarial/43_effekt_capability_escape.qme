@@ -1,0 +1,13 @@
+// expect-error: E-Cap-Escape
+// Adversarial 43 (Effekt OOPSLA 2020 / Blaze POPL 2026): Second-class lexical capability
+// `Cap<E>` is strictly local to its `provide` scope and cannot escape into `global` return.
+
+effect Log : LinearOneShot { op write(x: Int) -> () }
+
+fn bad_cap_escape() -> Cap<Log> {
+  return provide c : Cap<Log> with {
+    op write(x: Int) -> () { return (); }
+  } in {
+    return c;
+  };
+}

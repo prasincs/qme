@@ -53,7 +53,7 @@ comptime fn min_nat(a: Nat, b: Nat) -> Nat {
 
 // Repacks a row-major matrix into any target `layout` (used for testing & packing stages).
 fn pack_matrix(
-  src_row_major: unique Array<Int, mn>,
+  src_row_major: local Array<Int, mn>,
   rows: Nat,
   cols: Nat,
   dst_layout: Int,
@@ -74,8 +74,8 @@ fn pack_matrix(
 // ============================================================================
 
 fn gemm_poly(
-  a: unique Array<Int, mk>,
-  b: unique Array<Int, kn>,
+  a: local Array<Int, mk>,
+  b: local Array<Int, kn>,
   m: Nat,
   n: Nat,
   k: Nat,

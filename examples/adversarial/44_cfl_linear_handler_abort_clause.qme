@@ -1,0 +1,18 @@
+// expect-error: E-CFL-Violation
+// Adversarial 44 (F°_eff Control-Flow Linearity, POPL 2024): A `LinearOneShot` handler
+// clause must resume its continuation exactly once and cannot invoke an unhandled
+// `AbortiveOneShot` effect.
+
+effect Tick : LinearOneShot   { op tick(x: Int) -> Int }
+effect Fail : AbortiveOneShot { op fail(code: Int) -> () }
+
+fn bad_linear_handler_abort(f: Cap<Fail>) -> Int ! Fail {
+  return provide t : Cap<Tick> with {
+    op tick(x: Int) -> Int {
+      let _ = perform f.fail(x);
+      return x;
+    }
+  } in {
+    return perform t.tick(1);
+  };
+}
