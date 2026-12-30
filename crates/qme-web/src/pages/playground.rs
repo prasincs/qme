@@ -179,7 +179,7 @@ pub fn PlaygroundPage() -> impl IntoView {
             }}
 
             <div class="playground-grid">
-                <section class="editor-shell" aria-label="Core-QME source editor">
+                <section class="editor-shell" aria-label="QME source editor">
                     <div class="pane-header">
                         <div class="row">
                             <strong>".qme Source Editor"</strong>
@@ -198,7 +198,7 @@ pub fn PlaygroundPage() -> impl IntoView {
                         ><code inner_html=move || highlighted_html.get()></code></pre>
                         <textarea
                             class="code-editor-textarea"
-                            aria-label="Core-QME source code"
+                            aria-label="QME source code"
                             spellcheck="false"
                             autocomplete="off"
                             autocapitalize="off"
@@ -347,7 +347,7 @@ pub fn PlaygroundPage() -> impl IntoView {
                                         <p style="margin: 0; font-size: 0.86rem; color: var(--ink-dim);">
                                             "Click "
                                             <strong>"Run (Eval)"</strong>
-                                            <InlineCodeText text=" to execute this `.qme` module locally in WebAssembly through Core-QME's fail-closed checker & evaluator." />
+                                            <InlineCodeText text=" to execute this `.qme` module locally in WebAssembly through QME's fail-closed checker & evaluator." />
                                         </p>
                                     </div>
                                 }.into_any(),

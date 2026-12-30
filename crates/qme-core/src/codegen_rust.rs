@@ -4278,7 +4278,7 @@ impl<'a> RustEmitter<'a> {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
             if self.no_std {
                 return Ok(format!(
-                    "{{ let __qx: f64 = ({arg_s}); if __qx <= 0.0_f64 || !__qx.is_finite() {{ if __qx == 0.0_f64 {{ __qx }} else if __qx.is_infinite() && __qx > 0.0_f64 {{ __qx }} else {{ f64::NAN }} }} else {{ let mut __qy = f64::from_bits((__qx.to_bits() >> 1) + 0x1ff8_0000_0000_0000_u64); let mut __qi = 0_u32; while __qi < 7 {{ __qy = 0.5_f64 * (__qy + __qx / __qy); __qi += 1; }} __qy }} }}"
+                    "{{ let __qx: f64 = ({arg_s}); if __qx == 0.0_f64 || (__qx.is_infinite() && __qx > 0.0_f64) {{ __qx }} else if __qx < 0.0_f64 || __qx.is_nan() {{ f64::NAN }} else {{ let __qb = __qx.to_bits(); let mut __qe = ((__qb >> 52) & 0x7ff_u64) as i32; let mut __qm = __qb & 0x000f_ffff_ffff_ffff_u64; if __qe == 0 {{ let __qlz = __qm.leading_zeros() as i32 - 11; __qm <<= __qlz as u32; __qe = 1 - __qlz; }} else {{ __qm |= 1_u64 << 52; }} __qe -= 1023; if (__qe & 1) != 0 {{ __qm <<= 1; __qe -= 1; }} let mut __qout_e = ((__qe >> 1) + 1023) as u64; let __qrad: u128 = (__qm as u128) << 54; let mut __qq: u128 = 0; let mut __qr: u128 = 0; let mut __qbit: u32 = 108; while __qbit > 0 {{ __qbit -= 2; __qr = (__qr << 2) | ((__qrad >> __qbit) & 3); let __qc = (__qq << 2) | 1; __qq <<= 1; if __qr >= __qc {{ __qr -= __qc; __qq |= 1; }} }} if (__qq & 1) != 0 && (__qr != 0 || (__qq & 2) != 0) {{ __qq += 1; }} let mut __qmant = (__qq >> 1) as u64; if __qmant >= (1_u64 << 53) {{ __qmant >>= 1; __qout_e += 1; }} f64::from_bits((__qout_e << 52) | (__qmant & 0x000f_ffff_ffff_ffff_u64)) }} }}"
                 ));
             }
             return Ok(format!("({arg_s}).sqrt()"));

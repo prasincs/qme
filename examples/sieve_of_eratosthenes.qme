@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Sieve of Eratosthenes (Single Implementation — Zero Duplication)
+// QME Runnable Example: Sieve of Eratosthenes (Single Implementation — Zero Duplication)
 // Demonstrates:
 // - ONE real `sieve_inplace(n)` implementation (zero repeated naive trial division)
 // - Idiomatic Rust loops (`for`, auto-inferred monotone `while` — zero `decreases` boilerplate)

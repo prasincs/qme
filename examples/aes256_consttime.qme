@@ -1,4 +1,4 @@
-// Core-QME Constant-Time Cryptography Example: AES-256 (FIPS-197 Algebraic + Bitsliced Constant-Time)
+// QME Constant-Time Cryptography Example: AES-256 (FIPS-197 Algebraic + Bitsliced Constant-Time)
 // Domain: Side-Channel-Resistant Symmetric Cryptography (Zero Secret Table Lookups, Zero Secret Branches)
 //
 // Validates ALL THREE Core-QME Axes together:

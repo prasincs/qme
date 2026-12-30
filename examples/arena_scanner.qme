@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Zero-Copy Region-Scoped Token Scanner (Zero `'a` Lifetimes)
+// QME Runnable Example: Zero-Copy Region-Scoped Token Scanner (Zero `'a` Lifetimes)
 // Demonstrates:
 // - Borrowing a `unique` byte/int buffer as `local` inside `region r { ... }` without Rust `'a` lifetimes
 // - Returning pure global values `(token_count, checksum)` cleanly out of the region

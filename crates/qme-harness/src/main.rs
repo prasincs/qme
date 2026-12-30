@@ -73,8 +73,8 @@ fn print_help(bin_name: &str) {
     println!("                                      Parse & type/mode/QTT/SMT check with caret diagnostics");
     println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128]");
     println!("                                      Compile or evaluate and execute a `.qme` entrypoint");
-    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128]");
-    println!("                                      Build a Grade-0-erased native binary (alias for `compile`)");
+    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128]");
+    println!("                                      Build a Grade-0-erased native ELF or wasm32 binary (alias for `compile`)");
     println!("  {bin_name} test [<dir>]             Run `.qme` examples & adversarial soundness suite (alias for `suite`)");
     println!("  {bin_name} viz <file.qme> [-o|--out <out.html>]");
     println!("                                      Render Grade-0 Semantic Zoom & Ownership Mode Graph HTML/SVG snapshot");

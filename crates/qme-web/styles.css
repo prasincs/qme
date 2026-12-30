@@ -822,6 +822,126 @@ table.bench-table td.mono {
   color: #fca5a5;
 }
 
+/* Verified Semantic Zoom Slider (/zoom) */
+.zoom-slider-card {
+  margin-bottom: 1.15rem;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.zoom-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+}
+
+.zoom-range-wrap {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.55rem 0.9rem;
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 0.9rem;
+}
+
+.zoom-end-label {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.zoom-range {
+  width: 100%;
+  accent-color: var(--cyan);
+  cursor: pointer;
+  height: 6px;
+}
+
+.zoom-steps-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.zoom-step-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease, transform 80ms ease;
+}
+
+.zoom-step-card:hover {
+  background: var(--bg-3);
+  border-color: var(--border-strong);
+}
+
+.zoom-step-card.active {
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.65);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.zoom-step-code {
+  font-family: var(--font-mono);
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.zoom-step-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.zoom-step-meta {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
+.zoom-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 1.05rem;
+  align-items: start;
+}
+
+.zoom-code-pane {
+  max-height: 560px;
+  overflow: auto;
+  font-size: 0.8rem;
+}
+
+.zoom-field-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  margin-bottom: 0.25rem;
+  font-weight: 700;
+}
+
+.zoom-field-val {
+  font-size: 0.85rem;
+  color: var(--ink);
+}
+
 /* Footer */
 .footer {
   border-top: 1px solid var(--border);
@@ -833,9 +953,14 @@ table.bench-table td.mono {
 
 @media (max-width: 1020px) {
   .playground-grid,
+  .zoom-split-grid,
+  .zoom-steps-grid,
   .grid-2,
   .grid-3,
   .grid-4 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .zoom-range-wrap {
     grid-template-columns: minmax(0, 1fr);
   }
   .editor-shell,

@@ -1,4 +1,4 @@
-// Core-QME CLBG Benchmark Kernel 4: Spectral-Norm Power Iteration (`blood-benchmarks` / `clbg-kernels`)
+// QME CLBG Benchmark Kernel 4: Spectral-Norm Power Iteration (`blood-benchmarks` / `clbg-kernels`)
 // Domain: Dense Matrix-Vector Power Iteration over IEEE-754 `Float` (`f64`)
 //
 // Demonstrates:

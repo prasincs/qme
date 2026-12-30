@@ -1,4 +1,4 @@
-// Core-QME Cryptographic Example: Radix-Polymorphic Curve25519 (F_{2^255 - 19})
+// QME Cryptographic Example: Radix-Polymorphic Curve25519 (F_{2^255 - 19})
 // Demonstrates (`ADR-014`, `ADR-016`, `ADR-017`):
 // - ZERO hardcoded shifts (`>> 51`), ZERO hardcoded bitmasks (`0x7ffff_ffffffff`), ZERO target lock-in
 // - ONE mathematical implementation (`fe25519_mul`, `fe25519_sq`, `fe25519_inv`, `fe25519_reduce_canonical`)

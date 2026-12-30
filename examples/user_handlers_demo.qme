@@ -1,21 +1,13 @@
-// Core-QME M4 Demo: Real User-Defined Algebraic Effect Handlers
+// QME M4 Demo: Real User-Defined Algebraic Effect Handlers
 // Proves:
 // 1. Two distinct user-defined handlers for the SAME effect `Yield` produce genuinely different answers
 // 2. Mutable state capture from enclosing `let mut` bindings (visible after `provide`, across function boundaries)
 // 3. Custom `AbortiveOneShot` handler returning a non-primitive `enum Outcome` (zero panic!) + LIFO `defer` unwind
 // 4. Real `Multishot` branching both for short-circuit search and exhaustive branch counting
 
-effect Yield : LinearOneShot {
-  op emit(x: Int) -> Int
-}
-
-effect Fail : AbortiveOneShot {
-  op fail(code: Int) -> ()
-}
-
-effect Choice : Multishot {
-  op flip() -> Bool
-}
+effect Yield  : LinearOneShot   { op emit(x: Int) -> Int }
+effect Fail   : AbortiveOneShot { op fail(code: Int) -> () }
+effect Choice : Multishot       { op flip() -> Bool }
 
 enum Outcome {
   OkVal(Int),
@@ -32,11 +24,11 @@ fn run_pipeline(n: Int, y: Cap<Yield>) -> Int ! Yield {
   for i in 1..=n {
     acc = acc + perform y.emit(i);
   }
-  return acc;
+  acc
 }
 
 // Handler A: squares each input and accumulates `omega` mutable state (`calls`, `sum`),
-// then stores the summary into a `mut unique Counter` via field assignment.
+// then updates a `unique Counter` in-place via FBIP functional struct update.
 fn demo_handler_a(n: Int) -> (Int, Int, Int) {
   let mut calls: Int = 0;
   let mut sum: Int = 0;
@@ -45,15 +37,14 @@ fn demo_handler_a(n: Int) -> (Int, Int, Int) {
       calls = calls + 1;
       let sq: Int = x * x;
       sum = sum + sq;
-      return sq;
+      sq
     }
   } in {
     run_pipeline(n, y)
   };
-  let mut stats: unique Counter = Counter { calls: 0, sum: 0 };
-  stats.calls = calls;
-  stats.sum = sum;
-  return (total, stats.calls, stats.sum);
+  let init_stats: unique Counter = Counter { calls: 0, sum: 0 };
+  let stats: unique Counter = Counter { ..init_stats, calls: calls, sum: sum };
+  (total, stats.calls, stats.sum)
 }
 
 // Handler B for the EXACT SAME `Yield` effect: multiplies by 10 and adds running step index!
@@ -62,19 +53,19 @@ fn demo_handler_b(n: Int) -> (Int, Int) {
   let total: Int = provide y : Cap<Yield> with {
     op emit(x: Int) -> Int {
       step_idx = step_idx + 1;
-      return x * 10 + step_idx;
+      x * 10 + step_idx
     }
   } in {
     run_pipeline(n, y)
   };
-  return (total, step_idx);
+  (total, step_idx)
 }
 
 fn maybe_abort(x: Int, f: Cap<Fail>) -> Outcome ! Fail {
   if x < 0 {
     let _ = perform f.fail(x * -1);
   }
-  return Outcome::OkVal(x * 2);
+  Outcome::OkVal(x * 2)
 }
 
 // Custom AbortiveOneShot handler returning a non-primitive `Outcome` enum + LIFO defer unwinding!
@@ -82,7 +73,7 @@ fn demo_abort_outcome(x: Int) -> (Int, Int) {
   let mut cleanup_trace: Int = 0;
   let out: Outcome = provide f : Cap<Fail> with {
     op fail(code: Int) -> Outcome {
-      return Outcome::Aborted(code, cleanup_trace);
+      Outcome::Aborted(code, cleanup_trace)
     }
   } in {
     let r1: Int = 1;
@@ -108,11 +99,7 @@ fn count_subset_solutions(target: Int, ch: Cap<Choice>) -> Int ! Choice {
   if a { s = s + 2; }
   if b { s = s + 3; }
   if c { s = s + 5; }
-  if s == target {
-    return 1;
-  } else {
-    return 0;
-  }
+  if s == target { 1 } else { 0 }
 }
 
 fn demo_multishot_count(target: Int) -> (Int, Int) {
@@ -122,10 +109,10 @@ fn demo_multishot_count(target: Int) -> (Int, Int) {
       flip_nodes = flip_nodes + 1;
       let left: Int = resume(true);
       let right: Int = resume(false);
-      return left + right;
+      left + right
     }
   } in {
     count_subset_solutions(target, ch)
   };
-  return (solutions, flip_nodes);
+  (solutions, flip_nodes)
 }

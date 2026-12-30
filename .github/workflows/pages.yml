@@ -57,7 +57,7 @@ jobs:
           <head>
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-            <title>Redirecting — Core-QME</title>
+            <title>Redirecting — QME</title>
             <script>
               (function () {
                 var base = "${PUBLIC_URL}";
@@ -68,7 +68,7 @@ jobs:
             </script>
           </head>
           <body>
-            <noscript><p>JavaScript is required for SPA redirect. Open <a href="${PUBLIC_URL}">Core-QME</a>.</p></noscript>
+            <noscript><p>JavaScript is required for SPA redirect. Open <a href="${PUBLIC_URL}">QME</a>.</p></noscript>
           </body>
           </html>
           EOF

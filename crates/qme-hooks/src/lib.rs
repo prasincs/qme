@@ -1,7 +1,7 @@
 //! Compiled Fail-Closed Antigravity Lifecycle Hook Engine (`crates/qme-hooks`).
 //!
 //! Speaks strict camelCase protojson over stdin/stdout with guaranteed `exit 0` and
-//! panic trapping (`PROJECT.md` Interface Contract #2, `ADR-006`).
+//! panic trapping (Antigravity Hooks Interface Contract, `ADR-006`).
 
 #![forbid(unsafe_code)]
 

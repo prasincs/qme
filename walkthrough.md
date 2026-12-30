@@ -1,8 +1,8 @@
-# Core-QME Milestone M4 (Wave 4.5) Walkthrough & Three-Gate Verification Report
+# QME (Quantitative · Modal · Effectful) — Milestone M4 & v0.1 Public Alpha Walkthrough & Three-Gate Verification Report
 
-> **Status:** Milestones **M0 -> M1 -> M2 -> M2.5 -> M3 -> M4 (Waves 1–4.5) COMPLETE**
+> **Status:** Milestones **M0 -> M1 -> M2 -> M2.5 -> M3 -> M4 -> v0.1 Public Alpha COMPLETE (`ADR-028`)**
 > **Frozen Spec Integrity (`specs/SHA256SUMS`):** **7/7 OK** (zero unapproved edits to `specs/`, `benchmarks/frozen/`, `docs/research_baseline.md`, or `LICENSE`)
-> **Workspace Hygiene:** 7 Pure-Rust crates (`crates/qme-{salsa,core,smt,viz,harness,hooks,web}`), `#![forbid(unsafe_code)]`, **0** Python/Node/TS/shell scripts, **0** clippy warnings, **292** workspace tests, **76/76** `.qme` corpus (`37` runnable + `39` must-fail adversarial)
+> **Workspace Hygiene:** 7 Pure-Rust crates (`crates/qme-{salsa,core,smt,viz,harness,hooks,web}`), `#![forbid(unsafe_code)]`, **0** Python/Node/TS/shell scripts, **0** clippy warnings, **295** workspace tests, **76/76** `.qme` corpus (`37` runnable + `39` must-fail adversarial)
 
 ---
 
@@ -11,15 +11,38 @@
 Implemented in [async_channel_l3.qme](examples/async_channel_l3.qme) matching frozen [async_channel_l3.md](specs/async_channel_l3.md), compiled unmodified (full live `L0+L1+L2` past `-C lto=fat`) to both native `-O3` and `wasm32`, verified by [m3_channel_oracle.rs](crates/qme-core/tests/m3_channel_oracle.rs) and [m4_compiled_effects.rs](crates/qme-core/tests/m4_compiled_effects.rs), and mechanized across 4 distinct Lean 4 state machines (`RingSchedL0`, `OwnedSeqL1`, `ModalFiberL2`, `SpecL3`) in [ChannelL0L3.lean](proofs/SemanticZoom/ChannelL0L3.lean) & [FairLiveness.lean](proofs/SemanticZoom/FairLiveness.lean):
 
 ```mermaid
-flowchart BT
-  L0["L0: Ring Buffer & Perceus In-Place Reuse (382 LOC)<br/>unique Array, explicit tail_eq invariant, wrap-around indexing, close_rx FIFO drain"]
-  L1["L1: Owned Algebraic Seq Channel (OwnedSeqL1)<br/>Gluing witness: ring_slice(buf, head, count)"]
-  L2["L2: Colorless-Async Cooperative Fibers (ModalFiberL2)<br/>Yield (LinearOneShot) + Cancel (AbortiveOneShot) + abort-only LIFO defer"]
-  L3["L3: Pure Functional Spec AsyncChannelL3 (13 LOC)<br/>0 <= buf.len() <= cap, strict FIFO, zero-leak close_rx -> Seq"]
+flowchart TB
+  subgraph TOWER["Verified Semantic Zoom Refinement Chain — examples/async_channel_l3.qme"]
+    direction LR
+    L0["L0: RingSchedL0 (382 LOC)<br/>unique Array · Perceus reuse<br/>tail_eq · close_rx FIFO drain"]:::src
+    L1["L1: OwnedSeqL1<br/>Owned algebraic Seq<br/>Event-B witness: ring_slice(buf, h, n)"]:::smt
+    L2["L2: ModalFiberL2<br/>Yield (LinearOneShot)<br/>Cancel (AbortiveOneShot) + defer"]:::core
+    L3["L3: SpecL3 (13 LOC)<br/>0 ≤ len ≤ cap · strict FIFO<br/>zero-leak close_rx → Seq"]:::proved
 
-  L0 -- "ChannelL0ToL1 [TS]<br/>collapse unique -> pure<br/>(sequential_bounded: true)" --> L1
-  L1 -- "ChannelL1ToL2 [LIVE]<br/>fair cooperative scheduler" --> L2
-  L2 -- "ChannelL2ToL3 [LIVE]<br/>collapse once tx/rx via lexical_defer<br/>collapse Yield via context_local" --> L3
+    L0 -->|"ChannelL0ToL1 [TS]<br/>sequential_bounded: true<br/>collapse unique → pure"| L1
+    L1 -->|"ChannelL1ToL2 [LIVE]<br/>fair cooperative scheduler<br/>wet_ts_prefix_lift_live"| L2
+    L2 -->|"ChannelL2ToL3 [LIVE]<br/>collapse once via lexical_defer<br/>Blaze ctx-local Yield"| L3
+  end
+
+  subgraph CERT["Certified Receipts & Anti-Laundering"]
+    direction LR
+    M1["29.38× Compression<br/>382 L0 / 13 L3 LOC (≥ 10×)<br/>4 distinct Lean 4 models · WET"]:::proved
+    M2["51 Tier-1 SMT Discharges<br/>qme-smt Farkas/LRAT kernel<br/>bounds · Nat · ring invariants"]:::smt
+    M3["25 Erased obs Probes (0 B)<br/>Native -O3 & Wasm32<br/>27,500 B == 27,500 B SHA-256"]:::obs
+    M4["Anti-Laundering: TI ≺ TS ≺ LIVE<br/>Meet κ₁ ⊓ κ₂ · 100% badges<br/>No silent TI → LIVE promotion"]:::warn
+  end
+
+  TOWER ==> CERT
+
+  classDef src fill:#1e293b,stroke:#94a3b8,stroke-width:2px,color:#f8fafc
+  classDef smt fill:#451a03,stroke:#fbbf24,stroke-width:2px,color:#fffbeb
+  classDef core fill:#1e1b4b,stroke:#818cf8,stroke-width:2px,color:#eef2ff
+  classDef proved fill:#064e3b,stroke:#34d399,stroke-width:2.5px,color:#ecfdf5
+  classDef obs fill:#083344,stroke:#22d3ee,stroke-width:2px,color:#ecfeff
+  classDef warn fill:#4c0519,stroke:#fb7185,stroke-width:2px,stroke-dasharray: 4 2,color:#fff1f2
+
+  style TOWER fill:transparent,stroke:#34d399,stroke-width:1.5px,stroke-dasharray: 5 4
+  style CERT fill:transparent,stroke:#64748b,stroke-width:1.5px,stroke-dasharray: 5 4
 ```
 
 - **Honest Zoom Compression Ratio:** `382 L0 LOC / 13 L3 LOC` = **`29.38×`** (frozen Gate 3 target `>= 10.0×`; test/demo drivers were moved outside `L0 END` in Wave 3 per `ADR-025`, replacing the padded M3 `570/13 = 43.85×` count).
@@ -105,10 +128,11 @@ GATE 3: PASS [KEEP] — incr=16.30ms (0 spurious) | runtime=1.005x | 1-shot=1.19
 
 ### `wasm32-unknown-unknown` Size & Grade-0 Erasure (`qme-harness --release wasm-bench` + Live Browser Proof)
 ```text
-combined_6_workloads          : raw=43108 B (1.040x Rust) | gzip=16646 B (1.008x Rust)
-async_channel_l3 (L0+L1+L2)   : 25 erased | 27500 B == 27500 B | 0 B raw/gz diff | IDENTICAL SHA256 d7cdb3a02702e2e3
-fe25519_mul                   :  1 erased | 23988 B == 23988 B | 0 B raw/gz diff | IDENTICAL SHA256 e51568f5419f6687
-qme-web browser runner (cdylib): 25597 B == 25597 B | 0 B diff | WebMCP 8/8 tools PASS | CONSOLE_ERRORS=0
+std combined_6_workloads (bin)     : raw=43108 B (1.040x Rust) | gzip=16646 B (1.008x Rust)
+no_std combined_6_workloads (cdylib): raw=20567 B | gzip=8171 B (1.93x smaller than Rust std cdylib 15759 B; 0.978x Rust no_std cdylib 8355 B)
+async_channel_l3 (L0+L1+L2, std)   : 25 erased | 27500 B == 27500 B | 0 B raw/gz diff | IDENTICAL SHA256 d7cdb3a02702e2e3
+fe25519_mul (no_std, cdylib)       :  1 erased |  7210 B ==  7210 B | 0 B raw/gz diff | IDENTICAL SHA256 339ad23b832133f9
+qme-web browser runner (cdylib)    : 25597 B == 25597 B | 0 B diff | WebMCP PASS | CONSOLE_ERRORS=0
 ```
 
 ---
@@ -120,4 +144,4 @@ qme-web browser runner (cdylib): 25597 B == 25597 B | 0 B diff | WebMCP 8/8 tool
 - **Lean 4 Proofs (`71` Continuously Audited Theorems in [AxiomAudit.lean](proofs/AxiomAudit.lean)):**
   - Core Calculus (`35` frozen Stage B theorems): [QTT.lean](proofs/CoreQME/QTT.lean), [Modes.lean](proofs/CoreQME/Modes.lean), [Effects.lean](proofs/CoreQME/Effects.lean), [CBPV.lean](proofs/CoreQME/CBPV.lean), [Zoom.lean](proofs/CoreQME/Zoom.lean), [Metatheory.lean](proofs/CoreQME/Metatheory.lean)
   - Semantic Zoom & Channel (`36` additive M3/M4 theorems): [ChannelL0L3.lean](proofs/SemanticZoom/ChannelL0L3.lean) (ring-buffer refinement, `tail_eq` preservation, exact FIFO drain), [FairLiveness.lean](proofs/SemanticZoom/FairLiveness.lean) (distinct `RingSchedL0`/`OwnedSeqL1`/`ModalFiberL2`/`SpecL3` state machines, proof-carrying `CertifiedZoomEdge`, `LIVE` composition), [QttSplitting.lean](proofs/SemanticZoom/QttSplitting.lean) (graded context-splitting substitution & linearity)
-- **Architecture Decision & Tradeoff Log:** [docs/decisions.md](docs/decisions.md) (`ADR-001` through `ADR-027`)
+- **Architecture Decision & Tradeoff Log:** [docs/decisions.md](docs/decisions.md) (`ADR-001` through `ADR-028`)

@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="QME Architecture Overview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090e1a"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="100%" stop-color="#151436"/>
+    </linearGradient>
+    <linearGradient id="eraseGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b0764"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#818cf8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#22d3ee"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Card Frame -->
+  <rect x="2" y="2" width="1116" height="426" rx="18" fill="url(#bgGrad)" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Header Bar -->
+  <text x="28" y="42" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="700" fill="#f8fafc">QME Architecture</text>
+  <text x="192" y="42" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" fill="#94a3b8">Quantitative · Modal · Effectful Systems Language (Core-QME Kernel) · v0.1.0</text>
+
+  <!-- Header Metric Pills -->
+  <rect x="678" y="23" width="136" height="26" rx="13" fill="#064e3b" stroke="#34d399" stroke-width="1.2"/>
+  <text x="746" y="40" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ecfdf5">71 Lean 4 Thms</text>
+
+  <rect x="824" y="23" width="126" height="26" rx="13" fill="#083344" stroke="#22d3ee" stroke-width="1.2"/>
+  <text x="887" y="40" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#ecfeff">0 B Obs_0 Diff</text>
+
+  <rect x="960" y="23" width="132" height="26" rx="13" fill="#451a03" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="1026" y="40" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#fffbeb">1.93× Wasm Cut</text>
+
+  <line x1="28" y1="64" x2="1092" y2="64" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- COLUMN 1: Source & Incremental Salsa -->
+  <rect x="28" y="88" width="196" height="94" rx="12" fill="#1e293b" stroke="#64748b" stroke-width="1.5"/>
+  <text x="44" y="114" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">.qme Source</text>
+  <text x="44" y="135" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#cbd5e1">Exec + Prop_0 + Obs_0</text>
+  <text x="44" y="154" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#94a3b8">76/76 corpus &amp; adversarial</text>
+  <text x="44" y="170" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#94a3b8">No 'a lifetimes · No async</text>
+
+  <line x1="126" y1="182" x2="126" y2="208" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrowSlate)"/>
+
+  <rect x="28" y="214" width="196" height="128" rx="12" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.5"/>
+  <text x="44" y="240" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="700" fill="#eef2ff">qme-salsa</text>
+  <text x="44" y="259" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#a5b4fc">salsa 0.29 · 2-tier cutoff</text>
+  <text x="44" y="282" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600" fill="#f8fafc">1M LOC in 16.2–18.5 ms</text>
+  <text x="44" y="301" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#cbd5e1">0 downstream reloads</text>
+  <text x="44" y="320" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#94a3b8">SHA-256 signature table</text>
+
+  <!-- Connector Col 1 -> Col 2 -->
+  <path d="M 224 278 L 244 278 L 244 172 L 260 172" fill="none" stroke="#818cf8" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <!-- COLUMN 2: qme-core + qme-smt -->
+  <rect x="266" y="88" width="312" height="168" rx="12" fill="url(#coreGrad)" stroke="#818cf8" stroke-width="1.8"/>
+  <text x="282" y="113" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="700" fill="#eef2ff">qme-core</text>
+  <text x="364" y="113" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#a5b4fc">#![forbid(unsafe_code)]</text>
+
+  <!-- 2x2 Axis Chips inside qme-core -->
+  <rect x="280" y="128" width="136" height="52" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.1"/>
+  <text x="290" y="147" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c7d2fe">QTT {0,1,Aff,Rel,ω}</text>
+  <text x="290" y="164" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#94a3b8">Grade-0 non-promotable</text>
+
+  <rect x="428" y="128" width="136" height="52" rx="8" fill="#0f172a" stroke="#6366f1" stroke-width="1.1"/>
+  <text x="438" y="147" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#c7d2fe">3-Axis Modes</text>
+  <text x="438" y="164" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#94a3b8">unique · once · local</text>
+
+  <rect x="280" y="190" width="136" height="52" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-width="1.1"/>
+  <text x="290" y="209" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#fde68a">Effects (F°_eff)</text>
+  <text x="290" y="226" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#94a3b8">1.24–1.29 ns · defer</text>
+
+  <rect x="428" y="190" width="136" height="52" rx="8" fill="#0f172a" stroke="#22d3ee" stroke-width="1.1"/>
+  <text x="438" y="209" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#a5f3fc">CBPV + secret CT</text>
+  <text x="438" y="226" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#94a3b8">Exec ≤ Prop_0 ≺ Obs_0</text>
+
+  <!-- qme-core <-> qme-smt -->
+  <line x1="422" y1="258" x2="422" y2="275" stroke="#fbbf24" stroke-width="1.8" marker-start="url(#arrowAmber)" marker-end="url(#arrowAmber)"/>
+
+  <rect x="266" y="280" width="312" height="62" rx="12" fill="#451a03" stroke="#fbbf24" stroke-width="1.5"/>
+  <text x="282" y="304" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" fill="#fffbeb">qme-smt · Tier-1 Proof-Carrying LIA</text>
+  <text x="282" y="325" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#fde68a">oxiz 0.3.4 (outside TCB) → Farkas/LRAT kernel</text>
+
+  <!-- ERASURE GATE -->
+  <line x1="578" y1="172" x2="598" y2="172" stroke="#c084fc" stroke-width="2" marker-end="url(#arrowIndigo)"/>
+
+  <rect x="604" y="118" width="84" height="108" rx="14" fill="url(#eraseGrad)" stroke="#c084fc" stroke-width="2"/>
+  <text x="646" y="148" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#faf5ff">Grade-0</text>
+  <text x="646" y="165" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#faf5ff">Erasure</text>
+  <text x="646" y="187" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#e9d5ff">obs → ()</text>
+  <text x="646" y="206" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34d399">0 B diff</text>
+
+  <!-- Erasure -> Runtime Backends -->
+  <line x1="688" y1="172" x2="708" y2="172" stroke="#34d399" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+
+  <!-- qme-core -> Obs_0 Projections (dashed) -->
+  <path d="M 578 236 L 646 236 L 646 308 L 708 308" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrowCyan)"/>
+  <text x="646" y="262" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#67e8f9">InfoTree</text>
+
+  <!-- COLUMN 3 TOP: Runtime Backends -->
+  <rect x="714" y="88" width="378" height="168" rx="12" fill="#062c22" stroke="#34d399" stroke-width="1.6"/>
+  <text x="730" y="110" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#6ee7b7">RUNTIME BACKENDS (Exec Only · 0 B obs)</text>
+
+  <rect x="728" y="122" width="350" height="36" rx="7" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="740" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ecfdf5">Rust -O3</text>
+  <text x="1066" y="144" text-anchor="end" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#a7f3d0">0.91–1.02× Rust · 1.24 ns effects</text>
+
+  <rect x="728" y="166" width="350" height="36" rx="7" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="740" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ecfdf5">Cranelift ELF</text>
+  <text x="1066" y="188" text-anchor="end" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#a7f3d0">25–49 ms compile · 13.2 KB · 0 leaks</text>
+
+  <rect x="728" y="210" width="350" height="36" rx="7" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="740" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ecfdf5">Wasm32 --no-std</text>
+  <text x="1066" y="232" text-anchor="end" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#a7f3d0">8,171 B gz (1.93× &lt; std · 0.978×)</text>
+
+  <!-- COLUMN 3 BOTTOM: Grade-0 Obs_0 Projections -->
+  <rect x="714" y="272" width="378" height="70" rx="12" fill="#082838" stroke="#22d3ee" stroke-width="1.6"/>
+  <text x="730" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#67e8f9">GRADE-0 Obs_0 TOOLING (Erased Before Codegen)</text>
+
+  <rect x="728" y="304" width="110" height="26" rx="6" fill="#0e4a5e" stroke="#22d3ee" stroke-width="1"/>
+  <text x="783" y="321" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ecfeff">qme-viz SVG</text>
+
+  <rect x="846" y="304" width="104" height="26" rx="6" fill="#0e4a5e" stroke="#22d3ee" stroke-width="1"/>
+  <text x="898" y="321" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ecfeff">qme lsp</text>
+
+  <rect x="958" y="304" width="120" height="26" rx="6" fill="#0e4a5e" stroke="#22d3ee" stroke-width="1"/>
+  <text x="1018" y="321" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#ecfeff">qme-web Wasm</text>
+
+  <!-- Footer Verification & TCB Strip -->
+  <rect x="28" y="366" width="1064" height="40" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.2"/>
+
+  <circle cx="48" cy="386" r="4.5" fill="#fbbf24"/>
+  <text x="60" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#fde68a">Gate 1: 0 ce · 76/76 suite</text>
+
+  <circle cx="240" cy="386" r="4.5" fill="#34d399"/>
+  <text x="252" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#a7f3d0">Gate 2: 71 Lean 4 thms · con-ron · pinned doppio</text>
+
+  <circle cx="574" cy="386" r="4.5" fill="#34d399"/>
+  <text x="586" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#a7f3d0">Gate 3: 29.38× LIVE Zoom · 51 SMT</text>
+
+  <circle cx="826" cy="386" r="4.5" fill="#fb7185"/>
+  <text x="838" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#fecdd3">TCB: explicit (kernel · codegen · wasm_alloc)</text>
+</svg>

@@ -1,4 +1,4 @@
-// Core-QME CLBG Benchmark Kernel 2: Binary-Trees Flat Arena (`blood-benchmarks` `clbg-binary-trees-arena`)
+// QME CLBG Benchmark Kernel 2: Binary-Trees Flat Arena (`blood-benchmarks` `clbg-binary-trees-arena`)
 // Domain: Flat-Arena Tree Construction & Checksum Traversal (Zero `Box` Heap Churn!)
 //
 // Demonstrates:

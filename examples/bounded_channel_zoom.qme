@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: 4-Layer Colorless-Async Bounded Channel (L0 <= L1 <= L2 <= L3)
+// QME Runnable Example: 4-Layer Colorless-Async Bounded Channel (L0 <= L1 <= L2 <= L3)
 // Demonstrates:
 // - Updated `close_rx -> Seq<T>` preserving linear `once` payloads (`ADR-013` Gap 4)
 // - First-class parsed `Prop_0` gluing invariants & witnesses (zero strings)

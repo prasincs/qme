@@ -1,4 +1,4 @@
-// Core-QME M4 Benchmark: Compiled User-Defined Stateful Algebraic Effect Handler
+// QME M4 Benchmark: Compiled User-Defined Stateful Algebraic Effect Handler
 // Demonstrates:
 // - Real `effect Yield : LinearOneShot { op step(acc: Int) -> Int }`
 // - Real user-defined stateful handler clause (`provide y : Cap<Yield> with { op step(x: Int) -> Int { ... } } in { ... }`)

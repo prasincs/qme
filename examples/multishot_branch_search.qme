@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Real Branching Multishot Search with Isolated `unique` Scratchpad
+// QME Runnable Example: Real Branching Multishot Search with Isolated `unique` Scratchpad
 // Demonstrates:
 // - Real `Choice : Multishot` nondeterministic branching via `resume(true)` / `resume(false)`!
 // - Only `omega (aliased, many, global)` state (`target`, `take_a`, `take_b`) is live across `perform ch.flip()`

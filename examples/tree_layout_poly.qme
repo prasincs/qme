@@ -1,4 +1,4 @@
-// Core-QME Boxless Tree Example 2: Layout-Polymorphic Flat Search Trees
+// QME Boxless Tree Example 2: Layout-Polymorphic Flat Search Trees
 // Domain: Cache-Oblivious & SIMD Static Search Trees (Sorted Array vs Eytzinger BFS vs 4-ary Flat B-Tree)
 //
 // Validates Axis A (Tree-Layout Polymorphism — ZERO `Box`, ZERO Pointers!):

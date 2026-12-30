@@ -1,9 +1,9 @@
-// Core-QME Parametric Generics Showcase: Generic `Pair<A, B>` & `Maybe<T>`
-// Domain: First-Class Parametric Polymorphism (`<T>`) + Exhaustive ADT Pattern Matching
+// QME Parametric Generics Showcase: Generic `Pair<A, B>` & `Maybe<T>`
+// Domain: First-Class Parametric Polymorphism (`<T>`) + Functional Expression-Bodied Helpers
 //
 // Demonstrates:
 // - Real parametric generic structs (`struct Pair<A, B>`) and enums (`enum Maybe<T>`)
-// - Real parametric generic functions (`fn swap_pair<A, B>`, `fn unwrap_or<T>`, `fn pair_first<A, B>`)
+// - Expression-bodied generic functions (`fn swap_pair<A, B> = ...`, `fn unwrap_or<T> = ...`) + `|>` pipes
 // - Static type-parameter unification & monomorphic Rust `<T: Clone + PartialEq>` emission
 // - Zero-overhead Grade-0 `obs { #probe(...); }` probes (erased before MIR/codegen)
 // - Live-evaluable `demo_generics() -> (Int, Bool)` verified in both `eval.rs` and `-O3` Rust
@@ -23,49 +23,32 @@ enum Maybe<T> {
   Just(T),
 }
 
-fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> {
-  return Pair {
-    first: p.second,
-    second: p.first,
-  };
-}
+fn swap_pair<A, B>(p: Pair<A, B>) -> Pair<B, A> =
+  Pair { first: p.second, second: p.first };
 
-fn unwrap_or<T>(m: Maybe<T>, default: T) -> T {
-  return match m {
-    Maybe::Nothing => default,
-    Maybe::Just(v) => v,
-  };
-}
+fn unwrap_or<T>(m: Maybe<T>, default: T) -> T = match m {
+  Maybe::Nothing => default,
+  Maybe::Just(v) => v,
+};
 
-fn map_or_default_int<T>(m: Maybe<T>, fallback: Int, hit: Int) -> Int {
-  return match m {
-    Maybe::Nothing => fallback,
-    Maybe::Just(_) => hit,
-  };
-}
+fn map_or_default_int<T>(m: Maybe<T>, fallback: Int, hit: Int) -> Int = match m {
+  Maybe::Nothing => fallback,
+  Maybe::Just(_) => hit,
+};
 
 fn demo_generics() -> (Int, Bool) {
-  let p: Pair<Int, Bool> = Pair { first: 42, second: true };
-  let swapped: Pair<Bool, Int> = swap_pair(p);
-  let flag: Bool = swapped.first;
-  let num: Int = swapped.second;
+  let swapped: Pair<Bool, Int> = Pair { first: 42, second: true } |> swap_pair;
+  let a: Int = Maybe::Just(swapped.second) |> unwrap_or(0);
+  let b: Int = Maybe::Nothing |> unwrap_or(58);
+  let ok_flag: Bool = Maybe::Just(swapped.first) |> unwrap_or(false);
 
-  let m_some: Maybe<Int> = Maybe::Just(num);
-  let m_none: Maybe<Int> = Maybe::Nothing;
-  let a: Int = unwrap_or(m_some, 0);
-  let b: Int = unwrap_or(m_none, 58);
-
-  let m_flag: Maybe<Bool> = Maybe::Just(flag);
-  let ok_flag: Bool = unwrap_or(m_flag, false);
-
-  let fp: Pair<Float, Int> = Pair { first: 2.5, second: 7 };
-  let fp_swapped: Pair<Int, Float> = swap_pair(fp);
+  let fp_swapped: Pair<Int, Float> = Pair { first: 2.5, second: 7 } |> swap_pair;
   let bonus: Int = fp_swapped.first;
-  let tag_hit: Int = map_or_default_int(Maybe::Just(3.14), 0, 10);
+  let tag_hit: Int = Maybe::Just(3.14) |> map_or_default_int(0, 10);
 
   let total: Int = a + b + bonus + tag_hit;
   obs { #probe(total, ok_flag); }
-  return (total, ok_flag);
+  (total, ok_flag)
 }
 
 zoom GenericZoom : demo_generics <=[TS] GenericSpec {

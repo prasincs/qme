@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Two-Resource Transactional Commit with Abortive Retry
+// QME Runnable Example: Two-Resource Transactional Commit with Abortive Retry
 // Demonstrates:
 // - TWO independent linear handles (`1 once unique TxHandle`, `1 once unique ConnHandle`)
 // - Nested per-binding `defer` discharging BOTH handles on abortive cancellation (`ADR-013` Gap 3)
@@ -22,15 +22,8 @@ spec AtomicTxSpec {
     ensures amount > 0 => (tx_committed || tx_rolled_back);
 }
 
-fn rollback_tx(tx: 1 once unique TxHandle) -> () {
-  tx_abort(tx);
-  return ();
-}
-
-fn close_conn(conn: 1 once unique ConnHandle) -> () {
-  conn_release(conn);
-  return ();
-}
+fn rollback_tx(tx: 1 once unique TxHandle) -> () = tx_abort(tx);
+fn close_conn(conn: 1 once unique ConnHandle) -> () = conn_release(conn);
 
 fn commit_with_backoff(
   tx: 1 once unique TxHandle,
@@ -55,7 +48,7 @@ fn commit_with_backoff(
   };
 
   let ok: Bool = tx_try_commit(tx, conn, amount);
-  return ok;
+  ok
 }
 
 zoom TxCommitEdge : commit_with_backoff <=[LIVE] AtomicTxSpec {

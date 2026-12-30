@@ -1,4 +1,4 @@
-// Core-QME Post-Quantum Crypto / DSP Example: Reduction-Polymorphic Negacyclic NTT
+// QME Post-Quantum Crypto / DSP Example: Reduction-Polymorphic Negacyclic NTT
 // Domain: Signal Processing & Lattice Cryptography (Kyber/ML-KEM Z_q[X]/(X^N + 1))
 //
 // Validates Axis A (Representation / Modular-Reduction Polymorphism):

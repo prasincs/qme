@@ -1,4 +1,4 @@
-// Core-QME CLBG Benchmark Kernel 1: Fannkuch-Redux (`blood-benchmarks` / `bvr41`)
+// QME CLBG Benchmark Kernel 1: Fannkuch-Redux (`blood-benchmarks` / `bvr41`)
 // Domain: Permutation Generation & In-Place Prefix-Reversal Counting
 //
 // Demonstrates:

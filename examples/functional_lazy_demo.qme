@@ -1,4 +1,4 @@
-// Core-QME Wave 5 Demo: Rust-Compatible Functional & Lazy Surface
+// QME Wave 5 Demo: Rust-Compatible Functional & Lazy Surface
 // Showcases:
 // 1. Expression-bodied functions (`fn name(...) -> Ret = expr;`)
 // 2. Left-associative pipe operator (`|>`)

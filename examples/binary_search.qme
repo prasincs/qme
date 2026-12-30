@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Binary Search with Explicit `proof { decreases ...; }`
+// QME Runnable Example: Binary Search with Explicit `proof { decreases ...; }`
 // Demonstrates:
 // - When `proof { decreases hi - lo; }` earns its keep (non-linear halving interval)
 // - Zero-lifetime `region r` read-only `local` borrow of a `unique` array

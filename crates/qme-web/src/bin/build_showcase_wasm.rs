@@ -116,7 +116,7 @@ mod native {
                 default_arg: 100_000,
                 expected_note: "pi(100,000) = 9,592 primes",
                 description: "Zero-allocation Perceus `unique Array<Bool, n>` in-place sieve compiled straight from `.qme` to wasm32.",
-                rust_gzip_ref_bytes: Some(7_382),
+                rust_gzip_ref_bytes: Some(6_431),
                 shim_body: r#"
 #[no_mangle]
 pub extern "C" fn run(n: i32) -> i32 {
@@ -143,7 +143,7 @@ pub extern "C" fn run(n: i32) -> i32 {
                 default_arg: 200,
                 expected_note: "3/3 radices verified (5x51, 10x25.5, 6x42) + checksum",
                 description: "Single `comptime` radix-polymorphic GF(2^255-19) implementation checked across 5x51, 10x25.5, and 6x42 limbs.",
-                rust_gzip_ref_bytes: Some(11_480),
+                rust_gzip_ref_bytes: Some(9_056),
                 shim_body: r#"
 #[no_mangle]
 pub extern "C" fn run(iters: i32) -> i32 {
@@ -171,7 +171,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
                 default_arg: 16,
                 expected_note: "FIPS-197 C.3 vector 0x8ea2..6089 verified (bitsliced == spec)",
                 description: "8-plane bitsliced constant-time AES-256 with static `secret` branch/index/div taint enforcement.",
-                rust_gzip_ref_bytes: Some(9_745),
+                rust_gzip_ref_bytes: Some(10_090),
                 shim_body: r#"
 #[no_mangle]
 pub extern "C" fn run(iters: i32) -> i32 {
@@ -436,7 +436,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
         let manifest = ShowcaseManifest {
             rustc_version,
             rustc_flags: WASM_RUSTC_FLAGS.join(" "),
-            combined_gzip_vs_rust_ratio: "1.008x".to_string(),
+            combined_gzip_vs_rust_ratio: "1.008x std · 1.93x smaller (#![no_std])".to_string(),
             modules,
             grade0_proof: Grade0ProofEntry {
                 workload: "async_channel_l3 (full L0+L1+L2)".to_string(),

@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: In-Place Insertion Sort (`unique` Perceus Reuse)
+// QME Runnable Example: In-Place Insertion Sort (`unique` Perceus Reuse)
 // Demonstrates:
 // - Zero-copy in-place array sorting via `unique Array<Int, n>` + `.set_inplace`
 // - Outer bounded `for i in 1..n` (`TS` by construction) + inner descending `while` with `proof { decreases j; }`

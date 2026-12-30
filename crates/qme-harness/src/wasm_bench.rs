@@ -521,6 +521,8 @@ std::hint::black_box(acc);
 
     // 3. Optional `#![no_std]` Wasm32 Profile (`--crate-type=cdylib` + isolated `__qme_runtime_tcb`
     //    allocator/panic shim; all user `.qme` modules strictly `#[forbid(unsafe_code)]`).
+    //    Compared apples-to-apples against BOTH Rust `std` AND Rust `#![no_std]` compiled with the
+    //    EXACT SAME `--crate-type=cdylib` flags and `extern "C"` entrypoints (zero `bin` vs `cdylib` skew).
     let no_std_empty_src = emit_wasm_no_std_crate(
         &[],
         "#[unsafe(no_mangle)]\npub extern \"C\" fn qme_noop() -> i64 { 0 }\n",
@@ -535,8 +537,9 @@ std::hint::black_box(acc);
     let mut no_std_workloads = Vec::with_capacity(specs.len());
     let mut no_std_qme_mods: Vec<(&str, String)> = Vec::with_capacity(specs.len());
     let mut no_std_rust_mods: Vec<(&str, String)> = Vec::with_capacity(specs.len());
+    let mut std_cdylib_rust_mods: Vec<(&str, String)> = Vec::with_capacity(specs.len());
 
-    for (idx, spec) in specs.iter().enumerate() {
+    for spec in &specs {
         let qme_src = fs::read_to_string(repo_root.join(spec.qme_rel_path))
             .map_err(|e| format!("failed to read `{}`: {e}", spec.qme_rel_path))?;
         let opts = RustCodegenOptions {
@@ -552,8 +555,10 @@ std::hint::black_box(acc);
 
         let qme_single_rs =
             emit_wasm_no_std_crate(&[(spec.mod_name, emitted.rust_source.as_str())], &single_entry);
-        let rust_single_rs =
+        let rust_nostd_single_rs =
             emit_wasm_no_std_crate(&[(spec.mod_name, rust_no_std_mod.as_str())], &single_entry);
+        let rust_std_cdylib_single_rs =
+            assemble_std_cdylib_crate(&[(spec.mod_name, spec.rust_baseline)], &single_entry);
 
         let qme_art = compile_wasm32_with_flags_and_measure(
             tmp_dir,
@@ -561,10 +566,16 @@ std::hint::black_box(acc);
             &qme_single_rs,
             WASM_NO_STD_RUSTC_FLAGS,
         )?;
-        let rust_art = compile_wasm32_with_flags_and_measure(
+        let rust_nostd_art = compile_wasm32_with_flags_and_measure(
             tmp_dir,
             &format!("nostd_single_rust_{}", spec.name),
-            &rust_single_rs,
+            &rust_nostd_single_rs,
+            WASM_NO_STD_RUSTC_FLAGS,
+        )?;
+        let rust_std_cdylib_art = compile_wasm32_with_flags_and_measure(
+            tmp_dir,
+            &format!("std_cdylib_single_rust_{}", spec.name),
+            &rust_std_cdylib_single_rs,
             WASM_NO_STD_RUSTC_FLAGS,
         )?;
 
@@ -575,15 +586,15 @@ std::hint::black_box(acc);
             ));
         }
 
-        let rust_std_ref = &workloads[idx].rust_baseline;
         no_std_workloads.push(make_no_std_comparison(
             spec.name,
             qme_art,
-            rust_art,
-            rust_std_ref,
+            rust_nostd_art,
+            &rust_std_cdylib_art,
         ));
         no_std_qme_mods.push((spec.mod_name, emitted.rust_source));
         no_std_rust_mods.push((spec.mod_name, rust_no_std_mod));
+        std_cdylib_rust_mods.push((spec.mod_name, spec.rust_baseline.to_string()));
     }
 
     let combined_no_std_entry = build_combined_no_std_cdylib_entry(&specs);
@@ -595,8 +606,14 @@ std::hint::black_box(acc);
         .iter()
         .map(|(n, s)| (*n, s.as_str()))
         .collect();
+    let rust_std_mod_refs: Vec<(&str, &str)> = std_cdylib_rust_mods
+        .iter()
+        .map(|(n, s)| (*n, s.as_str()))
+        .collect();
     let qme_combined_nostd_rs = emit_wasm_no_std_crate(&qme_mod_refs, &combined_no_std_entry);
     let rust_combined_nostd_rs = emit_wasm_no_std_crate(&rust_mod_refs, &combined_no_std_entry);
+    let rust_combined_std_cdylib_rs =
+        assemble_std_cdylib_crate(&rust_std_mod_refs, &combined_no_std_entry);
 
     let qme_combined_nostd_art = compile_wasm32_with_flags_and_measure(
         tmp_dir,
@@ -610,6 +627,12 @@ std::hint::black_box(acc);
         &rust_combined_nostd_rs,
         WASM_NO_STD_RUSTC_FLAGS,
     )?;
+    let rust_combined_std_cdylib_art = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        "std_cdylib_combined_6_rust",
+        &rust_combined_std_cdylib_rs,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
     if qme_combined_nostd_art.code_section_bytes <= no_std_empty_wasm_baseline.code_section_bytes {
         failures.push(format!(
             "no_std combined 6-workload QME Wasm Code section ({} B) did not exceed no_std empty floor ({} B)",
@@ -620,7 +643,7 @@ std::hint::black_box(acc);
         "combined_6_workloads",
         qme_combined_nostd_art,
         rust_combined_nostd_art,
-        &combined_6_workloads.rust_baseline,
+        &rust_combined_std_cdylib_art,
     );
 
     let fe_nostd_entry = r#"
@@ -1290,6 +1313,30 @@ fn build_combined_no_std_cdylib_entry(specs: &[WasmWorkloadSpec]) -> String {
         out.push('\n');
     }
     out.push_str("    digest\n}\n");
+    out
+}
+
+fn assemble_std_cdylib_crate(modules: &[(&str, &str)], entry_body: &str) -> String {
+    let mut out = String::with_capacity(32 * 1024);
+    out.push_str("#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, clippy::all)]\n\n");
+    for (mod_name, body) in modules {
+        out.push_str("#[forbid(unsafe_code)]\n");
+        let _ = writeln!(out, "pub mod {mod_name} {{");
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#![forbid(unsafe_code)]" || trimmed.starts_with("#![allow(") {
+                continue;
+            }
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("}\n\n");
+    }
+    out.push_str(entry_body);
+    if !entry_body.ends_with('\n') {
+        out.push('\n');
+    }
     out
 }
 

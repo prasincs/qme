@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#0b0f17" />
-    <meta name="description" content="Core-QME — Formally Verified Systems Language with QTT Grades, OxCaml Modes, Modal Lexical Effects, Proof-Carrying SMT, and 0-Byte Grade-0 Semantic Zoom. 100% Pure-Rust Static Wasm Playground." />
-    <title>Core-QME — Verified Systems Language &amp; Local Wasm Playground</title>
+    <meta name="description" content="QME — Formally Verified Systems Language (Core-QME kernel) with QTT Grades, OxCaml Modes, Modal Lexical Effects, Proof-Carrying SMT, and 0-Byte Grade-0 Semantic Zoom. 100% Pure-Rust Static Wasm Playground." />
+    <title>QME — Verified Systems Language &amp; Local Wasm Playground</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23dc2626'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' font-size='30' font-family='monospace' font-weight='800' fill='%23ffffff'%3EQME%3C/text%3E%3C/svg%3E" />
     <base data-trunk-public-url />
     <script>
@@ -34,16 +34,16 @@
 <body>
     <noscript>
         <div class="fallback-box">
-            <h1>Core-QME</h1>
-            <p>JavaScript and WebAssembly are required for the local browser compiler, proof-carrying SMT checker, and live <code>.qme &rarr; .wasm</code> runner.</p>
-            <p>Build and run natively with Cargo: <code>cargo run -p qme-harness -- demo</code> or browse <a href="https://github.com/prasincs/core-qme">github.com/prasincs/core-qme</a>.</p>
+            <h1>QME</h1>
+            <p>JavaScript and WebAssembly are required for the local browser compiler, Semantic Zoom explorer, proof-carrying SMT checker, and live <code>.qme &rarr; .wasm</code> runner.</p>
+            <p>Build and run natively with Cargo: <code>cargo run -p qme-harness -- demo</code> or browse <a href="https://github.com/prasincs/qme">github.com/prasincs/qme</a>.</p>
         </div>
     </noscript>
     <div id="qme-nowasm-fallback" hidden class="fallback-box">
-        <h1>Core-QME — WebAssembly Unavailable</h1>
+        <h1>QME — WebAssembly Unavailable</h1>
         <p>Your browser environment has WebAssembly disabled (for example, Lockdown Mode or a restricted policy). The interactive browser playground cannot load here, but you can run the identical pure-Rust toolchain locally:</p>
-        <pre><code>git clone https://github.com/prasincs/core-qme
-cd core-qme
+        <pre><code>git clone https://github.com/prasincs/qme
+cd qme
 cargo test --workspace
 cargo run -p qme-harness -- demo</code></pre>
     </div>

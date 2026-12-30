@@ -312,3 +312,94 @@ fn use_flag() -> Bool {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn no_std_sqrt_f64_matches_ieee754_exact_zero_ulp_including_subnormals() {
+    use qme_core::codegen_rust::{RustCodegenOptions, emit_rust_no_std_from_source};
+
+    let src = r#"
+fn qme_sqrt(x: Float) -> Float {
+    return sqrt_f64(x);
+}
+"#;
+    let emitted = emit_rust_no_std_from_source(src, &RustCodegenOptions::default())
+        .expect("emit no_std sqrt_f64 helper");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "qme_nostd_sqrt_ulp_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let rs_path = tmp_dir.join("sqrt_ulp.rs");
+    let bin_path = tmp_dir.join("sqrt_ulp_bin");
+
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_mut)]
+extern crate alloc;
+mod emitted {{
+{}
+}}
+fn main() {{
+    let cases: [f64; 17] = [
+        0.0_f64,
+        -0.0_f64,
+        f64::from_bits(1),                     // smallest positive subnormal (~5e-324)
+        f64::from_bits(2),
+        f64::from_bits(0x0000_0000_0000_ffff),
+        f64::from_bits(0x000f_ffff_ffff_ffff), // largest subnormal
+        f64::MIN_POSITIVE,                     // smallest normal (2^-1022)
+        1.0e-300,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        3.0,
+        1_000_000.0,
+        1.0e300,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+    for x in cases {{
+        let got = emitted::qme_sqrt(x);
+        let exp = x.sqrt();
+        assert_eq!(
+            got.to_bits(),
+            exp.to_bits(),
+            "0-ULP mismatch for x={{x:e}} (bits=0x{{:016x}}): got=0x{{:016x}} vs exp=0x{{:016x}}",
+            x.to_bits(),
+            got.to_bits(),
+            exp.to_bits()
+        );
+    }}
+    assert!(emitted::qme_sqrt(-1.0).is_nan());
+    assert!(emitted::qme_sqrt(f64::NEG_INFINITY).is_nan());
+    assert!(emitted::qme_sqrt(f64::NAN).is_nan());
+}}
+"#,
+        emitted.rust_source
+    );
+    std::fs::write(&rs_path, harness).expect("write sqrt_ulp.rs");
+
+    let compile = Command::new("rustc")
+        .args(["--edition=2021", "-C", "opt-level=2"])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("compile sqrt_ulp.rs");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_path).output().expect("run sqrt_ulp_bin");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        run.status.success(),
+        "0-ULP sqrt_f64 differential test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+

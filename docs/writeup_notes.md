@@ -63,10 +63,11 @@ Key material for a **"Strict-by-Default + Explicit CBPV Laziness"** post (Wave 5
 
 ## 5. Formal Verification Honesty (5-Layer Stack & Explicit TCB)
 
-Key material for a **"What Our 71 Lean 4 Theorems Actually Prove (and What They Don't)"** post (see `verification_architecture.md` artifact & `README.md`):
+Key material for a **"What Our 71 Lean 4 Theorems Actually Prove (and What They Don't)"** post (see the 5-layer diagram & TCB boundary in [`README.md`](../README.md) and [`SECURITY.md`](../SECURITY.md)):
 - **Layer 1:** 71 zero-sorry Lean 4 theorems (`35` frozen Stage-B `CoreQME` + `36` additive `SemanticZoom` incl. 4 distinct `L0..L3` state machines & `tail_eq`) verified via `lake build` → `AxiomAudit` (`{propext, Quot.sound, Classical.choice}`) → `leanexport` (0 stderr) → `con-ron --compare` → SHA-256-pinned `doppio` (`verdict 0`, `TracerPid == 0`).
 - **Layer 2:** Proof-carrying `oxiz 0.3.4` LIA SMT behind an independent fail-closed Rust proof kernel (RUP/LRAT + checked `i128` Farkas/CG, private `ProofCert` fields).
-- **Explicit Limits (never hidden):** Model-to-code gap (no verified extraction from Lean to `checker.rs`), LIA-only SMT, source-level `secret` CT vs. LLVM/hardware timing channels, and `rustc`/LLVM/Cranelift/OS/CPU TCB.
+- **Explicit Limits (never hidden):** Model-to-code gap (no verified extraction from Lean to `checker.rs`), LIA-only SMT, source-level `secret` CT vs. LLVM/hardware timing channels, optional `--no-std` Wasm allocator shim (`runtime_tcb/wasm_alloc.rs`), and `rustc`/LLVM/Cranelift/OS/CPU TCB.
+- **Roast #7 (Pre-Public Launch Audit):** Caught 3 real P0 bugs right before going public: a `393,216×` subnormal precision bug in `no_std` `sqrt_f64` (replaced with exact 0-ULP IEEE-754 integer-mantissa sqrt), a non-contiguous `memory_grow` OOM + missing `+atomics` guard in `QmeWasmAlloc`, and a `--crate-type=cdylib` vs `--crate-type=bin` benchmark flag mismatch in `wasm_bench.rs` and `build_showcase_wasm.rs` (fixed to 100% apples-to-apples `cdylib` vs `cdylib`, measuring honest **`1.93×` smaller than Rust `std`** and **`0.978×` Rust `no_std`**).
 
 ---
 

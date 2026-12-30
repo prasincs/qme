@@ -1,4 +1,4 @@
-// Core-QME Sparse Linear Algebra & Graph Example: Semiring- & Format-Polymorphic SpMV (GraphBLAS)
+// QME Sparse Linear Algebra & Graph Example: Semiring- & Format-Polymorphic SpMV (GraphBLAS)
 // Domain: Sparse Linear Algebra & Algebraic Graph Algorithms (SpMV, Bellman-Ford, BFS, PageRank)
 //
 // Validates Axis A (Sparse Format + Algebraic Semiring Polymorphism):

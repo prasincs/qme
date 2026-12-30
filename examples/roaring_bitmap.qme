@@ -1,4 +1,4 @@
-// Core-QME Adaptive Data-Structure Example: 3-Container Roaring Bitmaps (Array / Bitmap / Run)
+// QME Adaptive Data-Structure Example: 3-Container Roaring Bitmaps (Array / Bitmap / Run)
 // Domain: Compressed Bitsets, Database Indexes, & Runtime-Adaptive Representations (`CRoaring`/`roaring-rs`)
 //
 // CRITICAL STRESS TEST — RUNTIME DATA-DEPENDENT REPRESENTATION SWITCHING:

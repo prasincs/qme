@@ -27,22 +27,39 @@ pub struct WebMcpToolDescriptor {
     pub input_schema: Value,
 }
 
-/// Canonical list of all 8 Core-QME browser WebMCP tools and their JSON Schemas.
+/// Canonical list of all 9 QME browser WebMCP tools and their JSON Schemas.
 pub fn webmcp_tool_descriptors() -> Vec<WebMcpToolDescriptor> {
     vec![
         WebMcpToolDescriptor {
             name: "qme_switch_tab",
-            description: "Navigate the Core-QME web workbench between the Overview, Playground, and Live Wasm Runner views.",
+            description: "Navigate the QME web workbench between the Overview, Semantic Zoom Slider, Playground, and Live Wasm Runner views.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "tab": {
                         "type": "string",
-                        "enum": ["overview", "playground", "wasm"],
-                        "description": "Target tab: `overview`, `playground`, or `wasm`."
+                        "enum": ["overview", "zoom", "playground", "wasm"],
+                        "description": "Target tab: `overview`, `zoom`, `playground`, or `wasm`."
                     }
                 },
                 "required": ["tab"]
+            }),
+        },
+        WebMcpToolDescriptor {
+            name: "qme_set_zoom_layer",
+            description: "Move the interactive Verified Semantic Zoom slider on `examples/async_channel_l3.qme` to refinement layer `L0`, `L1`, `L2`, or `L3` (optionally navigating to `/zoom`).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "layer": {
+                        "description": "Target refinement layer: integer `0..=3` or string `\"L0\"`, `\"L1\"`, `\"L2\"`, `\"L3\"`."
+                    },
+                    "navigate": {
+                        "type": "boolean",
+                        "description": "When true (default), navigate to the `/zoom` page if not already there."
+                    }
+                },
+                "required": ["layer"]
             }),
         },
         WebMcpToolDescriptor {
@@ -83,7 +100,7 @@ pub fn webmcp_tool_descriptors() -> Vec<WebMcpToolDescriptor> {
         },
         WebMcpToolDescriptor {
             name: "qme_check",
-            description: "Run Core-QME static verification (QTT grades, OxCaml modes, CFL effects, secret CT, proof-carrying oxiz SMT, Semantic Zoom) on the active playground buffer.",
+            description: "Run QME static verification (QTT grades, OxCaml modes, CFL effects, secret CT, proof-carrying oxiz SMT, Semantic Zoom) on the active playground buffer.",
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -91,7 +108,7 @@ pub fn webmcp_tool_descriptors() -> Vec<WebMcpToolDescriptor> {
         },
         WebMcpToolDescriptor {
             name: "qme_run",
-            description: "Evaluate a `.qme` function locally in browser Wasm via Core-QME's fail-closed checker and evaluator.",
+            description: "Evaluate a `.qme` function locally in browser Wasm via QME's fail-closed checker and evaluator.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -139,16 +156,40 @@ pub fn webmcp_tool_descriptors() -> Vec<WebMcpToolDescriptor> {
     ]
 }
 
-/// Maps a WebMCP tab name (`overview` | `playground` | `wasm`) to its canonical SPA route path.
+/// Maps a WebMCP tab name (`overview` | `zoom` | `playground` | `wasm`) to its canonical SPA route path.
 pub fn resolve_tab_route(tab: &str) -> Result<&'static str, String> {
     match tab.trim().to_ascii_lowercase().as_str() {
         "overview" | "home" | "benchmarks" => Ok("/"),
+        "zoom" | "semantic-zoom" | "slider" => Ok("/zoom"),
         "playground" | "editor" => Ok("/playground"),
         "wasm" | "wasm-runner" | "runner" => Ok("/wasm-runner"),
         other => Err(format!(
-            "unknown tab `{other}`; expected one of `overview`, `playground`, or `wasm`"
+            "unknown tab `{other}`; expected one of `overview`, `zoom`, `playground`, or `wasm`"
         )),
     }
+}
+
+/// Pure JSON payload for `qme_set_zoom_layer({ layer })`.
+pub fn build_zoom_layer_json(layer_idx: u8) -> Result<Value, String> {
+    let idx = usize::from(layer_idx);
+    let spec = crate::pages::zoom::ZOOM_LAYERS
+        .get(idx)
+        .ok_or_else(|| format!("zoom layer index `{layer_idx}` out of range 0..=3"))?;
+    let ex = require_example("async_channel_l3")?;
+    let slice =
+        crate::pages::zoom::extract_layer_snippet(ex.source, spec.start_marker, spec.end_marker);
+    Ok(json!({
+        "ok": true,
+        "layer_index": spec.index,
+        "layer": spec.code,
+        "title": spec.full_title,
+        "badge": spec.badge_label,
+        "loc": spec.loc_label,
+        "compression": spec.compression_label,
+        "displayed_lines": slice.lines().count(),
+        "gluing_invariant": spec.gluing_invariant,
+        "witness": spec.witness_term,
+    }))
 }
 
 /// Pure JSON payload for `qme_list_examples()`.
@@ -647,7 +688,7 @@ mod browser {
         }
     }
 
-    /// Registers all 8 Core-QME WebMCP tools bound to the live Leptos router & `PlaygroundState`.
+    /// Registers all 9 QME WebMCP tools bound to the live Leptos router & `PlaygroundState`.
     pub fn mount_app_tools(state: PlaygroundState) {
         init_bridge();
         let navigate = use_navigate();
@@ -660,7 +701,7 @@ mod browser {
                 .expect("registered descriptor")
         };
 
-        let mut owned: Vec<(&'static str, u64)> = Vec::with_capacity(8);
+        let mut owned: Vec<(&'static str, u64)> = Vec::with_capacity(9);
 
         // 1. qme_switch_tab({ tab })
         {
@@ -685,7 +726,46 @@ mod browser {
             owned.push(("qme_switch_tab", id));
         }
 
-        // 2. qme_list_examples()
+        // 2. qme_set_zoom_layer({ layer, navigate? })
+        {
+            let d = desc_of("qme_set_zoom_layer");
+            let nav = navigate.clone();
+            let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |args| {
+                let layer_val = args
+                    .get("layer")
+                    .ok_or_else(|| "missing required field `layer` (`0..=3` or `\"L0\"`..`\"L3\"`)".to_string())?;
+                let layer_idx = if let Some(n) = layer_val.as_u64() {
+                    if n <= 3 {
+                        n as u8
+                    } else {
+                        return Err(format!("invalid zoom layer `{n}`; expected `0..=3` or `L0`..`L3`"));
+                    }
+                } else if let Some(s) = layer_val.as_str() {
+                    crate::pages::zoom::parse_zoom_layer(s)?
+                } else {
+                    return Err("field `layer` must be an integer `0..=3` or string `\"L0\"`..`\"L3\"`".to_string());
+                };
+                state.zoom_layer.set(layer_idx);
+                let should_nav = args
+                    .get("navigate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if should_nav {
+                    let target = app_route("/zoom");
+                    nav(
+                        &target,
+                        NavigateOptions {
+                            resolve: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+                build_zoom_layer_json(layer_idx)
+            });
+            owned.push(("qme_set_zoom_layer", id));
+        }
+
+        // 3. qme_list_examples()
         {
             let d = desc_of("qme_list_examples");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, |_| {
@@ -694,7 +774,7 @@ mod browser {
             owned.push(("qme_list_examples", id));
         }
 
-        // 3. qme_load_example({ id })
+        // 4. qme_load_example({ id })
         {
             let d = desc_of("qme_load_example");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |args| {
@@ -716,7 +796,7 @@ mod browser {
             owned.push(("qme_load_example", id));
         }
 
-        // 4. qme_set_code({ code })
+        // 5. qme_set_code({ code })
         {
             let d = desc_of("qme_set_code");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |args| {
@@ -736,7 +816,7 @@ mod browser {
             owned.push(("qme_set_code", id));
         }
 
-        // 5. qme_check()
+        // 6. qme_check()
         {
             let d = desc_of("qme_check");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |_| {
@@ -751,7 +831,7 @@ mod browser {
             owned.push(("qme_check", id));
         }
 
-        // 6. qme_run({ fn_name })
+        // 7. qme_run({ fn_name })
         {
             let d = desc_of("qme_run");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |args| {
@@ -780,7 +860,7 @@ mod browser {
             owned.push(("qme_run", id));
         }
 
-        // 7. qme_render_viz()
+        // 8. qme_render_viz()
         {
             let d = desc_of("qme_render_viz");
             let id = register_sync_tool_owned(d.name, d.description, d.input_schema, move |_| {
@@ -795,7 +875,7 @@ mod browser {
             owned.push(("qme_render_viz", id));
         }
 
-        // 8. qme_run_wasm_demo({ module, arg })
+        // 9. qme_run_wasm_demo({ module, arg })
         {
             let d = desc_of("qme_run_wasm_demo");
             let id =
@@ -845,7 +925,7 @@ pub fn init_bridge() {
     browser::init_bridge();
 }
 
-/// Mounts all 8 Core-QME WebMCP tools onto `window.__qmeWebMcp` and `navigator.modelContext`.
+/// Mounts all 9 QME WebMCP tools onto `window.__qmeWebMcp` and `navigator.modelContext`.
 #[cfg(target_arch = "wasm32")]
 pub fn mount_app_tools(state: PlaygroundState) {
     browser::mount_app_tools(state);
@@ -859,13 +939,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webmcp_exposes_all_eight_required_tools() {
+    fn webmcp_exposes_all_nine_required_tools() {
         let tools = webmcp_tool_descriptors();
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         assert_eq!(
             names,
             vec![
                 "qme_switch_tab",
+                "qme_set_zoom_layer",
                 "qme_list_examples",
                 "qme_load_example",
                 "qme_set_code",
@@ -884,9 +965,17 @@ mod tests {
     #[test]
     fn webmcp_tab_routing_and_pure_tool_payloads_work() {
         assert_eq!(resolve_tab_route("overview").unwrap(), "/");
+        assert_eq!(resolve_tab_route("zoom").unwrap(), "/zoom");
         assert_eq!(resolve_tab_route("playground").unwrap(), "/playground");
         assert_eq!(resolve_tab_route("wasm").unwrap(), "/wasm-runner");
         assert!(resolve_tab_route("invalid").is_err());
+
+        let z0 = build_zoom_layer_json(0).expect("zoom L0");
+        assert_eq!(z0["layer"], "L0");
+        let z3 = build_zoom_layer_json(3).expect("zoom L3");
+        assert_eq!(z3["layer"], "L3");
+        assert_eq!(z3["compression"], "29.38× compression");
+        assert!(build_zoom_layer_json(4).is_err());
 
         let list = build_list_examples_json();
         assert_eq!(list["count"].as_u64().unwrap(), CURATED_EXAMPLES.len() as u64);

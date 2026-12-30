@@ -1,4 +1,4 @@
-// Core-QME Dense Linear Algebra / ML Example: Layout- & Tile-Polymorphic GEMM
+// QME Dense Linear Algebra / ML Example: Layout- & Tile-Polymorphic GEMM
 // Domain: Numerical Linear Algebra & ML Kernels (BLAS / BLIS / TensorCore / RVV / AMX)
 //
 // Validates Axis A (Memory-Layout & Tile-Schedule Polymorphism) + Axis C (`unique` zero-alias output):

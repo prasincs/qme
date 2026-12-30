@@ -1,4 +1,4 @@
-// Core-QME Surgical Stress Test 1: ML-DSA / Dilithium Constant-Time Fiat-Shamir Rejection Signer
+// QME Surgical Stress Test 1: ML-DSA / Dilithium Constant-Time Fiat-Shamir Rejection Signer
 // Demonstrates:
 // - `carry_split_signed(x, width)` (`ADR-017` trigger #2) for centered FIPS 204 Power2Round decomposition
 // - Constant-time `ct_abs` and `ct_inf_norm_exceeds` with ZERO `if` branches (full-scan bitwise masks)

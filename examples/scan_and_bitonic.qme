@@ -1,4 +1,4 @@
-// Core-QME Parallel Scan & Oblivious Sorting Example: Monoid- & Topology-Polymorphic Kernels
+// QME Parallel Scan & Oblivious Sorting Example: Monoid- & Topology-Polymorphic Kernels
 // Domain: Data-Parallel Algorithms, GPU Warps, and SIMD Register Sorting Networks
 //
 // Validates Axis A (Topology Polymorphism):

@@ -1,4 +1,4 @@
-//! Core-QME 100% Pure-Rust Leptos 0.8 CSR Web Workbench & Interactive `.qme` Wasm Playground.
+//! QME 100% Pure-Rust Leptos 0.8 CSR Web Workbench & Interactive `.qme` Wasm Playground.
 //!
 //! Built on the exact `prasincs/akshar` Pure-Rust static Wasm stack:
 //! - Zero Node.js, zero TypeScript, zero React, zero JS syntax highlighters.
@@ -27,10 +27,11 @@ use leptos_router::path;
 use pages::overview::OverviewPage;
 use pages::playground::PlaygroundPage;
 use pages::runner::WasmRunnerPage;
+use pages::zoom::ZoomExplorerPage;
 use qme_core::codegen_rust::IntWidth;
 
-/// Shared reactive state for the interactive `.qme` playground, accessible to both
-/// `<PlaygroundPage />` and the `window.__qmeWebMcp` / `navigator.modelContext` bridge.
+/// Shared reactive state for the interactive `.qme` playground and Semantic Zoom slider,
+/// accessible to both page views and the `window.__qmeWebMcp` / `navigator.modelContext` bridge.
 #[derive(Clone, Copy)]
 pub struct PlaygroundState {
     pub selected_id: RwSignal<String>,
@@ -40,6 +41,7 @@ pub struct PlaygroundState {
     pub analysis: RwSignal<PlaygroundAnalysis>,
     pub eval_result: RwSignal<Option<Result<EvalOutcome, String>>>,
     pub rust_result: RwSignal<Option<Result<EmitRustOutcome, String>>>,
+    pub zoom_layer: RwSignal<u8>,
 }
 
 impl PlaygroundState {
@@ -53,6 +55,7 @@ impl PlaygroundState {
             analysis: RwSignal::new(analyze_source(initial.path, initial.source, true)),
             eval_result: RwSignal::new(None),
             rust_result: RwSignal::new(None),
+            zoom_layer: RwSignal::new(0),
         }
     }
 
@@ -84,7 +87,7 @@ impl PlaygroundState {
 }
 
 /// Returns the active base path prefix without a trailing slash (e.g. `""` at root `/`
-/// or `"/core-qme"` when `<base href="/core-qme/" />` is injected by Trunk `--public-url`).
+/// or `"/qme"` when `<base href="/qme/" />` is injected by Trunk `--public-url`).
 pub fn app_base_path() -> String {
     #[cfg(target_arch = "wasm32")]
     if let Some(win) = web_sys::window()
@@ -102,8 +105,8 @@ pub fn app_base_path() -> String {
     String::new()
 }
 
-/// Prefixes an internal SPA route (`"/"`, `"/playground"`, `"/wasm-runner"`) with the active
-/// `<base href>` path so navigation works identically at `/` (Netlify/local) and `/core-qme/` (GitHub Pages).
+/// Prefixes an internal SPA route (`"/"`, `"/zoom"`, `"/playground"`, `"/wasm-runner"`) with the active
+/// `<base href>` path so navigation works identically at `/` (local) and `/qme/` (GitHub Pages).
 pub fn app_route(path: &str) -> String {
     let base = app_base_path();
     let normalized = if path.starts_with('/') {
@@ -152,7 +155,7 @@ pub fn InlineCodeText(#[prop(into)] text: String) -> impl IntoView {
 #[component]
 fn WebMcpMount(state: PlaygroundState) -> impl IntoView {
     webmcp::mount_app_tools(state);
-    view! { <span style="display:none" data-webmcp="core-qme-v1"></span> }
+    view! { <span style="display:none" data-webmcp="qme-v1"></span> }
 }
 
 #[component]
@@ -169,14 +172,17 @@ pub fn App() -> impl IntoView {
             </a>
 
             <header class="topbar">
-                <A href=app_route("/") attr:class="brand" attr:title="Core-QME Verified Systems Workbench">
+                <A href=app_route("/") attr:class="brand" attr:title="QME Verified Systems Workbench">
                     <span class="brand-mark" aria-hidden="true">"QME"</span>
-                    <span>"Core-QME"</span>
+                    <span>"QME"</span>
                 </A>
 
                 <nav class="nav-links" aria-label="Primary navigation">
                     <A href=app_route("/") exact=true attr:class="nav-link">
                         "Overview & Benchmarks"
+                    </A>
+                    <A href=app_route("/zoom") attr:class="nav-link">
+                        "Semantic Zoom"
                     </A>
                     <A href=app_route("/playground") attr:class="nav-link">
                         "Playground (.qme)"
@@ -185,11 +191,11 @@ pub fn App() -> impl IntoView {
                         "Live .qme → .wasm"
                     </A>
                     <a
-                        href="https://github.com/prasincs/core-qme"
+                        href="https://github.com/prasincs/qme"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="nav-link"
-                        title="View source on GitHub (prasincs/core-qme)"
+                        title="View source on GitHub (prasincs/qme)"
                     >
                         <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
                             <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
@@ -207,23 +213,24 @@ pub fn App() -> impl IntoView {
 
             <Routes fallback=OverviewPage>
                 <Route path=path!("/") view=OverviewPage />
+                <Route path=path!("/zoom") view=ZoomExplorerPage />
                 <Route path=path!("/playground") view=PlaygroundPage />
                 <Route path=path!("/wasm-runner") view=WasmRunnerPage />
             </Routes>
 
             <footer class="footer">
-                "Core-QME (Apache-2.0) · Pure-Rust Leptos 0.8 CSR + Trunk Wasm Stack · WebMCP ("
+                "QME (Apache-2.0) · Mechanized Core-QME Kernel · Pure-Rust Leptos 0.8 CSR + Trunk Wasm Stack · WebMCP ("
                 <code class="inline-code">"window.__qmeWebMcp"</code>
                 ") · Zero Node.js/TS/React · "
-                <a href="https://github.com/prasincs/core-qme" target="_blank" rel="noopener noreferrer">
-                    "github.com/prasincs/core-qme"
+                <a href="https://github.com/prasincs/qme" target="_blank" rel="noopener noreferrer">
+                    "github.com/prasincs/qme"
                 </a>
             </footer>
         </Router>
     }
 }
 
-/// Mounts the Core-QME Leptos CSR SPA onto `document.body` and removes the no-Wasm fallback box.
+/// Mounts the QME Leptos CSR SPA onto `document.body` and removes the no-Wasm fallback box.
 pub fn mount_app() {
     console_error_panic_hook::set_once();
     webmcp::init_bridge();
@@ -243,6 +250,7 @@ mod tests {
     #[test]
     fn route_and_asset_helpers_work_on_native_host() {
         assert_eq!(app_route("/"), "/");
+        assert_eq!(app_route("/zoom"), "/zoom");
         assert_eq!(app_route("/playground"), "/playground");
         assert_eq!(app_route("wasm-runner"), "/wasm-runner");
         assert_eq!(

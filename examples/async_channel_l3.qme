@@ -1,4 +1,4 @@
-// Core-QME M3 Flagship Case Study: 4-Layer Colorless-Async Bounded FIFO Channel
+// QME M3 Flagship Case Study: 4-Layer Colorless-Async Bounded FIFO Channel
 // Zoom Refinement Chain: `L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3` (`specs/async_channel_l3.md`)
 //
 // Demonstrates:

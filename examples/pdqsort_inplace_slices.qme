@@ -1,4 +1,4 @@
-// Core-QME Surgical Stress Test 2: Zero-Alloc Recursive In-Place PDQSort / Quicksort
+// QME Surgical Stress Test 2: Zero-Alloc Recursive In-Place PDQSort / Quicksort
 // Demonstrates:
 // - Strictly threaded `unique Array<Int, n>` through recursive in-place Hoare partition (zero clones!)
 // - Median-of-three pivot selection via scoped `region r` read-only borrow (obeys `E-Mode-BorrowFrozen`)

@@ -1,6 +1,6 @@
-# Contributing to Core-QME
+# Contributing to QME
 
-Thank you for your interest in Core-QME. Core-QME is an experimental, verification-first systems language repository with strict Pure-Rust, anti-cheat, and Three-Gate verification invariants. Please read these rules before opening a pull request.
+Thank you for your interest in QME (built over the mechanized Core-QME kernel calculus). QME is an experimental, verification-first systems language repository with strict Pure-Rust, anti-cheat, and Three-Gate verification invariants. Please read these rules before opening a pull request.
 
 ---
 
@@ -8,7 +8,7 @@ Thank you for your interest in Core-QME. Core-QME is an experimental, verificati
 
 - **Single Cargo workspace (`edition = "2024"`, `rust-version = "1.95"`):** All compiler, incremental query engine, SMT kernel, visualizer, CLI/harness, web playground, and hook logic lives in `crates/qme-*`.
 - **Zero polyglot build chains:** Do **not** add Python scripts, Node.js/TypeScript/React toolchains, or C++ FFI where pure Rust exists.
-- **Strict `#![forbid(unsafe_code)]`:** Every workspace crate enforces `#![forbid(unsafe_code)]`. Any future runtime `unsafe` is strictly isolated to `crates/qme-core/src/runtime_tcb/` (per [`specs/axiom_whitelist.toml`](specs/axiom_whitelist.toml)) and requires a `// SAFETY:` invariant tied to a mechanized proof obligation.
+- **Strict `#![forbid(unsafe_code)]`:** Every workspace crate enforces `#![forbid(unsafe_code)]`. Any emitted or runtime `unsafe` is strictly isolated to `crates/qme-core/src/runtime_tcb/` (per [`specs/axiom_whitelist.toml`](specs/axiom_whitelist.toml) — currently [`crates/qme-core/src/runtime_tcb/wasm_alloc.rs`](crates/qme-core/src/runtime_tcb/wasm_alloc.rs) for optional `--no-std` Wasm32) and requires explicit `// SAFETY:` invariants on every `unsafe` block and `impl`.
 - **SMT trust boundary (`crates/qme-smt`):** `ProofCert` and `ArithProofCert` must only be constructible inside `qme_smt::kernel`. Never trust an unchecked `oxiz` `Unsat` verdict — any unverified or malformed solver output must fail closed to `SmtVerdict::Unknown` (`E-SMT-Unproved`).
 - **Zero warnings:** `cargo clippy --workspace --all-targets -- -D warnings` must pass cleanly.
 

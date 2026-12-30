@@ -1,4 +1,4 @@
-// Core-QME SIMD Parsing Example: `simdjson` Stage-1 Bitmask Scanner vs Scalar Byte DFA
+// QME SIMD Parsing Example: `simdjson` Stage-1 Bitmask Scanner vs Scalar Byte DFA
 // Domain: High-Performance Parsing, Compression, & Bit-Parallel Lexing (UTF-8 / JSON / Regex)
 //
 // CRITICAL STRESS TEST — WHERE PURE SCHEDULE POLYMORPHISM (AXIS A) BREAKS:

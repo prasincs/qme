@@ -1,7 +1,7 @@
 {
   "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
   "rustc_flags": "--edition=2021 --target=wasm32-unknown-unknown --crate-type=cdylib -C opt-level=z -C lto=fat -C panic=abort -C strip=symbols",
-  "combined_gzip_vs_rust_ratio": "1.008x",
+  "combined_gzip_vs_rust_ratio": "1.008x std · 1.93x smaller (#![no_std])",
   "modules": [
     {
       "id": "sieve_of_eratosthenes",
@@ -18,7 +18,7 @@
       "raw_bytes": 15484,
       "gzip_bytes": 6382,
       "code_section_bytes": 13836,
-      "rust_gzip_ref_bytes": 7382,
+      "rust_gzip_ref_bytes": 6431,
       "sha256_hex": "82af1eba2dcf4d20abd31d533ea67eddf6547f9f8d737dda42b84a0aca48aaff"
     },
     {
@@ -36,7 +36,7 @@
       "raw_bytes": 22355,
       "gzip_bytes": 9360,
       "code_section_bytes": 20174,
-      "rust_gzip_ref_bytes": 11480,
+      "rust_gzip_ref_bytes": 9056,
       "sha256_hex": "7abe3e09451c5c523a3436222ae058c79c3fdff749c7d96f930795af5ad9bad3"
     },
     {
@@ -54,7 +54,7 @@
       "raw_bytes": 26878,
       "gzip_bytes": 10009,
       "code_section_bytes": 22505,
-      "rust_gzip_ref_bytes": 9745,
+      "rust_gzip_ref_bytes": 10090,
       "sha256_hex": "70687abcac7583586331462889c4844cd28a98ea1ea2643e87119c498d4e547e"
     },
     {

@@ -1,4 +1,4 @@
-// Core-QME M4 Real-World Systems App: Blood-Class JSON Parser & Validator (`blood_json_parser.qme`)
+// QME M4 Real-World Systems App: Blood-Class JSON Parser & Validator (`blood_json_parser.qme`)
 // Demonstrates:
 // - Real file I/O (`read_file` tracked by `! IO` effect row) and zero-copy byte scanning (`str_len`, `str_byte_at`)
 // - Mutable `unique` struct field updates (`p.objects = ...`, `p.valid = ...`)

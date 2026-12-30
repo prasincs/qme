@@ -1,4 +1,4 @@
-//! Blood-Style Overview, Benchmark Scorecard, & 5-Layer Formal Verification Landing View.
+//! Overview, Benchmark Scorecard, & 5-Layer Formal Verification Landing View.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ use crate::{InlineCodeText, app_route};
 use leptos::prelude::*;
 use leptos_router::components::A;
 
-const HERO_SNIPPET: &str = r#"// Core-QME: QTT Grades + OxCaml Modes + Modal Effects + Lazy Streams + 0-Byte Obs
+const HERO_SNIPPET: &str = r#"// QME (Core-QME Kernel): QTT Grades + OxCaml Modes + Modal Effects + Lazy + 0-Byte Obs
 effect Yield : LinearOneShot {
   op step(acc: Int) -> Int
 }
@@ -33,27 +33,30 @@ pub fn OverviewPage() -> impl IntoView {
         <main id="main-content" class="container">
             <section class="hero">
                 <span class="hero-eyebrow">"100% Pure-Rust Toolchain · #![forbid(unsafe_code)] · Local Wasm"</span>
-                <h1>"Core-QME: Formally Verified Systems Programming at Native Rust Speed"</h1>
+                <h1>"QME: Quantitative, Modal, Effectful Systems Programming"</h1>
                 <p class="hero-sub">
-                    <InlineCodeText text="Unifying QTT 5-point linearity `{0, 1, Aff, Rel, omega}`, lifetime-free OxCaml 3-axis modes (`unique/aliased`, `once/many`, `local/global`), compiled colorless-async modal lexical effects, functional/lazy pipelines (`|>`, `|x|`, `lazy`/`force`), proof-carrying `oxiz` SMT, and Verified Semantic Zoom (`L0 <= L1 <= L2 <= L3`) with provably " />
+                    <InlineCodeText text="Powered by the mechanized Core-QME kernel: Quantitative 5-point QTT linearity `{0, 1, Aff, Rel, omega}`, lifetime-free Modal OxCaml 3-axis ownership (`unique/aliased`, `once/many`, `local/global`), compiled colorless-async lexical Effects, functional/lazy pipelines (`|>`, `|x|`, `lazy`/`force`), proof-carrying `oxiz` SMT, and Verified Semantic Zoom (`L0 <= L1 <= L2 <= L3`) with provably " />
                     <strong>"0-byte"</strong>
                     " Grade-0 observational erasure."
                 </p>
 
                 <div class="hero-actions">
-                    <A href=app_route("/playground") attr:class="btn btn-primary">
-                        "Open Interactive .qme Playground →"
+                    <A href=app_route("/zoom") attr:class="btn btn-primary">
+                        "Try Interactive Semantic Zoom Slider →"
+                    </A>
+                    <A href=app_route("/playground") attr:class="btn btn-emerald">
+                        "Open .qme Playground"
                     </A>
                     <A href=app_route("/wasm-runner") attr:class="btn btn-cyan">
-                        "Run Real .qme → .wasm Modules Live"
+                        "Run Real .qme → .wasm Modules"
                     </A>
                     <a
-                        href="https://github.com/prasincs/core-qme"
+                        href="https://github.com/prasincs/qme"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="btn"
                     >
-                        "Browse Source on GitHub ↗"
+                        "Source on GitHub ↗"
                     </a>
                 </div>
 
@@ -63,12 +66,12 @@ pub fn OverviewPage() -> impl IntoView {
                         <div class="kpi-label">"Native -O3 compute vs. safe Rust (Blood I/O 0.94×–1.07×)"</div>
                     </div>
                     <div class="kpi-card">
-                        <div class="kpi-value">"1.28 – 1.29 ns"</div>
-                        <div class="kpi-label">"Compiled user-defined LinearOneShot effect handler resume"</div>
+                        <div class="kpi-value">"1.93× Smaller"</div>
+                        <div class="kpi-label">"Optional #![no_std] Wasm cdylib vs. Rust std (8,171 B gz)"</div>
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-value">"0 B / 0 B"</div>
-                        <div class="kpi-label">"Grade-0 Obs_0 binary diff (native ELF & 27,500 B Wasm L0+L1+L2)"</div>
+                        <div class="kpi-label">"Grade-0 Obs_0 binary diff (native ELF, std & no_std .wasm)"</div>
                     </div>
                     <div class="kpi-card">
                         <div class="kpi-value">"71 / 71 Thms"</div>
@@ -83,16 +86,16 @@ pub fn OverviewPage() -> impl IntoView {
                         <h2 style="margin: 0; font-size: 1.08rem;">"30-Second Local Quickstart"</h2>
                         <span class="badge badge-pass">"7 Pure-Rust Crates"</span>
                     </div>
-                    <pre class="code-block"><code>"git clone https://github.com/prasincs/core-qme
-cd core-qme
+                    <pre class="code-block"><code>"git clone https://github.com/prasincs/qme
+cd qme
 
 # Run full Pure-Rust test suite (7 crates) & 76/76 .qme corpus
 cargo test --workspace
 cargo run -p qme-harness --bin qme -- test
 
-# Check with caret diagnostics, run via Cranelift ELF, or launch LSP
+# Check with caret diagnostics, build no_std Wasm, or launch LSP
 cargo run -p qme-harness --bin qme -- check examples/async_channel_l3.qme
-cargo run -p qme-harness --bin qme -- run examples/sieve_of_eratosthenes.qme --backend cranelift
+cargo run -p qme-harness --bin qme -- build examples/sieve_of_eratosthenes.qme --target wasm32 --no-std
 cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                     <p style="margin: 0.75rem 0 0; font-size: 0.84rem; color: var(--ink-dim);">
                         <InlineCodeText text="Zero Python, zero Node.js/TypeScript/React build chains, and `#![forbid(unsafe_code)]` across all 7 workspace crates (`qme-{core,salsa,smt,viz,harness,hooks,web}`)." />
@@ -111,7 +114,7 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
             <div class="section-head">
                 <h2>"Verified Benchmark Scorecard (M4 Wave 4.5 + Wave 5 Public Alpha)"</h2>
                 <p>
-                    <InlineCodeText text="Measured via `qme-harness gate3`, `wasm-bench`, and `cross_module_compile_scale` against faithful safe Rust baselines" />
+                    <InlineCodeText text="Measured via `qme-harness gate3`, `wasm-bench` (apples-to-apples cdylib), and `cross_module_compile_scale` against faithful safe Rust baselines" />
                 </p>
             </div>
 
@@ -121,7 +124,7 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                         <tr>
                             <th>"Category"</th>
                             <th>"Workload / Target"</th>
-                            <th>"Core-QME"</th>
+                            <th>"QME"</th>
                             <th>"Rust Baseline"</th>
                             <th>"Ratio / Status"</th>
                         </tr>
@@ -163,16 +166,23 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                             <td><span class="badge badge-pass">"0.162 ms warm no-op"</span></td>
                         </tr>
                         <tr>
-                            <td><strong>"wasm32 Binary Size"</strong></td>
+                            <td><strong>"wasm32 (std bin)"</strong></td>
                             <td class="mono">"6-workload combined .wasm (-C opt-level=z lto=fat)"</td>
                             <td class="mono">"16,646 B gzip-9"</td>
                             <td class="mono">"16,513 B gzip-9"</td>
-                            <td><span class="badge badge-pass">"1.008× vs Rust"</span></td>
+                            <td><span class="badge badge-pass">"1.008× vs Rust std"</span></td>
+                        </tr>
+                        <tr>
+                            <td><strong>"wasm32 (#![no_std])"</strong></td>
+                            <td class="mono">"6-workload combined cdylib (same flags & exports)"</td>
+                            <td class="mono">"8,171 B gz (20,567 B raw)"</td>
+                            <td class="mono">"15,759 B std / 8,355 B no_std"</td>
+                            <td><span class="badge badge-live">"1.93× smaller (up to 7.67×)"</span></td>
                         </tr>
                         <tr>
                             <td><strong>"Grade-0 Wasm Erasure"</strong></td>
-                            <td class="mono">"async_channel_l3.qme (Full L0+L1+L2, 25 obs probes)"</td>
-                            <td class="mono">"27,500 B == 27,500 B"</td>
+                            <td class="mono">"async_channel_l3 (std) & fe25519_mul (#![no_std])"</td>
+                            <td class="mono">"27,500 B & 7,210 B exact"</td>
                             <td class="mono">"SHA-256 identical"</td>
                             <td><span class="badge badge-live">"0 B exact diff"</span></td>
                         </tr>
@@ -231,7 +241,7 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                     <div>
                         <strong>"Gate 2: Mechanized Lean 4 "</strong><code class="inline-code">"v4.37.0"</code><strong>" + "</strong><code class="inline-code">"con-ron"</code><strong>" + Pinned "</strong><code class="inline-code">"doppio"</code>
                         <div style="font-size: 0.84rem; color: var(--ink-dim);">
-                            <InlineCodeText text="71 continuously audited metatheory & Semantic Zoom L0–L3 theorems (`0 sorry`, axioms strictly within `{propext, Quot.sound, Classical.choice}`), comparator-verified against frozen `challenge.ndjson` (35/35 axioms) and checked by SHA-256-pinned `doppio` (`TracerPid == 0`)." />
+                            <InlineCodeText text="71 continuously audited Core-QME metatheory & Semantic Zoom L0–L3 theorems (`0 sorry`, axioms strictly within `{propext, Quot.sound, Classical.choice}`), comparator-verified against frozen `challenge.ndjson` (35/35 axioms) and checked by SHA-256-pinned `doppio` (`TracerPid == 0`)." />
                         </div>
                     </div>
                     <span class="badge badge-live">"verdict 0"</span>
@@ -252,10 +262,10 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
             <div class="card" style="margin-top: 1.15rem; border-color: rgba(245, 158, 11, 0.35);">
                 <div class="row" style="justify-content: space-between; margin-bottom: 0.45rem;">
                     <h3 style="margin: 0; font-size: 0.98rem; color: #fcd34d;">"Honest TCB Boundary & Current Limits"</h3>
-                    <span class="badge badge-ts">"Pre-Alpha · Transparent Scope"</span>
+                    <span class="badge badge-ts">"v0.1 Alpha · Transparent Scope"</span>
                 </div>
                 <p style="margin: 0; font-size: 0.86rem; color: var(--ink-dim);">
-                    <InlineCodeText text="Core-QME's TCB includes `rustc`/LLVM (or `cranelift-object` + system `cc` linker), the small Rust SMT certificate verifier (`qme-smt::kernel`), the Lean 4 `leanexport` + `con-ron`/`doppio` chain, and the browser WebAssembly VM. Constant-time `secret` enforcement operates at source/AST level (downstream LLVM/Cranelift/CPU microarchitectural leaks remain out-of-TCB). Cranelift currently lowers numeric/array/tuple compute (structs/enums/strings/effects use `--backend rust`); DWARF debuginfo, `HashMap`, networking, and OS threads are post-M4 roadmap items." />
+                    <InlineCodeText text="QME's TCB includes `rustc`/LLVM (or `cranelift-object` + system `cc` linker), the small Rust SMT certificate verifier (`qme-smt::kernel`), the Lean 4 `leanexport` + `con-ron`/`doppio` chain, the browser WebAssembly VM, and—exclusively when opting into `--target wasm32 --no-std`—the standalone single-threaded `QmeWasmAlloc` allocator template (`crates/qme-core/src/runtime_tcb/wasm_alloc.rs`, guarded at compile time against `+atomics`; all 7 workspace crates themselves retain `#![forbid(unsafe_code)]`). Constant-time `secret` enforcement operates at source/AST level (downstream LLVM/Cranelift/CPU microarchitectural leaks remain out-of-TCB). Cranelift currently lowers numeric/array/tuple compute (structs/enums/strings/effects use `--backend rust`); DWARF debuginfo, `HashMap`, networking, and OS threads are post-v0.1 roadmap items." />
                 </p>
             </div>
         </main>

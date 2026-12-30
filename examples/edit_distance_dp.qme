@@ -1,4 +1,4 @@
-// Core-QME Dynamic Programming / Bioinformatics Example: Schedule- & Space-Polymorphic Edit Distance
+// QME Dynamic Programming / Bioinformatics Example: Schedule- & Space-Polymorphic Edit Distance
 // Domain: Dynamic Programming & Sequence Alignment (Levenshtein / Smith-Waterman / Needleman-Wunsch)
 //
 // Validates Axis A (Iteration-Order / Wavefront Schedule Polymorphism) + Axis C (`unique` rolling buffer):

@@ -1,9 +1,9 @@
-// Core-QME Runnable Example: Colorless-Async Lock Management
+// QME Runnable Example: Colorless-Async Lock Management
 // Demonstrates:
 // - Colorless async waiting via `Cap<Yield>` (`LinearOneShot`, no async/await coloring)
 // - Abortive task cancellation via `Cap<Cancel>` (`AbortiveOneShot`)
 // - `1 once unique LockGuard<Int>` — exclusive ownership + guaranteed linear release
-// - Per-binding `defer guard => release(guard)` discharging `guard` on abortive cancel
+// - Per-binding `defer guard => release_guard(guard)` discharging `guard` on abortive cancel
 // - Inferred `Obs_0` Debug Zoom (`AUTO [TS]` vs `AUTO [TI]`) + opt-in `LIVE` zoom contract
 
 effect Yield  : LinearOneShot   { op yield() -> () }
@@ -17,10 +17,7 @@ spec AtomicUpdateSpec {
     ensures state == old(state) + delta && res == state;
 }
 
-fn release_guard(guard: 1 once unique LockGuard<Int>) -> () {
-  mtx_unlock(guard);
-  return ();
-}
+fn release_guard(guard: 1 once unique LockGuard<Int>) -> () = mtx_unlock(guard);
 
 fn update_under_lock(
   guard: 1 once unique LockGuard<Int>,
@@ -41,7 +38,7 @@ fn update_under_lock(
       return next_val;
     }
   };
-  return result;
+  result
 }
 
 zoom LockEdge : update_under_lock <=[LIVE] AtomicUpdateSpec {

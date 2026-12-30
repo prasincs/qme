@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Executable Circular Ring Buffer (FIFO Wrap-Around)
+// QME Runnable Example: Executable Circular Ring Buffer (FIFO Wrap-Around)
 // Demonstrates:
 // - Dependent refinement indices `{ i: Nat | i < cap }` for wrap-around slot calculation
 // - Pure-functional linear-passing (`unique Array<Int, cap>`) updated in-place (Perceus reuse)

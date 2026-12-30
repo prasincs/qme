@@ -1,4 +1,4 @@
-// Core-QME Boxless Tree Example 1: Bottom-Up Sleator-Tarjan Splay Tree in a Flat `unique` Arena
+// QME Boxless Tree Example 1: Bottom-Up Sleator-Tarjan Splay Tree in a Flat `unique` Arena
 // Domain: Cyclic Parent<->Child Self-Adjusting Trees (Hard in Safe Rust without `Box` / `Rc<RefCell>`)
 //
 // Demonstrates how Core-QME handles truly bidirectional parent<->child trees:

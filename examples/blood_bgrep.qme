@@ -1,4 +1,4 @@
-// Core-QME M4 Real-World Systems App: Blood-Class File Pattern Matcher (`blood_bgrep.qme`)
+// QME M4 Real-World Systems App: Blood-Class File Pattern Matcher (`blood_bgrep.qme`)
 // Demonstrates:
 // - Real file I/O (`read_file`) and line-by-line byte pattern matching (`str_len`, `str_byte_at`)
 // - Real `break;` and `continue;` loop control

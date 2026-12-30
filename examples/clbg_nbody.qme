@@ -1,4 +1,4 @@
-// Core-QME CLBG Benchmark Kernel 3: N-Body 5-Body Solar System Integrator (`blood-benchmarks` / `clbg-kernels`)
+// QME CLBG Benchmark Kernel 3: N-Body 5-Body Solar System Integrator (`blood-benchmarks` / `clbg-kernels`)
 // Domain: IEEE-754 `Float` (`f64`) Symplectic SoA Physics Simulation
 //
 // Demonstrates:

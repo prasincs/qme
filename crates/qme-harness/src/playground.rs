@@ -429,8 +429,8 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
         fs::write(rust_out, &emitted.rust_source)
             .map_err(|e| format!("failed to write `{}`: {e}", rust_out.display()))?;
         println!(
-            "[RUST] Wrote Grade-0-erased{} Rust ({} bytes) to {}",
-            if opts.no_std { " #![no_std]" } else { "" },
+            "[RUST] Wrote Grade-0-erased{} Rust module ({} bytes) to {}",
+            if opts.no_std { " no_std-compatible" } else { "" },
             emitted.rust_source.len(),
             rust_out.display()
         );
@@ -452,6 +452,13 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
         let ret_is_unit = matches!(entry.ret_ty.kind, TypeKind::Unit);
 
         if opts.target_wasm32 {
+            if !entry.effects.is_empty() {
+                return Err(format!(
+                    "entry function `{}()` has unhandled effects (`! {}`) and cannot be exported directly as `extern \"C\" fn qme_entry()`; provide handlers inside a pure wrapper function",
+                    entry.name,
+                    entry.effects.join(", ")
+                ));
+            }
             let emitted = if opts.no_std {
                 emit_rust_no_std_from_source(&source, &codegen_opts)?
             } else {
@@ -467,18 +474,23 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
                     emitted.sha256_hex
                 );
             }
-            let entry_call = match &entry.ret_ty.kind {
-                TypeKind::Unit => format!("__qme_mod::{}();\n    0_i64", entry.name),
-                TypeKind::Bool => format!("if __qme_mod::{}() {{ 1_i64 }} else {{ 0_i64 }}", entry.name),
-                TypeKind::Float => format!("__qme_mod::{}().to_bits() as i64", entry.name),
+            let mut base_ret = &entry.ret_ty.kind;
+            while let TypeKind::Refined { base, .. } = base_ret {
+                base_ret = &base.kind;
+            }
+            let entry_ident = escape_rust_ident_for_entry(&entry.name);
+            let entry_call = match base_ret {
+                TypeKind::Unit => format!("__qme_mod::{entry_ident}();\n    0_i64"),
+                TypeKind::Bool => format!("if __qme_mod::{entry_ident}() {{ 1_i64 }} else {{ 0_i64 }}"),
+                TypeKind::Float => format!("__qme_mod::{entry_ident}().to_bits() as i64"),
                 TypeKind::Int
                 | TypeKind::Nat
                 | TypeKind::I64
                 | TypeKind::U64
                 | TypeKind::U32
                 | TypeKind::U8
-                | TypeKind::Usize => format!("__qme_mod::{}() as i64", entry.name),
-                _ => format!("let _ = core::hint::black_box(__qme_mod::{}());\n    0_i64", entry.name),
+                | TypeKind::Usize => format!("__qme_mod::{entry_ident}() as i64"),
+                _ => format!("let _ = core::hint::black_box(__qme_mod::{entry_ident}());\n    0_i64"),
             };
             let entry_wrapper = format!(
                 "#[unsafe(no_mangle)]\npub extern \"C\" fn qme_entry() -> i64 {{\n    {entry_call}\n}}\n"
@@ -640,7 +652,7 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
         };
         println!(
             "[OK]   Checked & lowered Grade-0-erased{} Rust ({} bytes; pass `--emit-rust <out.rs>` or `--out <bin>` to write artifacts)",
-            if opts.no_std { " #![no_std]" } else { "" },
+            if opts.no_std { " no_std-compatible" } else { "" },
             emitted.rust_source.len()
         );
         println!(
@@ -654,6 +666,20 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
     }
 
     Ok(true)
+}
+
+fn escape_rust_ident_for_entry(name: &str) -> String {
+    match name {
+        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
+        | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
+        | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
+        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await"
+        | "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
+        | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try" | "gen" => {
+            format!("r#{name}")
+        }
+        _ => name.to_string(),
+    }
 }
 
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {

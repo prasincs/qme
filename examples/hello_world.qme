@@ -1,4 +1,4 @@
-// Core-QME Runnable Example: Hello World
+// QME Runnable Example: Hello World
 // Demonstrates real String literals, `print_str`, and Grade-0 `obs { #probe(...); }` erasure,
 // runnable in both `eval.rs` and native `rustc` compilation via `codegen_rust.rs`.
 
@@ -6,5 +6,5 @@ fn main() -> Int {
   let msg: String = "hello world";
   obs { #probe(msg); }
   print_str(msg);
-  return 0;
+  0
 }

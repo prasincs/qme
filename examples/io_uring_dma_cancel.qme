@@ -1,4 +1,4 @@
-// Core-QME Surgical Stress Test 3: Typestate Async `io_uring` Zero-Copy DMA Pipeline with Abortive Cancellation
+// QME Surgical Stress Test 3: Typestate Async `io_uring` Zero-Copy DMA Pipeline with Abortive Cancellation
 // Demonstrates:
 // - Linear typestate progression: `1 unique IdleBuf -> submit_sqe -> 1 once unique DmaTicket -> await_cqe -> 1 unique CompletedBuf`
 // - Per-binding `defer ticket => cancel_and_drain_cqe(ticket, y)` covering ONLY the abortable in-flight window

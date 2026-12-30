@@ -1,4 +1,4 @@
-// Core-QME M2.5 Showcase: Functional-But-In-Place (FBIP) Recursive Red-Black Tree (`ADR-018`)
+// QME M2.5 Showcase: Functional-But-In-Place (FBIP) Recursive Red-Black Tree (`ADR-018`)
 //
 // Demonstrates:
 //   - Real tagged color ADT `enum Color { Black, Red }` (no integer color encoding!)
