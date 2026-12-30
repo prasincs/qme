@@ -418,7 +418,7 @@ fn blood_json_parser_and_bgrep_real_file_io_and_o3_benchmarks() {
 
     // Also verify write_file + str_concat + str_slice + vec_get/vec_set parity!
     let io_roundtrip_src = r#"
-fn roundtrip_io_and_vec(path: String) -> (Bool, String, Int) {
+fn roundtrip_io_and_vec(path: String) -> (Bool, String, Int) ! IO {
   let msg: String = str_concat("core-", "qme-m4");
   let wrote: Bool = write_file(path, msg);
   let loaded: String = read_file(path);
@@ -754,3 +754,316 @@ fn bad() -> Int {
         );
     }
 }
+
+#[test]
+fn wave4_roast4_soundness_a1_to_a6_and_u64_max_parity() {
+    let root = repo_root();
+
+    // 1. Verify all 5 new Wave 4 adversarial `.qme` files (33..37) are hard-rejected with exact expected codes!
+    let adv_files: &[(&str, &[&str])] = &[
+        (
+            "examples/adversarial/33_handler_smt_ex_falso.qme",
+            &["E-SMT-Refuted", "E-SMT-RefinementFailed"],
+        ),
+        (
+            "examples/adversarial/34_handler_linear_capture_double_resume.qme",
+            &["E-Mode-Capture", "E-CFL-Violation"],
+        ),
+        (
+            "examples/adversarial/35_io_in_spec_obs_pure.qme",
+            &[
+                "E-FireTriangle",
+                "E-Obs0-Isolation",
+                "E-Effect-Undeclared",
+            ],
+        ),
+        (
+            "examples/adversarial/36_loop_if_linear_leak.qme",
+            &["E-QTT-LinearLoop", "E-QTT-Linearity", "E-QTT-LinearDrop"],
+        ),
+        (
+            "examples/adversarial/37_multishot_side_effect.qme",
+            &["E-CFL-MultishotSideEffect"],
+        ),
+    ];
+
+    for &(rel_path, expected_codes) in adv_files {
+        let src = fs::read_to_string(root.join(rel_path))
+            .unwrap_or_else(|e| panic!("read {rel_path}: {e}"));
+        let prog = parse_program(&src).unwrap_or_else(|e| panic!("parse {rel_path}: {e}"));
+        let chk = check_program(&prog);
+        for &code in expected_codes {
+            assert!(
+                chk.diagnostics.iter().any(|d| d.code == code),
+                "{rel_path} expected `{code}`, got diagnostics: {:?}",
+                chk.diagnostics
+            );
+        }
+    }
+
+    // 2. A5: FieldAssign rejects BOTH `mut` aliased AND immutable `unique`, AND enforces refined field types!
+    let field_assign_cases: &[(&str, &str, &str)] = &[
+        (
+            "mut aliased struct field mutation rejected",
+            r#"
+struct Boxed { x: Int }
+fn bad() -> Int {
+  let mut b: Boxed = Boxed { x: 1 };
+  b.x = 7;
+  return b.x;
+}
+"#,
+            "E-Mode-AliasedMutation",
+        ),
+        (
+            "immutable unique struct field mutation rejected",
+            r#"
+struct Boxed { x: Int }
+fn bad() -> Int {
+  let b: unique Boxed = Boxed { x: 1 };
+  b.x = 9;
+  return b.x;
+}
+"#,
+            "E-Mode-AliasedMutation",
+        ),
+        (
+            "refined struct field assignment rejects invalid value",
+            r#"
+struct Pos { x: { v: Int | v > 0 } }
+fn bad() -> Int {
+  let mut p: unique Pos = Pos { x: 5 };
+  p.x = -1;
+  return p.x;
+}
+"#,
+            "E-SMT-RefinementFailed",
+        ),
+    ];
+    for (label, src, expected_code) in field_assign_cases {
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let chk = check_program(&prog);
+        assert!(
+            chk.diagnostics.iter().any(|d| d.code == *expected_code),
+            "case `{label}` expected `{expected_code}`, got: {:?}",
+            chk.diagnostics
+        );
+    }
+
+    // 3. A5: U64::MAX literal compiles cleanly in rustc `-O3` and compares `0 < big == true`!
+    let u64_src = r#"
+fn check_u64_max() -> (U64, Bool) {
+  let big: U64 = 18446744073709551615;
+  return (big, 0 < big);
+}
+"#;
+    let u64_prog = parse_program(u64_src).expect("parse u64_max");
+    let u64_chk = check_program(&u64_prog);
+    assert!(
+        u64_chk.diagnostics.is_empty(),
+        "u64_max diagnostics: {:?}",
+        u64_chk.diagnostics
+    );
+    let eval_u64 = eval_program_fn(&u64_prog, "check_u64_max", vec![], false).expect("eval u64");
+    assert_eq!(
+        eval_u64.result,
+        Ok(EvalValue::Tuple(vec![
+            EvalValue::Int(u64::MAX as i128),
+            EvalValue::Bool(true),
+        ]))
+    );
+    let emitted_u64 =
+        emit_rust_from_source(u64_src, &RustCodegenOptions::default()).expect("emit u64");
+    let u64_driver = format!(
+        "{}\nfn main() {{\n    assert_eq!(check_u64_max(), (u64::MAX, true));\n    println!(\"U64_MAX_OK\");\n}}\n",
+        emitted_u64.rust_source
+    );
+    let (_bin, stdout) = compile_and_run_rust(&u64_driver, "u64_max_check", "3");
+    assert!(stdout.contains("U64_MAX_OK"));
+    println!("[M4W4 Receipt] Roast #4 Track A1-A6 adversarial regressions (33..37) + U64::MAX `-O3` parity PASS!");
+}
+
+#[test]
+fn wave45_roast5_r5_3_to_r5_6_regressions() {
+    let must_reject: &[(&str, &str, &str)] = &[
+        (
+            "R5-3a: post-body SMT fact must not leak into handler clause (blocks ex-falso)",
+            r#"
+effect Step : LinearOneShot { op step() -> Int }
+fn pwn_post_body_smt() -> Int {
+  let mut y: Int = 0;
+  provide h : Cap<Step> with {
+    op step() -> Int {
+      if y == 0 {
+        proof { assert 0 == 1; }
+      }
+      return y;
+    }
+  } in {
+    let v: Int = perform h.step();
+    y = 1;
+    v
+  }
+}
+"#,
+            "E-SMT-Refuted",
+        ),
+        (
+            "R5-3b: Expr::Match must invalidate mutated variables in smt_facts (blocks ex-falso)",
+            r#"
+fn pwn_match_smt(b: Bool) -> Int {
+  let mut x: Int = 0;
+  let _r: Int = match b {
+    true => { x = 1; 0 },
+    false => 0,
+  };
+  if x == 1 {
+    proof { assert 0 == 1; }
+  }
+  return x;
+}
+"#,
+            "E-SMT-Refuted",
+        ),
+        (
+            "R5-4a: transitive print_* wrapper rejected inside Multishot body",
+            r#"
+effect Choice : Multishot { op flip() -> Bool }
+fn sneaky_log(x: Int) -> Int {
+  print_int(x);
+  return x;
+}
+fn pwn_multishot_wrapper() -> Int {
+  provide c : Cap<Choice> with {
+    op flip() -> Bool {
+      let a: Int = resume(true);
+      let b: Int = resume(false);
+      return a + b;
+    }
+  } in {
+    let _k: Int = sneaky_log(777);
+    let f: Bool = perform c.flip();
+    if f { 1 } else { 0 }
+  }
+}
+"#,
+            "E-CFL-MultishotSideEffect",
+        ),
+        (
+            "R5-4b: direct print_int and transitive wrapper rejected in obs, spec, and defeq",
+            r#"
+fn sneaky_print(x: Int) -> Int {
+  print_int(x);
+  return x;
+}
+spec BadSpec {
+  predicate leaks(x: Int) := sneaky_print(x) == x;
+}
+fn bad_obs_and_defeq(x: Int) -> Int {
+  obs { #probe(print_int(x)); #probe(sneaky_print(x)); }
+  proof { defeq(sneaky_print(x), x); }
+  return x;
+}
+"#,
+            "E-FireTriangle",
+        ),
+        (
+            "R5-4c: print_int in obs rejected with E-Obs0-Isolation",
+            r#"
+fn bad_obs_print(x: Int) -> Int {
+  obs { #probe(print_int(x)); }
+  return x;
+}
+"#,
+            "E-Obs0-Isolation",
+        ),
+        (
+            "R5-5a: FieldAssign on 1 unique once struct must not satisfy must-use consumption",
+            r#"
+struct Boxed { x: Int }
+fn pwn_field_drop() -> Int {
+  let mut b: 1 unique once Boxed = Boxed { x: 1 };
+  b.x = 2;
+  return 0;
+}
+"#,
+            "E-QTT-LinearDrop",
+        ),
+        (
+            "R5-5b: IndexAssign on 1 unique once Array must not satisfy must-use consumption",
+            r#"
+fn pwn_index_drop() -> Int {
+  let mut a: 1 unique once Array<Int, 4> = Array::fill(4, 1);
+  a[0] = 2;
+  return 0;
+}
+"#,
+            "E-QTT-LinearDrop",
+        ),
+        (
+            "R5-6a: AbortiveOneShot handler clause cannot capture unique binding",
+            r#"
+effect Fail : AbortiveOneShot { op abort() -> () }
+fn take_arr(a: unique Array<Int, 4>) -> Int {
+  return a[0];
+}
+fn pwn_abort_unique_capture() -> Int {
+  let a: unique Array<Int, 4> = Array::fill(4, 7);
+  provide f : Cap<Fail> with {
+    op abort() -> Int {
+      return a[0];
+    }
+  } in {
+    let _k: Int = take_arr(a);
+    let _ = perform f.abort();
+    0
+  }
+}
+"#,
+            "E-Mode-Capture",
+        ),
+    ];
+
+    for (label, src, expected_code) in must_reject {
+        let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let chk = check_program(&prog);
+        assert!(
+            chk.diagnostics.iter().any(|d| d.code == *expected_code),
+            "case `{label}` expected `{expected_code}`, got: {:?}",
+            chk.diagnostics
+        );
+    }
+
+    // R5-6b: Valid mutually-exclusive `match` arms each calling `resume(...)` once in `LinearOneShot` MUST PASS!
+    let valid_match_resume = r#"
+effect Pick : LinearOneShot { op choose(b: Bool) -> Int }
+fn ok_match_resume(flag: Bool) -> Int {
+  provide p : Cap<Pick> with {
+    op choose(b: Bool) -> Int {
+      match b {
+        true => resume(10),
+        false => resume(20),
+      }
+    }
+  } in {
+    perform p.choose(flag)
+  }
+}
+"#;
+    let prog = parse_program(valid_match_resume).expect("parse ok_match_resume");
+    let chk = check_program(&prog);
+    assert!(
+        chk.diagnostics.is_empty(),
+        "R5-6b valid match resume in LinearOneShot should have 0 diagnostics, got: {:?}",
+        chk.diagnostics
+    );
+    let t_eval = eval_program_fn(&prog, "ok_match_resume", vec![EvalValue::Bool(true)], false)
+        .expect("eval true");
+    let f_eval = eval_program_fn(&prog, "ok_match_resume", vec![EvalValue::Bool(false)], false)
+        .expect("eval false");
+    assert_eq!(t_eval.result, Ok(EvalValue::Int(10)));
+    assert_eq!(f_eval.result, Ok(EvalValue::Int(20)));
+    println!("[M4W4.5 Receipt] Roast #5 R5-3..R5-6 regressions (all 8 exploits blocked + valid match resume accepted) PASS!");
+}
+
+

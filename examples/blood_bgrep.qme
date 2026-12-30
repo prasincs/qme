@@ -19,19 +19,16 @@ fn bgrep_str(haystack: String, needle: String) -> (Int, Int) {
     total_matches: 0,
     lines_scanned: 0,
   };
-  if nlen == 0 || hlen == 0 {
+  if nlen <= 0 || hlen <= 0 {
     return (0, 0);
   }
   let first_byte: Int = str_byte_at(needle, 0);
   let mut line_start: Int = 0;
 
-  while line_start < hlen {
+  while line_start >= 0 && line_start < hlen {
     // Find end of current line (`\n` = 10)
     let mut line_end: Int = line_start;
-    while line_end < hlen {
-      if str_byte_at(haystack, line_end) == 10 {
-        break;
-      }
+    while line_end >= 0 && line_end < hlen && str_byte_at(haystack, line_end) != 10 {
       line_end = line_end + 1;
     }
     stats.lines_scanned = stats.lines_scanned + 1;
@@ -41,14 +38,14 @@ fn bgrep_str(haystack: String, needle: String) -> (Int, Int) {
       let mut line_hit: Bool = false;
       let limit: Int = line_end - nlen;
       let mut pos: Int = line_start;
-      while pos <= limit {
+      while pos >= 0 && pos <= limit {
         if str_byte_at(haystack, pos) != first_byte {
           pos = pos + 1;
           continue;
         }
         let mut matched: Bool = true;
         let mut k: Int = 1;
-        while k < nlen {
+        while k >= 0 && k < nlen {
           if str_byte_at(haystack, pos + k) != str_byte_at(needle, k) {
             matched = false;
             break;
@@ -75,7 +72,7 @@ fn bgrep_str(haystack: String, needle: String) -> (Int, Int) {
   return (stats.matching_lines, stats.total_matches);
 }
 
-fn bgrep_file(path: String, needle: String) -> (Int, Int) {
+fn bgrep_file(path: String, needle: String) -> (Int, Int) ! IO {
   let content: String = read_file(path);
   return bgrep_str(content, needle);
 }

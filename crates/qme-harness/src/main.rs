@@ -22,8 +22,8 @@ use qme_core::lang::{
 };
 use qme_harness::acp::{run_acp_stdio_bridge, run_acp_subprocess_probe};
 use qme_harness::codegen_cranelift::{
-    CraneliftOptions, compile_and_run_cranelift, compile_to_native_binary, compile_to_object,
-    select_entry_fn,
+    CraneliftOptions, compile_and_run_cranelift_with_opts, compile_to_native_binary,
+    compile_to_object, select_entry_fn, validate_opt_level,
 };
 use qme_harness::demo::run_demo;
 use qme_harness::gate1::run_gate1;
@@ -60,9 +60,9 @@ fn print_help() {
     println!("Usage:");
     println!("  qme-harness check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & statically check a `.qme` file");
-    println!("  qme-harness compile <file.qme> [--backend rust|cranelift] [--emit-rust <out.rs>] [--emit-obj <out.o>] [-o|--out <bin>] [--int-width i64|i128] [--entry <fn_name>]");
+    println!("  qme-harness compile <file.qme> [--backend rust|cranelift] [--opt-level none|speed|speed_and_size] [--emit-rust <out.rs>] [--emit-obj <out.o>] [-o|--out <bin>] [--int-width i64|i128] [--entry <fn_name>]");
     println!("                                      Compile Grade-0-erased `.qme` via Rust (`-O3`) or direct Cranelift x86-64 ELF `.o` + `cc`");
-    println!("  qme-harness run <file.qme> [--backend eval|cranelift|rust] [--entry <fn_name>] [--int-width i64|i128]");
+    println!("  qme-harness run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn_name>] [--int-width i64|i128]");
     println!("                                      Compile/evaluate and execute a `.qme` entrypoint in one command");
     println!("  qme-harness repl                    Start interactive `.qme` playground REPL");
     println!("  qme-harness suite [<dir>]           Run `.qme` examples & adversarial soundness suite");
@@ -81,17 +81,23 @@ fn print_help() {
 fn run_compile_cranelift_cli(
     file_path: &Path,
     entry: Option<String>,
+    opt_level: String,
     emit_obj: Option<PathBuf>,
     out_bin: Option<PathBuf>,
 ) -> Result<bool, String> {
+    let _ = validate_opt_level(&opt_level)?;
     let source = fs::read_to_string(file_path)
         .map_err(|e| format!("failed to read `{}`: {e}", file_path.display()))?;
-    println!("=== Core-QME Compile (Cranelift x86-64): {} ===", file_path.display());
+    println!(
+        "=== Core-QME Compile (Cranelift x86-64, opt_level={opt_level}): {} ===",
+        file_path.display()
+    );
 
     if let Some(obj_path) = &emit_obj {
         let opts = CraneliftOptions {
             entry: entry.clone(),
             emit_main: false,
+            opt_level: opt_level.clone(),
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -110,8 +116,8 @@ fn run_compile_cranelift_cli(
             obj_path.display()
         );
         println!(
-            "  backend=cranelift | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
-            obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
+            "  backend=cranelift | opt_level={} | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            opt_level, obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
         );
     }
 
@@ -119,6 +125,7 @@ fn run_compile_cranelift_cli(
         let opts = CraneliftOptions {
             entry: entry.clone(),
             emit_main: true,
+            opt_level: opt_level.clone(),
             ..CraneliftOptions::default()
         };
         let art = compile_to_native_binary(&source, &opts, bin_path)?;
@@ -128,7 +135,8 @@ fn run_compile_cranelift_cli(
             art.entry_fn
         );
         println!(
-            "  backend=cranelift | obj_bytes={} | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            "  backend=cranelift | opt_level={} | obj_bytes={} | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            opt_level,
             art.object_bytes_len,
             art.erased_obs_stmts,
             art.folded_comptime_calls,
@@ -144,6 +152,7 @@ fn run_compile_cranelift_cli(
         let opts = CraneliftOptions {
             entry,
             emit_main: false,
+            opt_level: opt_level.clone(),
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -153,8 +162,8 @@ fn run_compile_cranelift_cli(
             obj.compile_ms
         );
         println!(
-            "  backend=cranelift | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
-            obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
+            "  backend=cranelift | opt_level={} | erased_obs_stmts={} | folded_comptime_calls={} | obj_sha256={}",
+            opt_level, obj.erased_obs_stmts, obj.folded_comptime_calls, obj.sha256_hex
         );
     }
 
@@ -166,6 +175,7 @@ fn run_qme_file_cli(
     backend: &str,
     entry: Option<String>,
     int_width: IntWidth,
+    opt_level: String,
 ) -> Result<ExitCode, String> {
     let source = fs::read_to_string(file_path)
         .map_err(|e| format!("failed to read `{}`: {e}", file_path.display()))?;
@@ -203,7 +213,13 @@ fn run_qme_file_cli(
             Ok(ExitCode::SUCCESS)
         }
         "cranelift" => {
-            let res = compile_and_run_cranelift(&source, entry.as_deref())?;
+            let _ = validate_opt_level(&opt_level)?;
+            let opts = CraneliftOptions {
+                entry,
+                opt_level,
+                ..CraneliftOptions::default()
+            };
+            let res = compile_and_run_cranelift_with_opts(&source, &opts, &[])?;
             if !res.stdout.is_empty() {
                 print!("{}", res.stdout);
             }
@@ -314,6 +330,7 @@ fn main() -> ExitCode {
             };
             let file_path = PathBuf::from(file_arg);
             let mut backend = "rust".to_string();
+            let mut opt_level = "speed".to_string();
             let mut emit_obj: Option<PathBuf> = None;
             let mut opts = CompileOptions::default();
             let mut i = 2usize;
@@ -333,6 +350,20 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                         backend = b.clone();
+                        i += 2;
+                    }
+                    "--opt-level" => {
+                        let Some(level) = args.get(i + 1) else {
+                            eprintln!(
+                                "qme-harness error: `--opt-level` requires `none`, `speed`, or `speed_and_size`"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        if let Err(err) = validate_opt_level(level) {
+                            eprintln!("qme-harness error: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                        opt_level = level.clone();
                         i += 2;
                     }
                     "--emit-rust" => {
@@ -397,7 +428,13 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
-                match run_compile_cranelift_cli(&file_path, opts.entry, emit_obj, opts.out_bin) {
+                match run_compile_cranelift_cli(
+                    &file_path,
+                    opts.entry,
+                    opt_level,
+                    emit_obj,
+                    opts.out_bin,
+                ) {
                     Ok(true) => ExitCode::SUCCESS,
                     Ok(false) => ExitCode::FAILURE,
                     Err(err) => {
@@ -429,6 +466,7 @@ fn main() -> ExitCode {
             };
             let file_path = PathBuf::from(file_arg);
             let mut backend = "eval".to_string();
+            let mut opt_level = "speed".to_string();
             let mut entry: Option<String> = None;
             let mut int_width = IntWidth::I64;
             let mut i = 2usize;
@@ -442,6 +480,20 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         };
                         backend = b.clone();
+                        i += 2;
+                    }
+                    "--opt-level" => {
+                        let Some(level) = args.get(i + 1) else {
+                            eprintln!(
+                                "qme-harness error: `--opt-level` requires `none`, `speed`, or `speed_and_size`"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        if let Err(err) = validate_opt_level(level) {
+                            eprintln!("qme-harness error: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                        opt_level = level.clone();
                         i += 2;
                     }
                     "--entry" => {
@@ -475,7 +527,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            match run_qme_file_cli(&file_path, &backend, entry, int_width) {
+            match run_qme_file_cli(&file_path, &backend, entry, int_width, opt_level) {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("qme-harness run error: {err}");

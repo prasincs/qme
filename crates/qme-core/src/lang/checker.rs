@@ -111,6 +111,9 @@ pub fn check_program(program: &Program) -> CheckReport {
             Item::Struct(st) => checker.register_struct(st),
             Item::Enum(en) => checker.register_enum(en),
             Item::ExternFn(ef) => {
+                if !ef.effects.is_empty() {
+                    checker.effectful_fns.insert(ef.name.clone());
+                }
                 checker
                     .fn_ret_secret
                     .insert(ef.name.clone(), ef.ret_ty.is_secret);
@@ -126,6 +129,9 @@ pub fn check_program(program: &Program) -> CheckReport {
                 );
             }
             Item::Fn(func) => {
+                if !func.effects.is_empty() {
+                    checker.effectful_fns.insert(func.name.clone());
+                }
                 checker
                     .fn_ret_secret
                     .insert(func.name.clone(), func.ret_ty.is_secret);
@@ -142,6 +148,43 @@ pub fn check_program(program: &Program) -> CheckReport {
             }
             _ => {}
         }
+    }
+
+    // Built-in `IO` effect (LinearOneShot) is available automatically when referenced by `! IO`.
+    if !checker.effects.contains_key("IO")
+        && checker
+            .fn_sigs
+            .values()
+            .any(|s| s.effects.iter().any(|e| e == "IO"))
+    {
+        checker.effects.insert(
+            "IO".to_string(),
+            EffectLabel::new("IO", ControlFlowLinearity::LinearOneShot, true),
+        );
+    }
+
+    // R5-4: Fixed-point transitive closure of functions that perform I/O or console printing
+    // (`read_file`, `write_file`, `print_*`, `! IO`, or calls to any impure I/O wrapper).
+    for (fname, sig) in &checker.fn_sigs {
+        if sig.effects.iter().any(|e| e == "IO") {
+            checker.impure_io_fns.insert(fname.clone());
+        }
+    }
+    let mut impure_changed = true;
+    while impure_changed {
+        impure_changed = false;
+        for item in &program.items {
+            if let Item::Fn(func) = item
+                && !checker.impure_io_fns.contains(&func.name)
+                && block_calls_impure_io(&func.body, &checker.impure_io_fns)
+            {
+                checker.impure_io_fns.insert(func.name.clone());
+                impure_changed = true;
+            }
+        }
+    }
+    for fname in &checker.impure_io_fns {
+        checker.effectful_fns.insert(fname.clone());
     }
 
     // Pass 2: check specs, structs, enums, extern fns, and functions (so zoom has full fn metadata!)
@@ -243,6 +286,7 @@ impl SmtFactEnv {
 
 #[derive(Debug, Clone)]
 struct Binding {
+    id: u64,
     name: String,
     mutable: bool,
     ty: Option<TypeExpr>,
@@ -253,6 +297,7 @@ struct Binding {
     has_lexical_defer: bool,
     frozen_by_region: usize,
     runtime_uses: usize,
+    min_runtime_uses: usize,
     is_consumed: bool,
     is_secret: bool,
     declared_secret: bool,
@@ -264,12 +309,17 @@ struct ResumeContext {
     cfl: ControlFlowLinearity,
     op_ret_ty: TypeExpr,
     provide_ret_ty: Option<TypeExpr>,
+    resume_count: usize,
+    entry_loop_depth: usize,
 }
 
 #[derive(Default)]
 struct Checker {
+    next_binding_id: u64,
     effects: BTreeMap<String, EffectLabel>,
     effect_decls: BTreeMap<String, EffectDecl>,
+    effectful_fns: BTreeSet<String>,
+    impure_io_fns: BTreeSet<String>,
     specs: BTreeMap<String, SpecDecl>,
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
@@ -285,12 +335,43 @@ struct Checker {
     debug_zooms: Vec<InferredDebugZoom>,
     region_freeze_stack: Vec<Vec<String>>,
     abort_provide_stack: Vec<(String, BTreeSet<String>)>,
-    loop_scope_stack: Vec<BTreeSet<String>>,
+    loop_scope_stack: Vec<BTreeSet<u64>>,
     resume_stack: Vec<ResumeContext>,
+    handler_mutated_stack: Vec<BTreeSet<String>>,
+    multishot_outer_ids_stack: Vec<BTreeSet<u64>>,
     smt_discharged: usize,
 }
 
 impl Checker {
+    fn fresh_id(&mut self) -> u64 {
+        self.next_binding_id += 1;
+        self.next_binding_id
+    }
+
+    fn invalidate_handler_mutated(&self, smt_facts: &mut SmtFactEnv) {
+        for set in &self.handler_mutated_stack {
+            for v in set {
+                smt_facts.invalidate_var(v);
+            }
+        }
+    }
+
+    fn check_multishot_outer_mutation(&mut self, binding_id: u64, name: &str, span: Span) {
+        if self
+            .multishot_outer_ids_stack
+            .iter()
+            .any(|outer| outer.contains(&binding_id))
+        {
+            self.emit(
+                "E-CFL-MultishotSideEffect",
+                format!(
+                    "cannot mutate enclosing variable `{name}` inside a `Multishot` handler body (prefix-replay would duplicate outer side effects)"
+                ),
+                span,
+            );
+        }
+    }
+
     fn emit(&mut self, code: &str, message: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic {
             code: code.to_string(),
@@ -370,6 +451,7 @@ impl Checker {
             env.insert(
                 p.name.clone(),
                 Binding {
+                    id: self.fresh_id(),
                     name: p.name.clone(),
                     mutable: false,
                     ty: Some(p.ty.clone()),
@@ -386,6 +468,7 @@ impl Checker {
                     has_lexical_defer: false,
                     frozen_by_region: 0,
                     runtime_uses: 0,
+                    min_runtime_uses: 0,
                     is_consumed: false,
                     is_secret: param_secret,
                     declared_secret: param_secret,
@@ -446,6 +529,7 @@ impl Checker {
                 env.insert(
                     p.name.clone(),
                     Binding {
+                    id: self.fresh_id(),
                         name: p.name.clone(),
                         mutable: false,
                         ty: Some(p.ty.clone()),
@@ -460,6 +544,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: p.is_secret || p.ty.is_secret,
                         declared_secret: p.is_secret || p.ty.is_secret,
@@ -478,6 +563,7 @@ impl Checker {
                 env.insert(
                     p.name.clone(),
                     Binding {
+                    id: self.fresh_id(),
                         name: p.name.clone(),
                         mutable: false,
                         ty: Some(p.ty.clone()),
@@ -492,6 +578,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: p.is_secret || p.ty.is_secret,
                         declared_secret: p.is_secret || p.ty.is_secret,
@@ -599,6 +686,7 @@ impl Checker {
             }
             record_type_smt_facts(&p.name, &p.ty, &mut smt_facts);
             let binding = Binding {
+                    id: self.fresh_id(),
                 name: p.name.clone(),
                 mutable: false,
                 ty: Some(p.ty.clone()),
@@ -609,6 +697,7 @@ impl Checker {
                 has_lexical_defer: false,
                 frozen_by_region: 0,
                 runtime_uses: 0,
+                    min_runtime_uses: 0,
                 is_consumed: false,
                 is_secret: param_secret,
                 declared_secret: param_secret,
@@ -697,7 +786,7 @@ impl Checker {
         }
         let requires_use =
             b.mode.linearity == Linearity::Once || matches!(b.grade, Grade::One | Grade::Rel);
-        if requires_use && b.runtime_uses == 0 {
+        if requires_use && b.min_runtime_uses == 0 {
             self.emit(
                 "E-QTT-Linearity",
                 format!(
@@ -837,6 +926,7 @@ impl Checker {
                     }
 
                     let binding = Binding {
+                    id: self.fresh_id(),
                         name: name.clone(),
                         mutable: *mutable,
                         ty: resolved_ty,
@@ -847,6 +937,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: eff_secret,
                         declared_secret,
@@ -955,6 +1046,7 @@ impl Checker {
                             record_type_smt_facts(&tb.name, et, smt_facts);
                         }
                         let binding = Binding {
+                    id: self.fresh_id(),
                             name: tb.name.clone(),
                             mutable: tb.mutable,
                             ty: elem_ty,
@@ -965,6 +1057,7 @@ impl Checker {
                             has_lexical_defer: false,
                             frozen_by_region: 0,
                             runtime_uses: 0,
+                    min_runtime_uses: 0,
                             is_consumed: false,
                             is_secret: eff_secret,
                             declared_secret,
@@ -1026,6 +1119,9 @@ impl Checker {
                     {
                         smt_facts.var_init.insert(name.clone(), lin);
                     }
+                    if let Some(bid) = env.get(name).map(|b| b.id) {
+                        self.check_multishot_outer_mutation(bid, name, *span);
+                    }
                     if let Some(b) = env.get_mut(name) {
                         b.is_consumed = false;
                         b.is_secret = b.declared_secret || val_info.is_secret;
@@ -1040,6 +1136,7 @@ impl Checker {
                     let target_ty = env.get(target).and_then(|b| b.ty.clone());
                     let target_elem_ty = target_ty.as_ref().and_then(array_elem_type);
                     if let Some(b) = env.get(target).cloned() {
+                        self.check_multishot_outer_mutation(b.id, target, *span);
                         if b.frozen_by_region > 0 {
                             self.emit(
                                 "E-Mode-BorrowFrozen",
@@ -1139,8 +1236,21 @@ impl Checker {
                         );
                     }
                     if let Some(b) = env.get_mut(target) {
-                        b.runtime_uses += 1;
-                        b.is_consumed = false;
+                        let single_use = b.mode.linearity == Linearity::Once
+                            || matches!(b.grade, Grade::One | Grade::Aff);
+                        if single_use && b.is_consumed {
+                            self.emit(
+                                "E-QTT-Linearity",
+                                format!(
+                                    "cannot index-assign `{target}[...]`: linear/once binding `{target}` was already consumed"
+                                ),
+                                *span,
+                            );
+                        } else if !single_use {
+                            b.runtime_uses += 1;
+                            b.min_runtime_uses += 1;
+                            b.is_consumed = false;
+                        }
                         if val_info.is_secret {
                             b.is_secret = true;
                         }
@@ -1154,6 +1264,7 @@ impl Checker {
                 } => {
                     let target_binding = env.get(target).cloned();
                     let expected_field_ty = if let Some(ref b) = target_binding {
+                        self.check_multishot_outer_mutation(b.id, target, *span);
                         if b.frozen_by_region > 0 {
                             self.emit(
                                 "E-Mode-BorrowFrozen",
@@ -1180,11 +1291,12 @@ impl Checker {
                                 *span,
                             );
                         }
-                        if !b.mutable && b.mode.uniqueness != Uniqueness::Unique {
+                        if !b.mutable || b.mode.uniqueness != Uniqueness::Unique {
                             self.emit(
                                 "E-Mode-AliasedMutation",
                                 format!(
-                                    "cannot mutate struct field `{target}.{field}`: binding `{target}` must be `mut` or `unique`"
+                                    "cannot mutate struct field `{target}.{field}`: binding `{target}` must be both `mut` and `unique` (mode `{}`)",
+                                    b.mode
                                 ),
                                 *span,
                             );
@@ -1246,8 +1358,21 @@ impl Checker {
                     smt_facts.invalidate_var(target);
                     smt_facts.invalidate_var(&format!("{target}.{field}"));
                     if let Some(b) = env.get_mut(target) {
-                        b.runtime_uses += 1;
-                        b.is_consumed = false;
+                        let single_use = b.mode.linearity == Linearity::Once
+                            || matches!(b.grade, Grade::One | Grade::Aff);
+                        if single_use && b.is_consumed {
+                            self.emit(
+                                "E-QTT-Linearity",
+                                format!(
+                                    "cannot field-assign `{target}.{field}`: linear/once binding `{target}` was already consumed"
+                                ),
+                                *span,
+                            );
+                        } else if !single_use {
+                            b.runtime_uses += 1;
+                            b.min_runtime_uses += 1;
+                            b.is_consumed = false;
+                        }
                         if val_info.is_secret {
                             b.is_secret = true;
                         }
@@ -1259,11 +1384,12 @@ impl Checker {
                     } else {
                         "continue"
                     };
-                    if let Some(outer_vars) = self.loop_scope_stack.last().cloned() {
-                        // Any linear/once binding introduced INSIDE the loop body would be dropped
+                    if let Some(outer_ids) = self.loop_scope_stack.last().cloned() {
+                        // Any linear/once binding introduced INSIDE the loop body (keyed by unique
+                        // binding `id` so shadowing an outer name cannot bypass!) would be dropped
                         // when exiting/restarting the iteration via `break`/`continue`.
                         for b in env.values() {
-                            if outer_vars.contains(&b.name)
+                            if outer_ids.contains(&b.id)
                                 || b.grade.is_erased()
                                 || b.cap_effect.is_some()
                             {
@@ -1271,7 +1397,7 @@ impl Checker {
                             }
                             let requires_use = b.mode.linearity == Linearity::Once
                                 || matches!(b.grade, Grade::One | Grade::Rel);
-                            if requires_use && b.runtime_uses == 0 {
+                            if requires_use && b.min_runtime_uses == 0 {
                                 self.emit(
                                     "E-QTT-LinearDrop",
                                     format!(
@@ -1334,7 +1460,7 @@ impl Checker {
                         }
                         let requires_use = b.mode.linearity == Linearity::Once
                             || matches!(b.grade, Grade::One | Grade::Rel);
-                        if requires_use && b.runtime_uses == 0 {
+                        if requires_use && b.min_runtime_uses == 0 {
                             let defer_note = if b.has_lexical_defer {
                                 " (abort-only `defer` does not run on normal `return`)"
                             } else {
@@ -1462,6 +1588,7 @@ impl Checker {
                         }
                     }
                     let loop_binding = Binding {
+                    id: self.fresh_id(),
                         name: var.clone(),
                         mutable: false,
                         ty: Some(TypeExpr::int()),
@@ -1472,6 +1599,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
@@ -1498,7 +1626,18 @@ impl Checker {
                         loop_smt.atoms.push(upper);
                     }
 
-                    self.loop_scope_stack.push(env.keys().cloned().collect());
+                    let outer_ids: BTreeSet<u64> = env.values().map(|b| b.id).collect();
+                    let outer_linear_before: Vec<(String, u64, usize, usize)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && (b.mode.linearity == Linearity::Once
+                                    || matches!(b.grade, Grade::One | Grade::Aff | Grade::Rel))
+                        })
+                        .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
+                        .collect();
+                    self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
                         body,
                         env,
@@ -1512,6 +1651,26 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    for (bname, bid, uses_before, min_before) in outer_linear_before {
+                        if let Some(b) = env.get_mut(&bname)
+                            && b.id == bid
+                        {
+                            let single_use = b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff);
+                            if single_use && b.runtime_uses > uses_before {
+                                self.emit(
+                                    "E-QTT-LinearLoop",
+                                    format!(
+                                        "cannot consume outer linear/once/affine binding `{bname}` (grade {}, mode {}) inside a `for` loop body",
+                                        b.grade, b.mode
+                                    ),
+                                    *span,
+                                );
+                            }
+                            // A `for` loop may execute 0 times: do not credit must-use consumption.
+                            b.min_runtime_uses = min_before;
+                        }
+                    }
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1565,7 +1724,18 @@ impl Checker {
                     let (mut loop_smt, inductive_bounds) =
                         widen_smt_for_loop(smt_facts, Some(cond), body, &assigned_in_loop);
                     extract_linear_conjuncts(cond, &mut loop_smt.atoms);
-                    self.loop_scope_stack.push(env.keys().cloned().collect());
+                    let outer_ids: BTreeSet<u64> = env.values().map(|b| b.id).collect();
+                    let outer_linear_before: Vec<(String, u64, usize, usize)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && (b.mode.linearity == Linearity::Once
+                                    || matches!(b.grade, Grade::One | Grade::Aff | Grade::Rel))
+                        })
+                        .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
+                        .collect();
+                    self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
                         body,
                         env,
@@ -1579,16 +1749,46 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    for (bname, bid, uses_before, min_before) in outer_linear_before {
+                        if let Some(b) = env.get_mut(&bname)
+                            && b.id == bid
+                        {
+                            let single_use = b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff);
+                            if single_use && b.runtime_uses > uses_before {
+                                self.emit(
+                                    "E-QTT-LinearLoop",
+                                    format!(
+                                        "cannot consume outer linear/once/affine binding `{bname}` (grade {}, mode {}) inside a `while` loop body",
+                                        b.grade, b.mode
+                                    ),
+                                    *span,
+                                );
+                            }
+                            b.min_runtime_uses = min_before;
+                        }
+                    }
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
                     smt_facts.atoms.extend(inductive_bounds);
                 }
-                Stmt::Loop { body, .. } => {
+                Stmt::Loop { body, span } => {
                     let assigned_in_loop = collect_assigned_vars_block(body);
                     let (mut loop_smt, inductive_bounds) =
                         widen_smt_for_loop(smt_facts, None, body, &assigned_in_loop);
-                    self.loop_scope_stack.push(env.keys().cloned().collect());
+                    let outer_ids: BTreeSet<u64> = env.values().map(|b| b.id).collect();
+                    let outer_linear_before: Vec<(String, u64, usize, usize)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && (b.mode.linearity == Linearity::Once
+                                    || matches!(b.grade, Grade::One | Grade::Aff | Grade::Rel))
+                        })
+                        .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
+                        .collect();
+                    self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
                         body,
                         env,
@@ -1602,6 +1802,25 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    for (bname, bid, uses_before, min_before) in outer_linear_before {
+                        if let Some(b) = env.get_mut(&bname)
+                            && b.id == bid
+                        {
+                            let single_use = b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff);
+                            if single_use && b.runtime_uses > uses_before {
+                                self.emit(
+                                    "E-QTT-LinearLoop",
+                                    format!(
+                                        "cannot consume outer linear/once/affine binding `{bname}` (grade {}, mode {}) inside a `loop` body",
+                                        b.grade, b.mode
+                                    ),
+                                    *span,
+                                );
+                            }
+                            b.min_runtime_uses = min_before;
+                        }
+                    }
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1654,6 +1873,8 @@ impl Checker {
                         !a.lhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
                             && !a.rhs.coeffs.keys().any(|k| float_vars_snap.contains(k))
                     });
+                    let saved_resumes: Vec<usize> =
+                        self.resume_stack.iter().map(|r| r.resume_count).collect();
                     let assigned_then = collect_assigned_vars_block(then_block);
                     let then_info = self.check_block(
                         then_block,
@@ -1667,7 +1888,12 @@ impl Checker {
                         &mut then_smt,
                         context_name,
                     );
+                    let then_resumes: Vec<usize> =
+                        self.resume_stack.iter().map(|r| r.resume_count).collect();
                     if let Some(eb) = else_block {
+                        for (r, &c) in self.resume_stack.iter_mut().zip(&saved_resumes) {
+                            r.resume_count = c;
+                        }
                         let mut else_env = env.clone();
                         let mut else_smt = smt_facts.clone();
                         extract_negated_linear_conjuncts(cond, smt_facts, &mut else_smt.atoms);
@@ -1688,6 +1914,9 @@ impl Checker {
                             &mut else_smt,
                             context_name,
                         );
+                        for (r, &tc) in self.resume_stack.iter_mut().zip(&then_resumes) {
+                            r.resume_count = r.resume_count.max(tc);
+                        }
                         if then_block.tail_expr.is_some() && eb.tail_expr.is_some() {
                             last_info = ExprInfo {
                                 ty: then_info.ty.or(else_info.ty),
@@ -1706,11 +1935,28 @@ impl Checker {
                         for v in assigned_then.union(&assigned_else) {
                             smt_facts.invalidate_var(v);
                         }
-                        // Merge usage counts and secret taint conservatively across branches
+                        // Merge max (at-most-once) and min (must-use) usage counts across branches
+                        let then_exits = block_always_returns(then_block);
+                        let else_exits = block_always_returns(eb);
                         for (k, b) in env.iter_mut() {
                             let tu = then_env.get(k).map_or(b.runtime_uses, |x| x.runtime_uses);
                             let eu = else_env.get(k).map_or(b.runtime_uses, |x| x.runtime_uses);
-                            b.runtime_uses = tu.max(eu);
+                            let tmin = then_env
+                                .get(k)
+                                .map_or(b.min_runtime_uses, |x| x.min_runtime_uses);
+                            let emin = else_env
+                                .get(k)
+                                .map_or(b.min_runtime_uses, |x| x.min_runtime_uses);
+                            if then_exits && !else_exits {
+                                b.runtime_uses = eu;
+                                b.min_runtime_uses = emin;
+                            } else if else_exits && !then_exits {
+                                b.runtime_uses = tu;
+                                b.min_runtime_uses = tmin;
+                            } else {
+                                b.runtime_uses = tu.max(eu);
+                                b.min_runtime_uses = tmin.min(emin);
+                            }
                             let tc = then_env.get(k).is_some_and(|x| x.is_consumed);
                             let ec = else_env.get(k).is_some_and(|x| x.is_consumed);
                             b.is_consumed = tc && ec;
@@ -1719,6 +1965,13 @@ impl Checker {
                             b.is_secret = b.is_secret || ts || es;
                         }
                     } else {
+                        for (r, (&sc, &tc)) in self
+                            .resume_stack
+                            .iter_mut()
+                            .zip(saved_resumes.iter().zip(&then_resumes))
+                        {
+                            r.resume_count = sc.max(tc);
+                        }
                         let clamp_fact = extract_if_clamp_atom(cond, then_block);
                         for v in &assigned_then {
                             smt_facts.invalidate_var(v);
@@ -1728,7 +1981,8 @@ impl Checker {
                         {
                             smt_facts.atoms.push(atom);
                         }
-                        if block_always_returns(then_block) {
+                        let then_exits = block_always_returns(then_block);
+                        if then_exits {
                             let mut neg_atoms = Vec::new();
                             extract_negated_linear_conjuncts(cond, smt_facts, &mut neg_atoms);
                             for atom in neg_atoms {
@@ -1739,7 +1993,12 @@ impl Checker {
                         }
                         for (k, b) in env.iter_mut() {
                             if let Some(tb) = then_env.get(k) {
-                                b.runtime_uses = b.runtime_uses.max(tb.runtime_uses);
+                                if !then_exits {
+                                    b.runtime_uses = b.runtime_uses.max(tb.runtime_uses);
+                                }
+                                // Without an `else` branch, `then_block` may be skipped:
+                                // `b.min_runtime_uses` stays unchanged so conditional-only
+                                // consumption cannot silence a linear leak!
                                 b.is_secret = b.is_secret || tb.is_secret;
                             }
                         }
@@ -1864,6 +2123,7 @@ impl Checker {
                                 );
                             }
                             b.runtime_uses += 1;
+                            b.min_runtime_uses += 1;
                             if single_use {
                                 b.is_consumed = true;
                             }
@@ -2272,6 +2532,7 @@ impl Checker {
                     args,
                     &arg_infos,
                     env,
+                    allowed_effects,
                     ctx_universe,
                     fn_meta,
                     smt_facts,
@@ -2961,8 +3222,19 @@ impl Checker {
                 let mut any_secret = false;
                 let mut arm_envs = Vec::with_capacity(arms.len());
                 let mut arm_ty: Option<TypeExpr> = None;
+                let mut match_assigned = BTreeSet::new();
+                let saved_resumes: Vec<usize> =
+                    self.resume_stack.iter().map(|r| r.resume_count).collect();
+                let mut max_resumes = saved_resumes.clone();
 
                 for arm in arms {
+                    for (r, &sc) in self.resume_stack.iter_mut().zip(&saved_resumes) {
+                        r.resume_count = sc;
+                    }
+                    if let Some(guard) = &arm.guard {
+                        collect_assigned_vars_expr(guard, &mut match_assigned);
+                    }
+                    collect_assigned_vars_expr(&arm.body, &mut match_assigned);
                     let mut arm_env = env.clone();
                     let mut arm_smt = smt_facts.clone();
                     self.bind_pattern_vars(
@@ -3022,6 +3294,9 @@ impl Checker {
                         fn_meta,
                         &mut arm_smt,
                     );
+                    for (m, r) in max_resumes.iter_mut().zip(&self.resume_stack) {
+                        *m = (*m).max(r.resume_count);
+                    }
                     if let Some(bty) = body_info.ty {
                         if let Some(ref first_ty) = arm_ty {
                             if !self.types_compatible(first_ty, &bty) {
@@ -3056,6 +3331,12 @@ impl Checker {
                     any_secret |= body_info.is_secret;
                     arm_envs.push(arm_env);
                 }
+                for (r, &mc) in self.resume_stack.iter_mut().zip(&max_resumes) {
+                    r.resume_count = mc;
+                }
+                for v in &match_assigned {
+                    smt_facts.invalidate_var(v);
+                }
 
                 if !arm_envs.is_empty() {
                     for (k, b) in env.iter_mut() {
@@ -3064,7 +3345,13 @@ impl Checker {
                             .filter_map(|ae| ae.get(k).map(|x| x.runtime_uses))
                             .max()
                             .unwrap_or(b.runtime_uses);
+                        let min_uses = arm_envs
+                            .iter()
+                            .filter_map(|ae| ae.get(k).map(|x| x.min_runtime_uses))
+                            .min()
+                            .unwrap_or(b.min_runtime_uses);
                         b.runtime_uses = b.runtime_uses.max(max_uses);
+                        b.min_runtime_uses = min_uses;
                         let all_consumed = arm_envs
                             .iter()
                             .all(|ae| ae.get(k).is_some_and(|x| x.is_consumed));
@@ -3146,6 +3433,7 @@ impl Checker {
                     kind: TypeKind::Cap(effect_name.clone()),
                 };
                 let cap_binding = Binding {
+                    id: self.fresh_id(),
                     name: cap_name.clone(),
                     mutable: false,
                     ty: Some(cap_ty),
@@ -3156,6 +3444,7 @@ impl Checker {
                     has_lexical_defer: false,
                     frozen_by_region: 0,
                     runtime_uses: 0,
+                    min_runtime_uses: 0,
                     is_consumed: false,
                     is_secret: false,
                     declared_secret: false,
@@ -3169,9 +3458,40 @@ impl Checker {
                     .map(|l| l.cfl)
                     .unwrap_or(ControlFlowLinearity::LinearOneShot);
                 let is_abortive_provide = eff_cfl == ControlFlowLinearity::AbortiveOneShot;
+                let is_multishot_with_clauses =
+                    eff_cfl == ControlFlowLinearity::Multishot && !clauses.is_empty();
+
+                // A1 + R5-3: Pre-scan ALL handler clauses AND `body` for mutated variables BEFORE
+                // checking `body`, so neither `body` nor handler clauses can inherit stale or
+                // post-`body` `SmtFactEnv` facts (blocks ex-falso in both directions!).
+                let mut pre_mutated = BTreeSet::new();
+                for clause in clauses {
+                    let param_names: BTreeSet<&str> =
+                        clause.params.iter().map(|p| p.name.as_str()).collect();
+                    for v in collect_assigned_vars_block(&clause.body) {
+                        if !param_names.contains(v.as_str()) {
+                            pre_mutated.insert(v);
+                        }
+                    }
+                }
+                let body_mutated = collect_assigned_vars_block(body);
+                for v in &pre_mutated {
+                    smt_facts.invalidate_var(v);
+                }
+                let mut pre_body_smt = smt_facts.clone();
+                for v in &body_mutated {
+                    pre_body_smt.invalidate_var(v);
+                }
+                if !pre_mutated.is_empty() {
+                    self.handler_mutated_stack.push(pre_mutated.clone());
+                }
                 if is_abortive_provide {
                     self.abort_provide_stack
                         .push((effect_name.clone(), BTreeSet::new()));
+                }
+                if is_multishot_with_clauses {
+                    let outer_ids: BTreeSet<u64> = env.values().map(|b| b.id).collect();
+                    self.multishot_outer_ids_stack.push(outer_ids);
                 }
                 let prev = env.insert(cap_name.clone(), cap_binding);
                 let mut info = self.check_block(
@@ -3186,6 +3506,15 @@ impl Checker {
                     smt_facts,
                     &format!("provide {effect_name}"),
                 );
+                if is_multishot_with_clauses {
+                    self.multishot_outer_ids_stack.pop();
+                }
+                if !pre_mutated.is_empty() {
+                    self.handler_mutated_stack.pop();
+                    for v in &pre_mutated {
+                        smt_facts.invalidate_var(v);
+                    }
+                }
                 match prev {
                     Some(old) => {
                         env.insert(cap_name.clone(), old);
@@ -3276,14 +3605,79 @@ impl Checker {
                                 }
                             }
                         }
+
+                        // A2 + R5-6: Enforce Lorenzen closure-capture linearity/uniqueness on handler clauses!
+                        // `LinearOneShot` and `Multishot` clauses can execute 0, 1, or N times -> `Mode::global_shared()` (`many`).
+                        // `AbortiveOneShot` clauses execute 0 or 1 times -> cannot capture `once`/`1`/`Rel`, `unique`, or `local`.
+                        let mut clause_bound: BTreeSet<String> =
+                            clause.params.iter().map(|p| p.name.clone()).collect();
+                        let mut clause_free = BTreeSet::new();
+                        collect_free_vars_block(&clause.body, &mut clause_bound, &mut clause_free);
+                        let mut captured_owned: Vec<(String, Grade, Mode)> = Vec::new();
+                        for fv in &clause_free {
+                            if let Some(b) = env.get(fv)
+                                && b.cap_effect.is_none()
+                                && !b.grade.is_erased()
+                            {
+                                captured_owned.push((b.name.clone(), b.grade, b.mode));
+                            }
+                        }
+                        if eff_cfl == ControlFlowLinearity::AbortiveOneShot {
+                            for (cname, cgrade, cmode) in &captured_owned {
+                                if cmode.linearity == Linearity::Once
+                                    || matches!(cgrade, Grade::One | Grade::Rel)
+                                {
+                                    self.emit(
+                                        "E-Mode-Capture",
+                                        format!(
+                                            "cannot capture linear/once binding `{cname}` (grade {cgrade}, mode {cmode}) inside `AbortiveOneShot` handler clause `op {}` (may execute 0 times)",
+                                            clause.name
+                                        ),
+                                        clause.span,
+                                    );
+                                }
+                                if cmode.uniqueness == Uniqueness::Unique {
+                                    self.emit(
+                                        "E-Mode-Capture",
+                                        format!(
+                                            "cannot capture `unique` binding `{cname}` (mode {cmode}) inside `AbortiveOneShot` handler clause `op {}` (`provide` body may already have moved or mutated it)",
+                                            clause.name
+                                        ),
+                                        clause.span,
+                                    );
+                                }
+                                if cmode.locality == Locality::Local {
+                                    self.emit(
+                                        "E-Mode-Capture",
+                                        format!(
+                                            "cannot capture `local` binding `{cname}` inside `AbortiveOneShot` handler clause `op {}`",
+                                            clause.name
+                                        ),
+                                        clause.span,
+                                    );
+                                }
+                            }
+                        } else {
+                            let captured_refs: Vec<(&str, Grade, Mode)> = captured_owned
+                                .iter()
+                                .map(|(n, g, m)| (n.as_str(), *g, *m))
+                                .collect();
+                            if let Err(err) =
+                                check_closure_capture(Mode::global_shared(), &captured_refs)
+                            {
+                                self.emit("E-Mode-Capture", err.to_string(), clause.span);
+                            }
+                        }
+
                         let mut clause_env = env.clone();
-                        let mut clause_smt = smt_facts.clone();
+                        let mut clause_smt = pre_body_smt.clone();
                         for cp in &clause.params {
                             self.check_type_expr(&cp.ty, &clause_env, cp.span);
                             let p_secret = cp.is_secret || cp.ty.is_secret;
                             clause_env.insert(
                                 cp.name.clone(),
                                 Binding {
+                                    id: self.fresh_id(),
                                     name: cp.name.clone(),
                                     mutable: false,
                                     ty: Some(cp.ty.clone()),
@@ -3298,6 +3692,7 @@ impl Checker {
                                     has_lexical_defer: false,
                                     frozen_by_region: 0,
                                     runtime_uses: 0,
+                                    min_runtime_uses: 0,
                                     is_consumed: false,
                                     is_secret: p_secret,
                                     declared_secret: p_secret,
@@ -3320,6 +3715,8 @@ impl Checker {
                             cfl: eff_cfl,
                             op_ret_ty,
                             provide_ret_ty: info.ty.clone(),
+                            resume_count: 0,
+                            entry_loop_depth: self.loop_scope_stack.len(),
                         });
                         let clause_info = self.check_block(
                             &clause.body,
@@ -3366,6 +3763,7 @@ impl Checker {
                                 }
                                 b.is_consumed = true;
                                 b.runtime_uses += 1;
+                                b.min_runtime_uses += 1;
                             }
                         }
                     }
@@ -3397,6 +3795,8 @@ impl Checker {
                     }
                     arg_infos.push(a_info);
                 }
+                // A1: Any handler clause may mutate captured outer variables when invoked via `perform`.
+                self.invalidate_handler_mutated(smt_facts);
                 let eff_name = env.get(cap).and_then(|b| b.cap_effect.clone());
                 let mut op_ret_ty: Option<TypeExpr> = None;
                 match eff_name {
@@ -3550,6 +3950,7 @@ impl Checker {
                             || matches!(b.grade, Grade::One | Grade::Aff))
                     {
                         b.runtime_uses += 1;
+                        b.min_runtime_uses += 1;
                         b.is_consumed = true;
                     }
                 }
@@ -3561,6 +3962,7 @@ impl Checker {
                     body_env.insert(
                         p.name.clone(),
                         Binding {
+                    id: self.fresh_id(),
                             name: p.name.clone(),
                             mutable: false,
                             ty: Some(p.ty.clone()),
@@ -3575,6 +3977,7 @@ impl Checker {
                             has_lexical_defer: false,
                             frozen_by_region: 0,
                             runtime_uses: 0,
+                    min_runtime_uses: 0,
                             is_consumed: false,
                             is_secret: p_secret,
                             declared_secret: p_secret,
@@ -3794,9 +4197,10 @@ impl Checker {
         args: &[Expr],
         arg_infos: &[ExprInfo],
         env: &BTreeMap<String, Binding>,
+        allowed_effects: &BTreeSet<String>,
         ctx_universe: Universe,
         fn_meta: &mut FnZoomMeta,
-        smt_facts: &SmtFactEnv,
+        smt_facts: &mut SmtFactEnv,
         span: Span,
     ) -> (Option<TypeExpr>, Mode) {
         // 1. Built-in function table
@@ -3882,7 +4286,7 @@ impl Checker {
                 return (ret_ty, Mode::global_shared());
             }
             "resume" => {
-                let Some(rctx) = self.resume_stack.last().cloned() else {
+                let Some(rctx) = self.resume_stack.last_mut() else {
                     self.emit(
                         "E-Effect-ResumeOutsideHandler",
                         "`resume(...)` is only allowed inside a `provide ... with { op ... }` handler clause",
@@ -3890,18 +4294,44 @@ impl Checker {
                     );
                     return (None, Mode::global_shared());
                 };
-                if rctx.cfl == ControlFlowLinearity::AbortiveOneShot {
+                let eff_name = rctx.effect_name.clone();
+                let cfl = rctx.cfl;
+                let op_ret_ty = rctx.op_ret_ty.clone();
+                let provide_ret_ty = rctx.provide_ret_ty.clone();
+                let entry_loop_depth = rctx.entry_loop_depth;
+                rctx.resume_count += 1;
+                let count_after = rctx.resume_count;
+
+                if cfl == ControlFlowLinearity::AbortiveOneShot {
                     self.emit(
                         "E-CFL-Violation",
                         format!(
-                            "cannot call `resume(...)` inside an `AbortiveOneShot` handler clause for `{}`",
-                            rctx.effect_name
+                            "cannot call `resume(...)` inside an `AbortiveOneShot` handler clause for `{eff_name}`"
                         ),
                         span,
                     );
-                    return (rctx.provide_ret_ty, Mode::global_shared());
+                    return (provide_ret_ty, Mode::global_shared());
                 }
-                let unit_ok = matches!(rctx.op_ret_ty.kind, TypeKind::Unit) && args.is_empty();
+                if cfl == ControlFlowLinearity::LinearOneShot {
+                    if self.loop_scope_stack.len() > entry_loop_depth {
+                        self.emit(
+                            "E-CFL-Violation",
+                            format!(
+                                "cannot call `resume(...)` inside a loop within a `LinearOneShot` handler clause for `{eff_name}`"
+                            ),
+                            span,
+                        );
+                    } else if count_after > 1 {
+                        self.emit(
+                            "E-CFL-Violation",
+                            format!(
+                                "`LinearOneShot` handler clause for `{eff_name}` cannot call `resume(...)` more than once"
+                            ),
+                            span,
+                        );
+                    }
+                }
+                let unit_ok = matches!(op_ret_ty.kind, TypeKind::Unit) && args.is_empty();
                 if !unit_ok && args.len() != 1 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -3912,7 +4342,7 @@ impl Checker {
                     && let Some(ref aty) = arg_infos[0].ty
                 {
                     self.check_expr_satisfies_type(
-                        &rctx.op_ret_ty,
+                        &op_ret_ty,
                         &args[0],
                         aty,
                         env,
@@ -3921,13 +4351,40 @@ impl Checker {
                         "`resume` argument",
                     );
                 }
-                let ret_ty = match rctx.cfl {
-                    ControlFlowLinearity::Multishot => rctx.provide_ret_ty,
-                    _ => Some(rctx.op_ret_ty),
+                let ret_ty = match cfl {
+                    ControlFlowLinearity::Multishot => provide_ret_ty,
+                    _ => Some(op_ret_ty),
                 };
                 return (ret_ty, Mode::global_shared());
             }
             "read_file" => {
+                fn_meta.performed_effects.insert("IO".to_string());
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        "I/O builtin `read_file` cannot be called inside Grade-0 `Obs_0` observational context",
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        "I/O builtin `read_file` cannot be called inside `Prop_0` specification/proof context",
+                        span,
+                    );
+                } else if !allowed_effects.contains("IO") {
+                    self.emit(
+                        "E-Effect-Undeclared",
+                        "I/O builtin `read_file` requires effect `! IO` in enclosing function signature",
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        "cannot call I/O builtin `read_file` inside a `Multishot` handler body",
+                        span,
+                    );
+                }
                 if args.len() != 1 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -3949,6 +4406,33 @@ impl Checker {
                 return (Some(TypeExpr::string()), Mode::global_shared());
             }
             "write_file" => {
+                fn_meta.performed_effects.insert("IO".to_string());
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        "I/O builtin `write_file` cannot be called inside Grade-0 `Obs_0` observational context",
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        "I/O builtin `write_file` cannot be called inside `Prop_0` specification/proof context",
+                        span,
+                    );
+                } else if !allowed_effects.contains("IO") {
+                    self.emit(
+                        "E-Effect-Undeclared",
+                        "I/O builtin `write_file` requires effect `! IO` in enclosing function signature",
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        "cannot call I/O builtin `write_file` inside a `Multishot` handler body",
+                        span,
+                    );
+                }
                 if args.len() != 2 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -4290,6 +4774,26 @@ impl Checker {
                 );
             }
             "print_str" => {
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        "I/O builtin `print_str` cannot be called inside Grade-0 `Obs_0` observational context",
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        "I/O builtin `print_str` cannot be called inside `Prop_0` specification/proof context",
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        "cannot call `print_str` inside a `Multishot` handler body",
+                        span,
+                    );
+                }
                 if args.len() != 1 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -4311,6 +4815,26 @@ impl Checker {
                 return (Some(TypeExpr::unit()), Mode::global_shared());
             }
             "print_int" => {
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        "I/O builtin `print_int` cannot be called inside Grade-0 `Obs_0` observational context",
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        "I/O builtin `print_int` cannot be called inside `Prop_0` specification/proof context",
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        "cannot call `print_int` inside a `Multishot` handler body",
+                        span,
+                    );
+                }
                 if args.len() != 1 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -4430,6 +4954,26 @@ impl Checker {
                 return (Some(TypeExpr::int()), Mode::global_shared());
             }
             "print_float" => {
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        "I/O builtin `print_float` cannot be called inside Grade-0 `Obs_0` observational context",
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        "I/O builtin `print_float` cannot be called inside `Prop_0` specification/proof context",
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        "cannot call `print_float` inside a `Multishot` handler body",
+                        span,
+                    );
+                }
                 if args.len() != 1 {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -4458,8 +5002,68 @@ impl Checker {
 
         // 2. Declared `fn`, `comptime fn`, or `extern fn`
         if let Some(sig) = self.fn_sigs.get(callee).cloned() {
+            // A1: Passing a capability to a helper function can invoke our enclosing handler and mutate captured vars.
+            if !self.handler_mutated_stack.is_empty()
+                && arg_infos.iter().any(|ai| ai.cap_effect.is_some())
+            {
+                self.invalidate_handler_mutated(smt_facts);
+            }
+            let is_impure_io = self.impure_io_fns.contains(callee);
+            let mut checked_io_context = false;
             for eff in &sig.effects {
                 fn_meta.performed_effects.insert(eff.clone());
+                if eff == "IO" {
+                    checked_io_context = true;
+                    if ctx_universe == Universe::Obs0 {
+                        self.emit(
+                            "E-Obs0-Isolation",
+                            format!("effectful `! IO` function `{callee}` cannot be called in `Obs_0` context"),
+                            span,
+                        );
+                    } else if ctx_universe == Universe::Prop0 {
+                        self.emit(
+                            "E-FireTriangle",
+                            format!("effectful `! IO` function `{callee}` cannot be called in `Prop_0` context"),
+                            span,
+                        );
+                    } else if !allowed_effects.contains("IO") {
+                        self.emit(
+                            "E-Effect-Undeclared",
+                            format!("calling `{callee}` requires effect `! IO` in enclosing function signature"),
+                            span,
+                        );
+                    }
+                    if !self.multishot_outer_ids_stack.is_empty() {
+                        self.emit(
+                            "E-CFL-MultishotSideEffect",
+                            format!("cannot call `! IO` function `{callee}` inside a `Multishot` handler body"),
+                            span,
+                        );
+                    }
+                }
+            }
+            // R5-4: Transitive console/I/O wrappers (`print_*` helpers) are also blocked in Obs_0, Prop_0, and Multishot!
+            if is_impure_io && !checked_io_context {
+                if ctx_universe == Universe::Obs0 {
+                    self.emit(
+                        "E-Obs0-Isolation",
+                        format!("impure I/O/printing function `{callee}` cannot be called in `Obs_0` context"),
+                        span,
+                    );
+                } else if ctx_universe == Universe::Prop0 {
+                    self.emit(
+                        "E-FireTriangle",
+                        format!("impure I/O/printing function `{callee}` cannot be called in `Prop_0` context"),
+                        span,
+                    );
+                }
+                if !self.multishot_outer_ids_stack.is_empty() {
+                    self.emit(
+                        "E-CFL-MultishotSideEffect",
+                        format!("cannot call impure I/O/printing function `{callee}` inside a `Multishot` handler body"),
+                        span,
+                    );
+                }
             }
             let tp_set: BTreeSet<String> = sig.type_params.iter().cloned().collect();
             let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
@@ -4893,6 +5497,7 @@ impl Checker {
             Pattern::Var(name, _) if name != "_" => {
                 let mode = Mode::new(Uniqueness::Aliased, Linearity::Many, locality);
                 let binding = Binding {
+                    id: 0,
                     name: name.clone(),
                     mutable: false,
                     ty: scrut_ty.cloned(),
@@ -4903,6 +5508,7 @@ impl Checker {
                     has_lexical_defer: false,
                     frozen_by_region: 0,
                     runtime_uses: 0,
+                    min_runtime_uses: 0,
                     is_consumed: false,
                     is_secret,
                     declared_secret: is_secret,
@@ -5646,6 +6252,7 @@ impl Checker {
                 r_env.insert(
                     var.clone(),
                     Binding {
+                    id: 0,
                         name: var.clone(),
                         mutable: false,
                         ty: Some((**base).clone()),
@@ -5656,6 +6263,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
@@ -5692,7 +6300,7 @@ impl Checker {
             );
         }
         let (term_kind, universe, has_thunk_effects, has_obs_subterm) =
-            classify_for_prop0(expr, env);
+            classify_for_prop0(expr, env, &self.effectful_fns);
         if let Err(err) = check_prop0_value(
             &format!("{context}: `{expr}`"),
             term_kind,
@@ -5795,6 +6403,7 @@ impl Checker {
                 inner_env.insert(
                     cap_name.clone(),
                     Binding {
+                    id: 0,
                         name: cap_name.clone(),
                         mutable: false,
                         ty: Some(TypeExpr {
@@ -5810,6 +6419,7 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
+                    min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
@@ -6682,8 +7292,14 @@ fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) 
                 out.insert(name.clone());
                 collect_assigned_vars_expr(value, out);
             }
-            Stmt::FieldAssign { target, value, .. } => {
+            Stmt::FieldAssign {
+                target,
+                field,
+                value,
+                ..
+            } => {
                 out.insert(target.clone());
+                out.insert(format!("{target}.{field}"));
                 collect_assigned_vars_expr(value, out);
             }
             Stmt::Let { value, .. }
@@ -7585,6 +8201,7 @@ impl ExprInfo {
 fn classify_for_prop0(
     expr: &Expr,
     env: &BTreeMap<String, Binding>,
+    effectful_fns: &BTreeSet<String>,
 ) -> (TermKind, Universe, bool, bool) {
     match expr {
         Expr::ObsProbe { .. } | Expr::ObsDiagram { .. } => {
@@ -7602,46 +8219,71 @@ fn classify_for_prop0(
             (TermKind::PureValue, Universe::Exec, false, false)
         }
         Expr::Thunk { body, .. } | Expr::Closure { body, .. } => {
-            let (inner_kind, inner_u, inner_te, inner_obs) = classify_for_prop0(body, env);
+            let (inner_kind, inner_u, inner_te, inner_obs) =
+                classify_for_prop0(body, env, effectful_fns);
             let effectful = inner_te || matches!(inner_kind, TermKind::EffectfulComp);
             let obs = inner_obs || matches!(inner_u, Universe::Obs0);
             (TermKind::PureValue, Universe::Exec, effectful, obs)
         }
-        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
-            merge_prop0(classify_for_prop0(lhs, env), classify_for_prop0(rhs, env))
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => merge_prop0(
+            classify_for_prop0(lhs, env, effectful_fns),
+            classify_for_prop0(rhs, env, effectful_fns),
+        ),
+        Expr::Unary { operand, .. } => classify_for_prop0(operand, env, effectful_fns),
+        Expr::Call { callee, args, .. } => {
+            let base = if matches!(
+                callee.as_str(),
+                "read_file" | "write_file" | "print_str" | "print_int" | "print_float"
+            ) || effectful_fns.contains(callee)
+            {
+                (TermKind::EffectfulComp, Universe::Exec, true, false)
+            } else {
+                (TermKind::PureValue, Universe::Exec, false, false)
+            };
+            args.iter()
+                .map(|a| classify_for_prop0(a, env, effectful_fns))
+                .fold(base, merge_prop0)
         }
-        Expr::Unary { operand, .. } => classify_for_prop0(operand, env),
-        Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => args
+        Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => args
             .iter()
-            .map(|a| classify_for_prop0(a, env))
-            .fold((TermKind::PureValue, Universe::Exec, false, false), merge_prop0),
+            .map(|a| classify_for_prop0(a, env, effectful_fns))
+            .fold(
+                (TermKind::PureValue, Universe::Exec, false, false),
+                merge_prop0,
+            ),
         Expr::StructLit { fields, .. } => fields
             .iter()
-            .map(|(_, v)| classify_for_prop0(v, env))
-            .fold((TermKind::PureValue, Universe::Exec, false, false), merge_prop0),
+            .map(|(_, v)| classify_for_prop0(v, env, effectful_fns))
+            .fold(
+                (TermKind::PureValue, Universe::Exec, false, false),
+                merge_prop0,
+            ),
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            let mut acc = classify_for_prop0(scrutinee, env);
+            let mut acc = classify_for_prop0(scrutinee, env, effectful_fns);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    acc = merge_prop0(acc, classify_for_prop0(g, env));
+                    acc = merge_prop0(acc, classify_for_prop0(g, env, effectful_fns));
                 }
-                acc = merge_prop0(acc, classify_for_prop0(&arm.body, env));
+                acc = merge_prop0(acc, classify_for_prop0(&arm.body, env, effectful_fns));
             }
             acc
         }
         Expr::MethodCall { receiver, args, .. } => {
-            let base = classify_for_prop0(receiver, env);
+            let base = classify_for_prop0(receiver, env, effectful_fns);
             args.iter()
-                .map(|a| classify_for_prop0(a, env))
+                .map(|a| classify_for_prop0(a, env, effectful_fns))
                 .fold(base, merge_prop0)
         }
-        Expr::Field { base, .. } => classify_for_prop0(base, env),
-        Expr::Index { base, index, .. } => {
-            merge_prop0(classify_for_prop0(base, env), classify_for_prop0(index, env))
+        Expr::Field { base, .. } => classify_for_prop0(base, env, effectful_fns),
+        Expr::Index { base, index, .. } => merge_prop0(
+            classify_for_prop0(base, env, effectful_fns),
+            classify_for_prop0(index, env, effectful_fns),
+        ),
+        Expr::Forall { body, .. } | Expr::Exists { body, .. } => {
+            classify_for_prop0(body, env, effectful_fns)
         }
-        Expr::Forall { body, .. } | Expr::Exists { body, .. } => classify_for_prop0(body, env),
         Expr::Region { body, .. } | Expr::Block(body) => {
             let mut acc = (TermKind::PureValue, Universe::Exec, false, false);
             for s in &body.stmts {
@@ -7654,12 +8296,12 @@ fn classify_for_prop0(
                     | Stmt::LetTuple { value, .. }
                     | Stmt::Assign { value, .. }
                     | Stmt::FieldAssign { value, .. }
-                    | Stmt::Return { value, .. } => classify_for_prop0(value, env),
+                    | Stmt::Return { value, .. } => classify_for_prop0(value, env, effectful_fns),
                     Stmt::IndexAssign { index, value, .. } => merge_prop0(
-                        classify_for_prop0(index, env),
-                        classify_for_prop0(value, env),
+                        classify_for_prop0(index, env, effectful_fns),
+                        classify_for_prop0(value, env, effectful_fns),
                     ),
-                    Stmt::Expr { expr, .. } => classify_for_prop0(expr, env),
+                    Stmt::Expr { expr, .. } => classify_for_prop0(expr, env, effectful_fns),
                     Stmt::For { .. } | Stmt::While { .. } | Stmt::Loop { .. } => {
                         (TermKind::EffectfulComp, Universe::Exec, false, false)
                     }
@@ -7669,24 +8311,28 @@ fn classify_for_prop0(
                         else_block,
                         ..
                     } => {
-                        let c = classify_for_prop0(cond, env);
-                        let t = classify_for_prop0(&Expr::Block(then_block.clone()), env);
+                        let c = classify_for_prop0(cond, env, effectful_fns);
+                        let t =
+                            classify_for_prop0(&Expr::Block(then_block.clone()), env, effectful_fns);
                         let m = merge_prop0(c, t);
                         if let Some(eb) = else_block {
-                            merge_prop0(m, classify_for_prop0(&Expr::Block(eb.clone()), env))
+                            merge_prop0(
+                                m,
+                                classify_for_prop0(&Expr::Block(eb.clone()), env, effectful_fns),
+                            )
                         } else {
                             m
                         }
                     }
                     Stmt::Defer { cleanup, body, .. } => merge_prop0(
-                        classify_for_prop0(cleanup, env),
-                        classify_for_prop0(&Expr::Block(body.clone()), env),
+                        classify_for_prop0(cleanup, env, effectful_fns),
+                        classify_for_prop0(&Expr::Block(body.clone()), env, effectful_fns),
                     ),
                 };
                 acc = merge_prop0(acc, st_res);
             }
             if let Some(tail) = &body.tail_expr {
-                acc = merge_prop0(acc, classify_for_prop0(tail, env));
+                acc = merge_prop0(acc, classify_for_prop0(tail, env, effectful_fns));
             }
             acc
         }
@@ -7695,6 +8341,120 @@ fn classify_for_prop0(
         | Expr::Float(_, _)
         | Expr::Bool(_, _)
         | Expr::Str(_, _) => (TermKind::PureValue, Universe::Exec, false, false),
+    }
+}
+
+fn block_calls_impure_io(block: &Block, impure_fns: &BTreeSet<String>) -> bool {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => false,
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. }
+            | Stmt::Expr { expr: value, .. } => expr_calls_impure_io(value, impure_fns),
+            Stmt::IndexAssign { index, value, .. } => {
+                expr_calls_impure_io(index, impure_fns) || expr_calls_impure_io(value, impure_fns)
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                expr_calls_impure_io(cleanup, impure_fns)
+                    || block_calls_impure_io(body, impure_fns)
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                expr_calls_impure_io(start, impure_fns)
+                    || expr_calls_impure_io(end, impure_fns)
+                    || block_calls_impure_io(body, impure_fns)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_calls_impure_io(cond, impure_fns) || block_calls_impure_io(body, impure_fns)
+            }
+            Stmt::Loop { body, .. } => block_calls_impure_io(body, impure_fns),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expr_calls_impure_io(cond, impure_fns)
+                    || block_calls_impure_io(then_block, impure_fns)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_calls_impure_io(eb, impure_fns))
+            }
+        };
+        if hit {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(|t| expr_calls_impure_io(t, impure_fns))
+}
+
+fn expr_calls_impure_io(expr: &Expr, impure_fns: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            matches!(
+                callee.as_str(),
+                "print_str" | "print_int" | "print_float" | "read_file" | "write_file"
+            ) || impure_fns.contains(callee)
+                || args.iter().any(|a| expr_calls_impure_io(a, impure_fns))
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            expr_calls_impure_io(lhs, impure_fns) || expr_calls_impure_io(rhs, impure_fns)
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Forall { body: operand, .. }
+        | Expr::Exists { body: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. } => expr_calls_impure_io(operand, impure_fns),
+        Expr::Index { base, index, .. } => {
+            expr_calls_impure_io(base, impure_fns) || expr_calls_impure_io(index, impure_fns)
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_calls_impure_io(receiver, impure_fns)
+                || args.iter().any(|a| expr_calls_impure_io(a, impure_fns))
+        }
+        Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
+            args.iter().any(|a| expr_calls_impure_io(a, impure_fns))
+        }
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_calls_impure_io(v, impure_fns)),
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_calls_impure_io(scrutinee, impure_fns)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_calls_impure_io(g, impure_fns))
+                        || expr_calls_impure_io(&a.body, impure_fns)
+                })
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => block_calls_impure_io(body, impure_fns),
+        Expr::Provide { clauses, body, .. } => {
+            clauses
+                .iter()
+                .any(|c| block_calls_impure_io(&c.body, impure_fns))
+                || block_calls_impure_io(body, impure_fns)
+        }
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. } => false,
     }
 }
 

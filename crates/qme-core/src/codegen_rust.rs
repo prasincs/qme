@@ -1882,6 +1882,54 @@ impl<'a> RustEmitter<'a> {
                 continue;
             }
 
+            // 2-statement in-place `vec_pop` peephole:
+            //   `let (s2, top) = vec_pop(stack); stack = s2;` ==> `let top = stack.pop().unwrap_or(default);`
+            // Eliminates moving `Vec<T>` out and back in across a tuple temporary.
+            if idx + 1 < block.stmts.len()
+                && let Stmt::LetTuple {
+                    bindings,
+                    value: Expr::Call { callee, args, .. },
+                    ..
+                } = &block.stmts[idx]
+                && callee == "vec_pop"
+                && args.len() == 1
+                && bindings.len() == 2
+                && let Expr::Var(vec_var, _) = &args[0]
+                && let Stmt::Assign {
+                    name: assign_var,
+                    value: Expr::Var(rhs_var, _),
+                    ..
+                } = &block.stmts[idx + 1]
+                && assign_var == vec_var
+                && rhs_var == &bindings[0].name
+                && !is_var_live(&live_after_stmts[idx + 1], &bindings[0].name)
+            {
+                let pad = "    ".repeat(indent);
+                let elem_ty = match local_env.get(vec_var) {
+                    Some(VarInfo {
+                        ty: LoweredTy::Array(et),
+                        ..
+                    }) => (**et).clone(),
+                    _ => LoweredTy::Int,
+                };
+                let def_s = self.emit_default_value_expr(&elem_ty);
+                let lhs = self.emit_var_lhs(vec_var, &local_env);
+                let top_b = &bindings[1];
+                if top_b.name == "_" {
+                    let _ = writeln!(out, "{pad}let _ = {lhs}.pop();");
+                } else {
+                    let mut_kw = if top_b.mutable { "mut " } else { "" };
+                    let top_ident = escape_ident(&top_b.name);
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {mut_kw}{top_ident} = {lhs}.pop().unwrap_or({def_s});"
+                    );
+                    local_env.insert(top_b.name.clone(), VarInfo::owned(elem_ty));
+                }
+                idx += 2;
+                continue;
+            }
+
             // Tail `defer` expression when this is the final statement of a value-producing block.
             if idx + 1 == block.stmts.len()
                 && block.tail_expr.is_none()
@@ -2908,6 +2956,8 @@ impl<'a> RustEmitter<'a> {
             Expr::Int(n, _) => {
                 if *n < 0 {
                     Ok(format!("({n}_{it})"))
+                } else if self.opts.int_width == IntWidth::I64 && *n > i64::MAX as i128 {
+                    Ok(format!("{n}_u64"))
                 } else {
                     Ok(format!("{n}_{it}"))
                 }
@@ -4066,7 +4116,7 @@ impl<'a> RustEmitter<'a> {
             let s = self.emit_expr(&args[0], env, &live_after_s, tmp_counter)?;
             let idx = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
             return Ok(format!(
-                "({s}).as_bytes().get(({idx}) as usize).map(|&__b| __b as {it}).unwrap_or(-1_{it})"
+                "{{ let __qme_sb = ({s}).as_bytes(); let __qme_si = ({idx}) as usize; if __qme_si < __qme_sb.len() {{ __qme_sb[__qme_si] as {it} }} else {{ -1_{it} }} }}"
             ));
         }
         if callee == "str_slice" && args.len() == 3 {
@@ -5236,7 +5286,13 @@ impl<'a> RustEmitter<'a> {
             | Expr::DefEq { .. }
             | Expr::Forall { .. }
             | Expr::Exists { .. } => LoweredTy::Unit,
-            Expr::Int(_, _) => LoweredTy::Int,
+            Expr::Int(n, _) => {
+                if self.opts.int_width == IntWidth::I64 && *n > i64::MAX as i128 {
+                    LoweredTy::U64
+                } else {
+                    LoweredTy::Int
+                }
+            }
             Expr::Float(_, _) => LoweredTy::Float,
             Expr::Bool(_, _) => LoweredTy::Bool,
             Expr::Str(_, _) => LoweredTy::Str,

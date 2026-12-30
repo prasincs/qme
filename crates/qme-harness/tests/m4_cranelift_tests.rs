@@ -1,5 +1,6 @@
-//! M4 Wave 3 Track B: Direct Native x86-64 Machine-Code Backend (`cranelift-object`)
-//! Verification, Parity, `0 B` Grade-0 `.o` Proof, Dev Latency Benchmark, & CLI E2E Tests.
+//! M4 Wave 3 & Wave 4 Track B: Direct Native x86-64 Machine-Code Backend (`cranelift-object`)
+//! Verification, Parity, B1-B5 Regression Suite, `0 B` Grade-0 `.o` Proof,
+//! Dev Compile Latency (`none` & `speed` vs `rustc`), Runtime Speed vs `rustc -O3`, & CLI E2E Tests.
 
 #![forbid(unsafe_code)]
 
@@ -8,8 +9,8 @@ use qme_core::lang::{
     EvalValue, build_fn_tables, eval_zero_arg_in_program, fold_comptime_program, parse_program,
 };
 use qme_harness::codegen_cranelift::{
-    CraneliftOptions, compile_and_run_cranelift, compile_to_native_binary, compile_to_object,
-    ensure_runtime_shim_object, select_entry_fn,
+    CraneliftOptions, compile_and_run_cranelift, compile_and_run_cranelift_with_opts,
+    compile_to_native_binary, compile_to_object, ensure_runtime_shim_object, select_entry_fn,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,22 +99,39 @@ fn assert_eval_output_parity(label: &str, expected: &EvalValue, actual_stdout: &
 fn cranelift_parity_on_real_compute_benchmarks() {
     let root = repo_root();
     let benchmarks = [
-        ("sieve_of_eratosthenes", "examples/sieve_of_eratosthenes.qme", None),
+        (
+            "sieve_of_eratosthenes",
+            "examples/sieve_of_eratosthenes.qme",
+            None,
+        ),
         ("clbg_nbody", "examples/clbg_nbody.qme", None),
-        ("clbg_spectral_norm", "examples/clbg_spectral_norm.qme", None),
+        (
+            "clbg_spectral_norm",
+            "examples/clbg_spectral_norm.qme",
+            None,
+        ),
         ("clbg_fannkuch", "examples/clbg_fannkuch.qme", None),
         ("binary_search", "examples/binary_search.qme", None),
         ("insertion_sort", "examples/insertion_sort.qme", None),
     ];
 
-    println!("\n=== Cranelift Direct Native Execution Parity vs eval.rs ===");
+    println!("\n=== Cranelift Direct Native Execution Parity vs eval.rs (QME_CHECK_LEAKS=1) ===");
     for (name, rel_path, entry) in benchmarks {
         let path = root.join(rel_path);
         let source = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let expected = eval_qme_entry(&source, entry);
-        let run = compile_and_run_cranelift(&source, entry)
+        let opts = CraneliftOptions {
+            entry: entry.map(ToString::to_string),
+            ..CraneliftOptions::default()
+        };
+        let run = compile_and_run_cranelift_with_opts(&source, &opts, &[("QME_CHECK_LEAKS", "1")])
             .unwrap_or_else(|e| panic!("{name}: cranelift compile/run failed: {e}"));
+        assert_eq!(
+            run.signal, None,
+            "{name}: unexpected signal {:?} (stderr: {})",
+            run.signal, run.stderr
+        );
         assert_eq!(
             run.exit_code, 0,
             "{name}: non-zero exit code {} (stderr: {})",
@@ -121,7 +139,7 @@ fn cranelift_parity_on_real_compute_benchmarks() {
         );
         assert_eval_output_parity(name, &expected, &run.stdout);
         println!(
-            "  [PASS] {:<24} entry={:<22} eval={:<44} cranelift={} (o={:.2}ms link={:.2}ms run={:.2}ms)",
+            "  [PASS] {:<24} entry={:<22} eval={:<44} cranelift={} (o={:.2}ms link={:.2}ms run={:.2}ms, 0 leaks)",
             name,
             run.entry_fn,
             expected.to_string(),
@@ -183,9 +201,374 @@ fn demo_features() -> (Int, U8, U32, U64, Float) {
 }
 "#;
     let expected = eval_qme_entry(src, Some("demo_features"));
-    let run = compile_and_run_cranelift(src, Some("demo_features")).expect("cranelift run");
+    let opts = CraneliftOptions {
+        entry: Some("demo_features".to_string()),
+        ..CraneliftOptions::default()
+    };
+    let run = compile_and_run_cranelift_with_opts(src, &opts, &[("QME_CHECK_LEAKS", "1")])
+        .expect("cranelift run");
     assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    assert_eq!(run.signal, None);
     assert_eval_output_parity("demo_features", &expected, &run.stdout);
+}
+
+#[test]
+fn cranelift_b1_tail_if_value_parity() {
+    let src = r#"
+fn choose(b: Bool) -> Int {
+  if b { 42 } else { 99 }
+}
+
+fn classify(x: Int) -> Int {
+  if x < 0 {
+    -1
+  } else if x == 0 {
+    0
+  } else {
+    1
+  }
+}
+
+fn choose_pair(b: Bool) -> (Int, Float) {
+  if b {
+    (7, 2.5)
+  } else {
+    (13, 4.25)
+  }
+}
+
+fn demo_b1() -> (Int, Int, Int, Int, Int, Float) {
+  let p: (Int, Float) = choose_pair(false);
+  return (choose(true), choose(false), classify(-5), classify(0), p.0, p.1);
+}
+"#;
+    let expected = eval_qme_entry(src, Some("demo_b1"));
+    let run = compile_and_run_cranelift(src, Some("demo_b1")).expect("cranelift b1");
+    assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    assert_eval_output_parity("b1_tail_if", &expected, &run.stdout);
+    assert_eq!(run.stdout.trim(), "(42, 99, -1, 0, 13, 4.25)");
+}
+
+#[test]
+fn cranelift_b2_unsigned_u64_u32_u8_usize_ops() {
+    let src = r#"
+fn demo_b2() -> (Bool, Bool, U64, U64, U64, Bool, U32, Bool, U8) {
+  let big: U64 = 18446744073709551615;
+  let lt_ok: Bool = 0 < big;
+  let gt_ok: Bool = big > 100;
+  let q: U64 = big / 3;
+  let r: U64 = big % 10;
+  let s: U64 = big >> 1;
+
+  let hi32: U32 = 4000000000;
+  let u32_ok: Bool = 1 < hi32;
+  let u32_div: U32 = hi32 / 4;
+
+  let hi8: U8 = 250;
+  let u8_ok: Bool = 10 < hi8;
+  let u8_div: U8 = hi8 / 5;
+
+  return (lt_ok, gt_ok, q, r, s, u32_ok, u32_div, u8_ok, u8_div);
+}
+"#;
+    let expected = eval_qme_entry(src, Some("demo_b2"));
+    let run = compile_and_run_cranelift(src, Some("demo_b2")).expect("cranelift b2");
+    assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    assert_eval_output_parity("b2_unsigned", &expected, &run.stdout);
+    assert_eq!(
+        run.stdout.trim(),
+        "(true, true, 6148914691236517205, 5, 9223372036854775807, true, 1000000000, true, 50)"
+    );
+}
+
+#[test]
+fn cranelift_b3_abort_only_defer_semantics() {
+    let src = r#"
+fn demo_b3() -> Int {
+  let mut x: Int = 10;
+  defer x => { x = x + 100; } {
+    x = x + 1;
+  }
+  return x;
+}
+"#;
+    let expected = eval_qme_entry(src, Some("demo_b3"));
+    let run = compile_and_run_cranelift(src, Some("demo_b3")).expect("cranelift b3");
+    assert_eq!(run.exit_code, 0, "stderr: {}", run.stderr);
+    assert_eval_output_parity("b3_defer", &expected, &run.stdout);
+    assert_eq!(run.stdout.trim(), "11");
+}
+
+#[test]
+fn cranelift_b4_oob_array_and_div_zero_clean_trap_no_sigsegv() {
+    // 1. Positive OOB read (previously SIGSEGV / exit 139).
+    let oob_pos = r#"
+fn read_at(idx: Int) -> Int {
+  let a: unique Array<Int, 4> = Array::fill(4, 1);
+  return a[idx];
+}
+
+fn demo_oob_pos() -> Int {
+  return read_at(10000000);
+}
+"#;
+    let r1 = compile_and_run_cranelift(oob_pos, Some("demo_oob_pos")).expect("compile oob_pos");
+    assert_eq!(
+        r1.signal, None,
+        "OOB read must NOT die with SIGSEGV/signal, got signal {:?}, stderr={}",
+        r1.signal, r1.stderr
+    );
+    assert_eq!(r1.exit_code, 101, "expected clean bounds exit 101");
+    assert!(
+        r1.stderr.contains("out of bounds"),
+        "expected bounds diagnostic on stderr, got: {}",
+        r1.stderr
+    );
+
+    // 2. Negative OOB write.
+    let oob_neg = r#"
+fn write_at(idx: Int) -> Int {
+  let mut a: unique Array<Int, 4> = Array::fill(4, 1);
+  a[idx] = 7;
+  return a[0];
+}
+
+fn demo_oob_neg() -> Int {
+  return write_at(-1);
+}
+"#;
+    let r2 = compile_and_run_cranelift(oob_neg, Some("demo_oob_neg")).expect("compile oob_neg");
+    assert_eq!(r2.signal, None, "negative OOB must NOT SIGSEGV");
+    assert_eq!(r2.exit_code, 101);
+    assert!(r2.stderr.contains("out of bounds"));
+
+    // 3. Integer division by zero (must exit cleanly with 101, NOT SIGFPE).
+    let div_zero = r#"
+fn div_by(d: Int) -> Int {
+  return 42 / d;
+}
+
+fn demo_div_zero() -> Int {
+  return div_by(0);
+}
+"#;
+    let r3 = compile_and_run_cranelift(div_zero, Some("demo_div_zero")).expect("compile div_zero");
+    assert_eq!(r3.signal, None, "div-by-zero must NOT die with SIGFPE");
+    assert_eq!(r3.exit_code, 101);
+    assert!(
+        r3.stderr.contains("division or remainder by zero"),
+        "expected div-by-zero stderr, got: {}",
+        r3.stderr
+    );
+}
+
+#[test]
+fn cranelift_r5_1_block_nested_loop_array_reassign_no_uaf_and_bounded_peak() {
+    // Roast #5 R5-1 exact repro: reassign outer array inside a nested `Expr::Block` in a loop.
+    let nested_src = r#"
+fn demo_r5_1_nested() -> Int {
+  let mut a: unique Array<Int, 5000000> = Array::fill(5000000, 1);
+  for i in 0..3 {
+    let _: Int = {
+      a = Array::fill(5000000, 1000 + i);
+      0
+    };
+  }
+  return a[0];
+}
+"#;
+    let opts1 = CraneliftOptions {
+        entry: Some("demo_r5_1_nested".to_string()),
+        ..CraneliftOptions::default()
+    };
+    let r1 = compile_and_run_cranelift_with_opts(
+        nested_src,
+        &opts1,
+        &[("QME_CHECK_LEAKS", "1"), ("QME_REPORT_MEM", "1")],
+    )
+    .expect("compile & run r5_1 nested");
+    assert_eq!(
+        r1.signal, None,
+        "R5-1 must NOT UAF/SIGSEGV (stderr: {})",
+        r1.stderr
+    );
+    assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
+    assert_eq!(r1.stdout.trim(), "1002");
+
+    // Secondary R5-1 check: direct loop reassignment over 500 iterations keeps O(1) peak memory
+    // (~240 KB, NOT 40 MB!).
+    let direct_src = r#"
+fn demo_r5_1_direct() -> Int {
+  let mut a: unique Array<Int, 10000> = Array::fill(10000, 1);
+  for i in 0..500 {
+    a = Array::fill(10000, i);
+  }
+  return a[0];
+}
+"#;
+    let opts2 = CraneliftOptions {
+        entry: Some("demo_r5_1_direct".to_string()),
+        ..CraneliftOptions::default()
+    };
+    let r2 = compile_and_run_cranelift_with_opts(
+        direct_src,
+        &opts2,
+        &[("QME_CHECK_LEAKS", "1"), ("QME_REPORT_MEM", "1")],
+    )
+    .expect("compile & run r5_1 direct");
+    assert_eq!(r2.signal, None, "stderr: {}", r2.stderr);
+    assert_eq!(r2.exit_code, 0, "stderr: {}", r2.stderr);
+    assert_eq!(r2.stdout.trim(), "499");
+    let mem_line = r2
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("QME_MEM "))
+        .unwrap_or_else(|| panic!("missing QME_MEM line: {}", r2.stderr));
+    let peak_bytes: i64 = mem_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("peak_bytes="))
+        .expect("peak_bytes token")
+        .parse()
+        .expect("parse peak_bytes");
+    assert!(
+        peak_bytes > 0 && peak_bytes < 512_000,
+        "expected O(1) bounded peak (< 512 KB vs 40 MB naive) for 500 loop array reassignments, got {peak_bytes} B"
+    );
+}
+
+#[test]
+fn cranelift_r5_2_alloc_overflow_and_signed_div_min_neg1_clean_trap() {
+    // R5-2a: `2^61 * 8 == 0 mod 2^64` multiplication overflow must cleanly exit 101 (no SIGSEGV).
+    let alloc_ovf = r#"
+fn demo_alloc_ovf() -> Int {
+  let n: Int = 2305843009213693952;
+  let a: unique Array<Int, n> = Array::fill(n, 0);
+  return a[0];
+}
+"#;
+    let r1 =
+        compile_and_run_cranelift(alloc_ovf, Some("demo_alloc_ovf")).expect("compile alloc_ovf");
+    assert_eq!(
+        r1.signal, None,
+        "alloc overflow must NOT SIGSEGV/SIGABRT, got {:?}, stderr: {}",
+        r1.signal, r1.stderr
+    );
+    assert_eq!(r1.exit_code, 101, "expected clean exit 101");
+    assert!(
+        r1.stderr.contains("overflow"),
+        "expected allocation overflow message, got: {}",
+        r1.stderr
+    );
+
+    // R5-2b: `i64::MIN / -1` and `i64::MIN % -1` must cleanly exit 101 (no hardware SIGFPE).
+    let div_ovf = r#"
+fn demo_div_ovf() -> Int {
+  let lo: Int = -9223372036854775807 - 1;
+  let d: Int = -1;
+  return lo / d;
+}
+"#;
+    let r2 = compile_and_run_cranelift(div_ovf, Some("demo_div_ovf")).expect("compile div_ovf");
+    assert_eq!(
+        r2.signal, None,
+        "INT64_MIN / -1 must NOT die with SIGFPE, got {:?}, stderr: {}",
+        r2.signal, r2.stderr
+    );
+    assert_eq!(r2.exit_code, 101, "expected clean exit 101");
+    assert!(
+        r2.stderr.contains("overflow"),
+        "expected signed div overflow message, got: {}",
+        r2.stderr
+    );
+
+    let rem_ovf = r#"
+fn demo_rem_ovf() -> Int {
+  let lo: Int = -9223372036854775807 - 1;
+  let d: Int = -1;
+  return lo % d;
+}
+"#;
+    let r3 = compile_and_run_cranelift(rem_ovf, Some("demo_rem_ovf")).expect("compile rem_ovf");
+    assert_eq!(
+        r3.signal, None,
+        "INT64_MIN % -1 must NOT die with SIGFPE, got {:?}, stderr: {}",
+        r3.signal, r3.stderr
+    );
+    assert_eq!(r3.exit_code, 101, "expected clean exit 101");
+    assert!(r3.stderr.contains("overflow"));
+}
+
+#[test]
+fn cranelift_b5_zero_leak_sieve_100k_x500() {
+    let sieve_src =
+        fs::read_to_string(repo_root().join("examples/sieve_of_eratosthenes.qme")).expect("read");
+    let full_src = format!(
+        r#"{sieve_src}
+
+fn demo_sieve_100k_x500() -> Int {{
+  let mut total: Int = 0;
+  for _iter in 0..500 {{
+    let flags: unique Array<Bool, 100000> = sieve_inplace(100000);
+    if flags[99991] {{
+      total = total + 1;
+    }}
+  }}
+  return total;
+}}
+"#
+    );
+
+    let opts = CraneliftOptions {
+        entry: Some("demo_sieve_100k_x500".to_string()),
+        opt_level: "speed".to_string(),
+        ..CraneliftOptions::default()
+    };
+    let run = compile_and_run_cranelift_with_opts(
+        &full_src,
+        &opts,
+        &[("QME_CHECK_LEAKS", "1"), ("QME_REPORT_MEM", "1")],
+    )
+    .expect("run sieve 100k x500");
+    assert_eq!(run.signal, None, "stderr: {}", run.stderr);
+    assert_eq!(
+        run.exit_code, 0,
+        "expected 0 exit (no leak), stderr: {}",
+        run.stderr
+    );
+    assert_eq!(run.stdout.trim(), "500");
+
+    // Parse `QME_MEM live_allocs=0 live_bytes=0 peak_bytes=<N>` from stderr.
+    let mem_line = run
+        .stderr
+        .lines()
+        .find(|l| l.starts_with("QME_MEM "))
+        .unwrap_or_else(|| panic!("missing QME_MEM line in stderr: {}", run.stderr));
+    let mut live_allocs: i64 = -1;
+    let mut live_bytes: i64 = -1;
+    let mut peak_bytes: i64 = -1;
+    for tok in mem_line.split_whitespace().skip(1) {
+        if let Some(v) = tok.strip_prefix("live_allocs=") {
+            live_allocs = v.parse().unwrap();
+        } else if let Some(v) = tok.strip_prefix("live_bytes=") {
+            live_bytes = v.parse().unwrap();
+        } else if let Some(v) = tok.strip_prefix("peak_bytes=") {
+            peak_bytes = v.parse().unwrap();
+        }
+    }
+    assert_eq!(live_allocs, 0, "expected 0 live allocations at exit");
+    assert_eq!(live_bytes, 0, "expected 0 leaked bytes at exit");
+    assert!(
+        peak_bytes > 0 && peak_bytes < 512_000,
+        "expected constant ~100 KB peak memory across 500x100KB iterations (got {peak_bytes} bytes)"
+    );
+    println!(
+        "\n=== B5 Zero-Leak Verification: sieve_inplace(100_000) x 500 ===\n  result={} | live_allocs={} | live_bytes={} B | peak_bytes={} B (< 512 KB vs 50 MB naive) | run={:.2} ms",
+        run.stdout.trim(),
+        live_allocs,
+        live_bytes,
+        peak_bytes,
+        run.run_ms
+    );
 }
 
 #[test]
@@ -208,7 +591,10 @@ fn bad() -> Int {
 fn cranelift_zero_byte_grade0_object_file_overhead() {
     let root = repo_root();
     let targets = [
-        ("sieve_of_eratosthenes.qme", "examples/sieve_of_eratosthenes.qme"),
+        (
+            "sieve_of_eratosthenes.qme",
+            "examples/sieve_of_eratosthenes.qme",
+        ),
         ("clbg_fannkuch.qme", "examples/clbg_fannkuch.qme"),
         ("clbg_nbody.qme", "examples/clbg_nbody.qme"),
         ("clbg_spectral_norm.qme", "examples/clbg_spectral_norm.qme"),
@@ -263,7 +649,12 @@ fn cranelift_zero_byte_grade0_object_file_overhead() {
     }
 }
 
-fn compile_rustc_ms(source: &str, entry_name: &str, opt_level: &str, tag: &str) -> f64 {
+fn compile_rustc_binary(
+    source: &str,
+    entry_name: &str,
+    opt_level: &str,
+    tag: &str,
+) -> (PathBuf, f64) {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_rs = std::env::temp_dir().join(format!("qme_bench_{tag}_{pid}_{seq}.rs"));
@@ -291,84 +682,217 @@ fn compile_rustc_ms(source: &str, entry_name: &str, opt_level: &str, tag: &str) 
         .expect("spawn rustc");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let _ = fs::remove_file(&tmp_rs);
-    let _ = fs::remove_file(&tmp_bin);
     assert!(
         out.status.success(),
         "rustc -O{opt_level} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    elapsed_ms
+    (tmp_bin, elapsed_ms)
+}
+
+fn median_exec_ms(bin: &Path, runs: usize) -> (f64, String) {
+    let mut times = Vec::with_capacity(runs);
+    let mut last_stdout = String::new();
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let out = Command::new(bin).output().expect("exec benchmark bin");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            out.status.success(),
+            "benchmark bin failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        last_stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        times.push(ms);
+    }
+    times.sort_by(f64::total_cmp);
+    (times[runs / 2], last_stdout)
 }
 
 #[test]
-fn cranelift_vs_rustc_dev_compile_latency_benchmark() {
-    // Ensure the tiny fixed runtime shim `.o` is pre-cached once (amortized dev workflow).
+fn cranelift_vs_rustc_dev_compile_latency_and_runtime_benchmark() {
+    // Pre-cache tiny fixed runtime shim `.o` once (amortized dev workflow).
     let _ = ensure_runtime_shim_object().expect("pre-cache runtime shim");
 
     let root = repo_root();
     let cases = [
-        ("sieve_of_eratosthenes", "examples/sieve_of_eratosthenes.qme", "demo_sieve_20"),
+        (
+            "sieve_of_eratosthenes",
+            "examples/sieve_of_eratosthenes.qme",
+            "demo_sieve_20",
+        ),
         ("clbg_nbody", "examples/clbg_nbody.qme", "demo_nbody_1000"),
-        ("clbg_spectral_norm", "examples/clbg_spectral_norm.qme", "demo_spectral_norm_20"),
-        ("clbg_fannkuch", "examples/clbg_fannkuch.qme", "demo_fannkuch_7"),
+        (
+            "clbg_spectral_norm",
+            "examples/clbg_spectral_norm.qme",
+            "demo_spectral_norm_20",
+        ),
+        (
+            "clbg_fannkuch",
+            "examples/clbg_fannkuch.qme",
+            "demo_fannkuch_7",
+        ),
     ];
 
-    println!("\n=== Dev Compile+Link Latency: Cranelift (`cranelift-object` + `cc`) vs `rustc -O0` vs `rustc -O3` ===");
+    println!("\n=== Dev Compile+Link Latency: Cranelift (`none` & `speed`) vs `rustc -O0` vs `rustc -O3` ===");
     println!(
-        "| {:<22} | {:>10} | {:>9} | {:>11} | {:>10} | {:>10} | {:>9} | {:>9} |",
+        "| {:<22} | {:>10} | {:>11} | {:>10} | {:>10} | {:>9} | {:>9} |",
         "Benchmark",
-        "CL .o (ms)",
-        "Link (ms)",
-        "CL Tot (ms)",
+        "CL none",
+        "CL speed",
         "rustc -O0",
         "rustc -O3",
-        "vs -O0",
-        "vs -O3"
+        "none/O0",
+        "spd/O3"
     );
     println!(
-        "|{:-<24}|{:-<12}|{:-<11}|{:-<13}|{:-<12}|{:-<12}|{:-<11}|{:-<11}|",
-        "", "", "", "", "", "", "", ""
+        "|{:-<24}|{:-<12}|{:-<13}|{:-<12}|{:-<12}|{:-<11}|{:-<11}|",
+        "", "", "", "", "", "", ""
     );
 
     let pid = std::process::id();
     for (name, rel_path, entry) in cases {
         let source = fs::read_to_string(root.join(rel_path)).expect("read qme");
 
-        // Measure 3 Cranelift compile+link runs and take median.
-        let mut cl_runs = Vec::new();
-        for _ in 0..3 {
-            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_bin = std::env::temp_dir().join(format!("qme_cl_bench_{name}_{pid}_{seq}"));
-            let opts = CraneliftOptions {
-                entry: Some(entry.to_string()),
-                ..CraneliftOptions::default()
-            };
-            let art = compile_to_native_binary(&source, &opts, &tmp_bin)
-                .unwrap_or_else(|e| panic!("cranelift compile {name}: {e}"));
-            let _ = fs::remove_file(&tmp_bin);
-            cl_runs.push((art.compile_o_ms, art.link_ms, art.total_ms));
-        }
-        cl_runs.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let (cl_o_ms, cl_link_ms, cl_tot_ms) = cl_runs[1];
+        let measure_cl = |opt_level: &str| -> f64 {
+            let mut runs = Vec::new();
+            for _ in 0..3 {
+                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp_bin = std::env::temp_dir()
+                    .join(format!("qme_cl_bench_{name}_{opt_level}_{pid}_{seq}"));
+                let opts = CraneliftOptions {
+                    entry: Some(entry.to_string()),
+                    opt_level: opt_level.to_string(),
+                    ..CraneliftOptions::default()
+                };
+                let art = compile_to_native_binary(&source, &opts, &tmp_bin)
+                    .unwrap_or_else(|e| panic!("cranelift compile {name}: {e}"));
+                let _ = fs::remove_file(&tmp_bin);
+                runs.push(art.total_ms);
+            }
+            runs.sort_by(f64::total_cmp);
+            runs[1]
+        };
 
-        let rustc_o0_ms = compile_rustc_ms(&source, entry, "0", &format!("{name}_o0"));
-        let rustc_o3_ms = compile_rustc_ms(&source, entry, "3", &format!("{name}_o3"));
+        let cl_none_ms = measure_cl("none");
+        let cl_speed_ms = measure_cl("speed");
 
-        let speedup_o0 = rustc_o0_ms / cl_tot_ms;
-        let speedup_o3 = rustc_o3_ms / cl_tot_ms;
+        let (b_o0, rustc_o0_ms) = compile_rustc_binary(&source, entry, "0", &format!("{name}_o0"));
+        let _ = fs::remove_file(&b_o0);
+        let (b_o3, rustc_o3_ms) = compile_rustc_binary(&source, entry, "3", &format!("{name}_o3"));
+        let _ = fs::remove_file(&b_o3);
 
         println!(
-            "| {:<22} | {:>10.2} | {:>9.2} | {:>11.2} | {:>8.2}ms | {:>8.2}ms | {:>8.2}x | {:>8.2}x |",
-            name, cl_o_ms, cl_link_ms, cl_tot_ms, rustc_o0_ms, rustc_o3_ms, speedup_o0, speedup_o3
+            "| {:<22} | {:>8.2}ms | {:>9.2}ms | {:>8.2}ms | {:>8.2}ms | {:>8.2}x | {:>8.2}x |",
+            name,
+            cl_none_ms,
+            cl_speed_ms,
+            rustc_o0_ms,
+            rustc_o3_ms,
+            rustc_o0_ms / cl_none_ms,
+            rustc_o3_ms / cl_speed_ms
         );
 
         assert!(
-            cl_tot_ms < rustc_o0_ms,
-            "{name}: expected Cranelift ({cl_tot_ms:.2}ms) faster than rustc -O0 ({rustc_o0_ms:.2}ms)"
+            cl_none_ms < rustc_o0_ms,
+            "{name}: expected Cranelift none ({cl_none_ms:.2}ms) faster than rustc -O0 ({rustc_o0_ms:.2}ms)"
         );
         assert!(
-            cl_tot_ms < rustc_o3_ms,
-            "{name}: expected Cranelift ({cl_tot_ms:.2}ms) faster than rustc -O3 ({rustc_o3_ms:.2}ms)"
+            cl_speed_ms < rustc_o3_ms,
+            "{name}: expected Cranelift speed ({cl_speed_ms:.2}ms) faster than rustc -O3 ({rustc_o3_ms:.2}ms)"
+        );
+    }
+
+    // Heavy runtime benchmark: Cranelift `opt_level="none"` vs `opt_level="speed"` vs `rustc -O3`
+    // on `sieve(100k)x500`, `nbody(500k)`, and `fannkuch(10)`.
+    let sieve_base = fs::read_to_string(root.join("examples/sieve_of_eratosthenes.qme")).unwrap();
+    let nbody_base = fs::read_to_string(root.join("examples/clbg_nbody.qme")).unwrap();
+    let fannkuch_base = fs::read_to_string(root.join("examples/clbg_fannkuch.qme")).unwrap();
+
+    let heavy_cases = [
+        (
+            "sieve(100k)x500",
+            format!(
+                "{sieve_base}\nfn bench_heavy() -> Int {{\n  let mut t: Int = 0;\n  for _i in 0..500 {{\n    let f: unique Array<Bool, 100000> = sieve_inplace(100000);\n    if f[99991] {{ t = t + 1; }}\n  }}\n  return t;\n}}\n"
+            ),
+        ),
+        (
+            "nbody(500k)",
+            format!(
+                "{nbody_base}\nfn bench_heavy() -> Float {{\n  return run_nbody(500000);\n}}\n"
+            ),
+        ),
+        (
+            "fannkuch(10)",
+            format!(
+                "{fannkuch_base}\nfn bench_heavy() -> (Int, Int) {{\n  return fannkuch_redux(10);\n}}\n"
+            ),
+        ),
+    ];
+
+    println!("\n=== Execution Runtime: Cranelift (`none` vs `speed`) vs `rustc -O3` ===");
+    println!(
+        "| {:<18} | {:>11} | {:>12} | {:>11} | {:>11} | {:>10} |",
+        "Workload",
+        "CL none ms",
+        "CL speed ms",
+        "rustc -O3",
+        "spd / O3",
+        "Parity"
+    );
+    println!(
+        "|{:-<20}|{:-<13}|{:-<14}|{:-<13}|{:-<13}|{:-<12}|",
+        "", "", "", "", "", ""
+    );
+
+    for (label, src) in heavy_cases {
+        let seq1 = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_none = std::env::temp_dir().join(format!("qme_rt_none_{pid}_{seq1}"));
+        let opts_none = CraneliftOptions {
+            entry: Some("bench_heavy".to_string()),
+            opt_level: "none".to_string(),
+            ..CraneliftOptions::default()
+        };
+        compile_to_native_binary(&src, &opts_none, &bin_none).expect("compile cl none");
+        let (none_ms, out_none) = median_exec_ms(&bin_none, 3);
+        let _ = fs::remove_file(&bin_none);
+
+        let seq2 = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bin_speed = std::env::temp_dir().join(format!("qme_rt_speed_{pid}_{seq2}"));
+        let opts_speed = CraneliftOptions {
+            entry: Some("bench_heavy".to_string()),
+            opt_level: "speed".to_string(),
+            ..CraneliftOptions::default()
+        };
+        compile_to_native_binary(&src, &opts_speed, &bin_speed).expect("compile cl speed");
+        let (speed_ms, out_speed) = median_exec_ms(&bin_speed, 3);
+        let _ = fs::remove_file(&bin_speed);
+
+        let (bin_o3, _) = compile_rustc_binary(&src, "bench_heavy", "3", "heavy_o3");
+        let (o3_ms, out_o3) = median_exec_ms(&bin_o3, 3);
+        let _ = fs::remove_file(&bin_o3);
+
+        assert_eq!(out_none, out_speed, "{label}: none vs speed output mismatch");
+        if label == "nbody(500k)" {
+            let f_cl: f64 = out_speed.parse().unwrap();
+            let f_rs: f64 = out_o3.parse().unwrap();
+            assert_eq!(
+                f_cl.to_bits(),
+                f_rs.to_bits(),
+                "{label}: bit-exact f64 mismatch"
+            );
+        } else {
+            assert_eq!(out_speed, out_o3, "{label}: cranelift vs rustc -O3 mismatch");
+        }
+
+        println!(
+            "| {:<18} | {:>9.2}ms | {:>10.2}ms | {:>9.2}ms | {:>10.2}x | {:>10} |",
+            label,
+            none_ms,
+            speed_ms,
+            o3_ms,
+            speed_ms / o3_ms,
+            "EXACT"
         );
     }
 }
@@ -385,12 +909,14 @@ fn cli_compile_and_run_subcommands_end_to_end() {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let out_bin = std::env::temp_dir().join(format!("qme_cli_fannkuch_{pid}_{seq}"));
 
-    // 1. `qme-harness compile <file> --backend cranelift -o <bin>`
+    // 1. `qme-harness compile <file> --backend cranelift --opt-level speed -o <bin>`
     let comp = Command::new(bin)
         .arg("compile")
         .arg(&fannkuch)
         .arg("--backend")
         .arg("cranelift")
+        .arg("--opt-level")
+        .arg("speed")
         .arg("-o")
         .arg(&out_bin)
         .output()
@@ -431,18 +957,21 @@ fn cli_compile_and_run_subcommands_end_to_end() {
         );
     }
 
-    // 3. `qme-harness run examples/clbg_nbody.qme --backend cranelift --entry demo_nbody_1000`
+    // 3. `qme-harness run examples/clbg_nbody.qme --backend cranelift --opt-level none --entry demo_nbody_1000`
     let nbody_out = Command::new(bin)
         .arg("run")
         .arg(&nbody)
         .arg("--backend")
         .arg("cranelift")
+        .arg("--opt-level")
+        .arg("none")
         .arg("--entry")
         .arg("demo_nbody_1000")
         .output()
         .expect("run clbg_nbody cranelift");
     assert!(nbody_out.status.success());
-    let expected_nbody = eval_qme_entry(&fs::read_to_string(&nbody).unwrap(), Some("demo_nbody_1000"));
+    let expected_nbody =
+        eval_qme_entry(&fs::read_to_string(&nbody).unwrap(), Some("demo_nbody_1000"));
     assert_eval_output_parity(
         "cli_nbody_cranelift",
         &expected_nbody,

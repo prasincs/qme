@@ -403,13 +403,46 @@ fn run_wasm_bench_in_dir(
     let channel_full = fs::read_to_string(repo_root.join("examples/async_channel_l3.qme"))
         .map_err(|e| format!("failed to read `examples/async_channel_l3.qme`: {e}"))?;
     let channel_main = r#"
+// L0: ring buffer batch + demo
 let demo = demo_async_channel_l3();
 let (sent_sum, recv_sum, all_ok) = channel_l0_run_batch(
     std::hint::black_box(16_i64),
     std::hint::black_box(256_i64),
 );
-let mut acc: i64 = sent_sum ^ recv_sum;
-if demo.0 && demo.1 && demo.2 && all_ok {
+// L1: owned cooperative step (kept live past rustc -C lto=fat)
+let (ch_l1, sr_l1) = channel_l1_owned_step(
+    std::hint::black_box(channel_l0_new(std::hint::black_box(4_i64))),
+    std::hint::black_box(42_i64),
+);
+// L2: colorless-async modal session (normal + abortive Cancel + LIFO defer, kept live past LTO)
+__qme_extern_reset_overrides();
+__qme_extern_clear_log();
+let mut c_norm = QmeDefaultHandler_Cancel::default();
+let r_l2_norm = channel_l2_async_session(
+    std::hint::black_box(10_i64),
+    std::hint::black_box(20_i64),
+    std::hint::black_box(channel_l0_new(4_i64)),
+    std::hint::black_box(777_i64),
+    &mut c_norm,
+);
+__qme_extern_set_bool("channel_is_cancelled", true);
+let mut c_abort = QmeDefaultHandler_Cancel::default();
+let r_l2_abort = channel_l2_async_session(
+    std::hint::black_box(10_i64),
+    std::hint::black_box(20_i64),
+    std::hint::black_box(channel_l0_new(4_i64)),
+    std::hint::black_box(777_i64),
+    &mut c_abort,
+);
+let mut acc: i64 = sent_sum ^ recv_sum ^ ch_l1.count;
+if demo.0
+    && demo.1
+    && demo.2
+    && all_ok
+    && sr_l1 == SendResult::Ok
+    && r_l2_norm == Ok(true)
+    && r_l2_abort.is_err()
+{
     acc ^= 1;
 }
 std::hint::black_box(acc);

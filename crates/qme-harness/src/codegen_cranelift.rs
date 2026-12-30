@@ -10,16 +10,21 @@
 //! - **0 B Grade-0 overhead**: `obs { ... }`, `proof { ... }`, `spec`, `zoom`, and grade-0
 //!   bindings are erased prior to Cranelift IR lowering, emitting zero Cranelift instructions
 //!   and byte-for-byte identical `.o` object files (identical size & SHA-256).
-//! - **Native hardware lowering**: IEEE-754 `f64` (`sqrt_f64` -> `sqrtsd`, `abs_f64` -> `fabs`),
-//!   multi-value register tuple returns, in-place `unique` array indexing/mutation, and
-//!   short-circuit boolean control flow.
+//! - **Memory & Arithmetic Safety**: inline unsigned single-branch array bounds checks
+//!   (`0 <= idx < len`) and integer div/rem-by-zero checks trap cleanly with exit 101
+//!   (zero SIGSEGV/SIGFPE/UB).
+//! - **Zero-Leak Scope Reclamation**: frame- and loop-scoped allocation marks reclaim all
+//!   non-escaping heap arrays on loop iteration exit and function return (`0 B` leaked).
+//! - **Native Hardware Lowering**: IEEE-754 `f64` (`sqrt_f64` -> `sqrtsd`, `abs_f64` -> `fabs`),
+//!   multi-value register / `sret` tuple returns, unsigned `U8`/`U32`/`U64`/`Usize` ops,
+//!   value-producing tail `if`/`else`, abort-only `defer`, and `break`/`continue`.
 
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block as ClBlock, BlockArg, Function, InstBuilder, MemFlagsData, Signature,
-    StackSlotData, StackSlotKind, Type, Value, types,
+    StackSlotData, StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -34,7 +39,7 @@ use qme_core::lang::comptime::fold_comptime_program;
 use qme_core::lang::eval::erase_fn_grade0;
 use qme_core::lang::parser::parse_program;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,8 +51,9 @@ use target_lexicon::Triple;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Tiny C runtime shim linked once into a content-addressed `.o` cache file.
-/// Provides non-variadic allocation/cloning/printing helpers for standalone native binaries
-/// so linking a Cranelift `.o` only invokes `ld` via `cc` (zero C recompilation per build).
+/// Provides non-variadic allocation, scope-tracked zero-leak reclamation, clean bounds/div-zero
+/// panic helpers, and stdout formatting for standalone native binaries so linking a Cranelift `.o`
+/// only invokes `ld` via `cc` (zero C recompilation per build).
 const RUNTIME_SHIM_C: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
@@ -59,14 +65,154 @@ typedef struct {
     int64_t elem_size;
 } QmeArrayHeader;
 
+static QmeArrayHeader** g_allocs = NULL;
+static size_t g_alloc_count = 0;
+static size_t g_alloc_cap = 0;
+static int64_t g_live_allocs = 0;
+static int64_t g_live_bytes = 0;
+static int64_t g_peak_live_bytes = 0;
+
+static void qme_rt_track_push(QmeArrayHeader* hdr) {
+    if (g_alloc_count == g_alloc_cap) {
+        size_t next_cap = g_alloc_cap == 0 ? 64 : g_alloc_cap * 2;
+        QmeArrayHeader** next = (QmeArrayHeader**)realloc(g_allocs, next_cap * sizeof(QmeArrayHeader*));
+        if (!next) abort();
+        g_allocs = next;
+        g_alloc_cap = next_cap;
+    }
+    g_allocs[g_alloc_count++] = hdr;
+    g_live_allocs += 1;
+    g_live_bytes += (int64_t)sizeof(QmeArrayHeader) + hdr->len * hdr->elem_size;
+    if (g_live_bytes > g_peak_live_bytes) {
+        g_peak_live_bytes = g_live_bytes;
+    }
+}
+
+void qme_rt_array_free(void* ptr) {
+    if (!ptr) return;
+    QmeArrayHeader* hdr = (QmeArrayHeader*)ptr;
+    g_live_allocs -= 1;
+    g_live_bytes -= (int64_t)sizeof(QmeArrayHeader) + hdr->len * hdr->elem_size;
+    free(hdr);
+}
+
+int64_t qme_rt_scope_mark(void) {
+    return (int64_t)g_alloc_count;
+}
+
+void qme_rt_scope_release(int64_t mark) {
+    size_t m = (size_t)mark;
+    while (g_alloc_count > m) {
+        QmeArrayHeader* hdr = g_allocs[--g_alloc_count];
+        qme_rt_array_free(hdr);
+    }
+}
+
+void qme_rt_scope_release_keep1(int64_t mark, void* keep) {
+    size_t m = (size_t)mark;
+    size_t write_idx = m;
+    for (size_t i = m; i < g_alloc_count; ++i) {
+        QmeArrayHeader* hdr = g_allocs[i];
+        if ((void*)hdr == keep) {
+            g_allocs[write_idx++] = hdr;
+        } else {
+            qme_rt_array_free(hdr);
+        }
+    }
+    g_alloc_count = write_idx;
+}
+
+void qme_rt_scope_release_keep_many(int64_t mark, void* const* keeps, int64_t n_keeps) {
+    size_t m = (size_t)mark;
+    size_t write_idx = m;
+    for (size_t i = m; i < g_alloc_count; ++i) {
+        QmeArrayHeader* hdr = g_allocs[i];
+        int kept = 0;
+        for (int64_t k = 0; k < n_keeps; ++k) {
+            if ((void*)hdr == keeps[k]) {
+                kept = 1;
+                break;
+            }
+        }
+        if (kept) {
+            g_allocs[write_idx++] = hdr;
+        } else {
+            qme_rt_array_free(hdr);
+        }
+    }
+    g_alloc_count = write_idx;
+}
+
+void qme_rt_finish_main(int8_t entry_returns_array) {
+    const char* check = getenv("QME_CHECK_LEAKS");
+    if (!entry_returns_array && check && check[0] == '1') {
+        if (g_live_allocs != 0 || g_live_bytes != 0) {
+            fprintf(stderr, "qme runtime leak check failed: live_allocs=%lld live_bytes=%lld peak_bytes=%lld\n",
+                    (long long)g_live_allocs, (long long)g_live_bytes, (long long)g_peak_live_bytes);
+            exit(102);
+        }
+    }
+    qme_rt_scope_release(0);
+    if (g_allocs) {
+        free(g_allocs);
+        g_allocs = NULL;
+        g_alloc_cap = 0;
+    }
+    if (check && check[0] == '1') {
+        if (g_live_allocs != 0 || g_live_bytes != 0) {
+            fprintf(stderr, "qme runtime leak check failed after cleanup: live_allocs=%lld live_bytes=%lld\n",
+                    (long long)g_live_allocs, (long long)g_live_bytes);
+            exit(102);
+        }
+    }
+    const char* report = getenv("QME_REPORT_MEM");
+    if (report && report[0] == '1') {
+        fprintf(stderr, "QME_MEM live_allocs=%lld live_bytes=%lld peak_bytes=%lld\n",
+                (long long)g_live_allocs, (long long)g_live_bytes, (long long)g_peak_live_bytes);
+    }
+}
+
+void qme_rt_bounds_panic(int64_t idx, int64_t len) {
+    fprintf(stderr, "qme runtime error: array index %lld out of bounds (len %lld)\n",
+            (long long)idx, (long long)len);
+    exit(101);
+}
+
+void qme_rt_div_zero_panic(void) {
+    fprintf(stderr, "qme runtime error: integer division or remainder by zero\n");
+    exit(101);
+}
+
+void qme_rt_div_overflow_panic(void) {
+    fprintf(stderr, "qme runtime error: signed integer division or remainder overflow (MIN / -1)\n");
+    exit(101);
+}
+
 void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
-    if (len < 0) len = 0;
-    if (elem_size <= 0) elem_size = 1;
-    size_t total = (size_t)sizeof(QmeArrayHeader) + (size_t)len * (size_t)elem_size;
+    if (len < 0) {
+        fprintf(stderr, "qme runtime error: negative array length %lld\n", (long long)len);
+        exit(101);
+    }
+    if (elem_size <= 0) {
+        fprintf(stderr, "qme runtime error: invalid array element size %lld\n", (long long)elem_size);
+        exit(101);
+    }
+    uint64_t ulen = (uint64_t)len;
+    uint64_t uesz = (uint64_t)elem_size;
+    if (ulen > (SIZE_MAX - sizeof(QmeArrayHeader)) / uesz) {
+        fprintf(stderr, "qme runtime error: array allocation size overflow (len=%lld, elem_size=%lld)\n",
+                (long long)len, (long long)elem_size);
+        exit(101);
+    }
+    size_t total = sizeof(QmeArrayHeader) + (size_t)(ulen * uesz);
     QmeArrayHeader* hdr = (QmeArrayHeader*)calloc(1, total);
-    if (!hdr) abort();
+    if (!hdr) {
+        fprintf(stderr, "qme runtime error: array allocation failed (out of memory, bytes=%zu)\n", total);
+        exit(101);
+    }
     hdr->len = len;
     hdr->elem_size = elem_size;
+    qme_rt_track_push(hdr);
     return (void*)hdr;
 }
 
@@ -108,11 +254,20 @@ void* qme_rt_array_fill_i8(int64_t len, int8_t val) {
 
 void* qme_rt_array_clone(void* src_ptr) {
     QmeArrayHeader* src = (QmeArrayHeader*)src_ptr;
-    size_t total = (size_t)sizeof(QmeArrayHeader) + (size_t)src->len * (size_t)src->elem_size;
-    void* dst = malloc(total);
-    if (!dst) abort();
+    if (src->len < 0 || src->elem_size <= 0
+        || (uint64_t)src->len > (SIZE_MAX - sizeof(QmeArrayHeader)) / (uint64_t)src->elem_size) {
+        fprintf(stderr, "qme runtime error: array clone size overflow\n");
+        exit(101);
+    }
+    size_t total = sizeof(QmeArrayHeader) + (size_t)((uint64_t)src->len * (uint64_t)src->elem_size);
+    QmeArrayHeader* dst = (QmeArrayHeader*)malloc(total);
+    if (!dst) {
+        fprintf(stderr, "qme runtime error: array clone failed (out of memory)\n");
+        exit(101);
+    }
     memcpy(dst, src, total);
-    return dst;
+    qme_rt_track_push(dst);
+    return (void*)dst;
 }
 
 void qme_rt_print_i64(int64_t v) {
@@ -178,8 +333,18 @@ impl Default for CraneliftOptions {
             entry: None,
             fold_comptime: true,
             emit_main: true,
-            opt_level: "none".to_string(),
+            opt_level: "speed".to_string(),
         }
+    }
+}
+
+/// Validates a Cranelift `--opt-level` CLI value.
+pub fn validate_opt_level(level: &str) -> Result<&str, String> {
+    match level {
+        "none" | "speed" | "speed_and_size" => Ok(level),
+        other => Err(format!(
+            "unsupported `--opt-level` value `{other}` (expected `none`, `speed`, or `speed_and_size`)"
+        )),
     }
 }
 
@@ -215,6 +380,7 @@ pub struct CraneliftRunResult {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+    pub signal: Option<i32>,
     pub entry_fn: String,
     pub compile_o_ms: f64,
     pub link_ms: f64,
@@ -227,6 +393,7 @@ pub fn compile_to_object(
     opts: &CraneliftOptions,
 ) -> Result<CraneliftObjectArtifact, String> {
     let t0 = Instant::now();
+    let _ = validate_opt_level(&opts.opt_level)?;
 
     // 1. Parse + fail-closed static check.
     let program = parse_program(source)
@@ -370,6 +537,10 @@ pub fn compile_to_object(
         );
     }
 
+    // 8b. Compute which functions may allocate or return freshly-allocated Arrays so
+    // non-allocating leaf functions emit ZERO scope-mark overhead.
+    let allocating_fns = compute_allocating_fns(&fns, &fn_sigs);
+
     // 9. Compile every `.qme` function body into Cranelift IR and define it in the ObjectModule.
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -403,6 +574,7 @@ pub fn compile_to_object(
             sig,
         );
 
+        let needs_scope_mark = allocating_fns.contains(&f.name);
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let mut lowerer = FnLowerer {
@@ -410,14 +582,16 @@ pub fn compile_to_object(
                 module: &mut module,
                 runtime: &mut runtime,
                 fn_sigs: &fn_sigs,
+                allocating_fns: &allocating_fns,
                 ptr_ty,
                 ret_ty: sig_info.ret_ty.clone(),
                 sret_ptr: None,
+                fn_scope_mark: None,
                 scopes: Vec::new(),
                 loop_stack: Vec::new(),
                 terminated: false,
             };
-            lowerer.lower_fn(f, &sig_info.param_tys, sig_info.uses_sret)?;
+            lowerer.lower_fn(f, &sig_info.param_tys, sig_info.uses_sret, needs_scope_mark)?;
             builder.seal_all_blocks();
             builder.finalize(module.isa().frontend_config());
         }
@@ -587,31 +761,64 @@ pub fn compile_and_run_cranelift(
     source: &str,
     entry: Option<&str>,
 ) -> Result<CraneliftRunResult, String> {
-    let pid = std::process::id();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_bin = std::env::temp_dir().join(format!("qme_cl_run_{pid}_{seq}"));
-
     let opts = CraneliftOptions {
         entry: entry.map(ToString::to_string),
         ..CraneliftOptions::default()
     };
-    let bin = compile_to_native_binary(source, &opts, &tmp_bin)?;
+    compile_and_run_cranelift_with_opts(source, &opts, &[])
+}
+
+/// Compiles `.qme` source with explicit [`CraneliftOptions`] and optional environment variables,
+/// runs the resulting native executable, and reports exact exit code and Unix signal (never masking signals).
+pub fn compile_and_run_cranelift_with_opts(
+    source: &str,
+    opts: &CraneliftOptions,
+    envs: &[(&str, &str)],
+) -> Result<CraneliftRunResult, String> {
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_bin = std::env::temp_dir().join(format!("qme_cl_run_{pid}_{seq}"));
+
+    let bin = compile_to_native_binary(source, opts, &tmp_bin)?;
 
     let t_run = Instant::now();
-    let output = Command::new(&tmp_bin).output();
+    let mut cmd = Command::new(&tmp_bin);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output();
     let run_ms = t_run.elapsed().as_secs_f64() * 1000.0;
     let _ = fs::remove_file(&tmp_bin);
 
     let output = output.map_err(|e| format!("failed executing compiled binary: {e}"))?;
+    let signal = extract_unix_signal(&output.status);
+    let exit_code = match (output.status.code(), signal) {
+        (Some(code), _) => code,
+        (None, Some(sig)) => 128 + sig,
+        (None, None) => 1,
+    };
+
     Ok(CraneliftRunResult {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
+        exit_code,
+        signal,
         entry_fn: bin.entry_fn,
         compile_o_ms: bin.compile_o_ms,
         link_ms: bin.link_ms,
         run_ms,
     })
+}
+
+#[cfg(unix)]
+fn extract_unix_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn extract_unix_signal(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
 
 // ============================================================================
@@ -638,8 +845,8 @@ impl ClType {
             TypeKind::Bool => Ok(Self::Bool),
             TypeKind::U8 => Ok(Self::U8),
             TypeKind::U32 => Ok(Self::U32),
-            TypeKind::U64 => Ok(Self::U64),
-            TypeKind::Int | TypeKind::I64 | TypeKind::Nat | TypeKind::Usize => Ok(Self::Int),
+            TypeKind::U64 | TypeKind::Usize => Ok(Self::U64),
+            TypeKind::Int | TypeKind::I64 | TypeKind::Nat => Ok(Self::Int),
             TypeKind::Float => Ok(Self::Float),
             TypeKind::Refined { base, .. } => Self::from_type_expr(base),
             TypeKind::Tuple(elems) => {
@@ -670,6 +877,14 @@ impl ClType {
 
     fn is_unsigned(&self) -> bool {
         matches!(self, Self::U8 | Self::U32 | Self::U64)
+    }
+
+    fn contains_array(&self) -> bool {
+        match self {
+            Self::Array(_) => true,
+            Self::Tuple(elems) => elems.iter().any(Self::contains_array),
+            _ => false,
+        }
     }
 
     fn ir_scalar_type(&self, ptr_ty: Type) -> Result<Type, String> {
@@ -738,6 +953,18 @@ impl ClVal {
         }
     }
 
+    fn collect_array_ptrs(&self, ty: &ClType, out: &mut Vec<Value>) {
+        match (ty, self) {
+            (ClType::Array(_), Self::Scalar(v)) => out.push(*v),
+            (ClType::Tuple(ts), Self::Tuple(vs)) => {
+                for (t, v) in ts.iter().zip(vs.iter()) {
+                    v.collect_array_ptrs(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn unflatten(ty: &ClType, flat: &[Value], cursor: &mut usize) -> Result<Self, String> {
         match ty {
             ClType::Unit => Ok(Self::Unit),
@@ -780,6 +1007,14 @@ struct FnSigInfo {
     uses_sret: bool,
 }
 
+#[derive(Debug, Clone)]
+struct LoopFrame {
+    continue_blk: ClBlock,
+    break_blk: ClBlock,
+    scope_mark: Option<Value>,
+    outer_array_slots: Vec<(ClType, VarSlot)>,
+}
+
 struct RuntimeImports {
     call_conv: CallConv,
     ptr_ty: Type,
@@ -817,6 +1052,53 @@ impl RuntimeImports {
             .map_err(|e| format!("declare runtime import `{name}` failed: {e}"))?;
         self.cache.insert(name, id);
         Ok(id)
+    }
+
+    fn scope_mark(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_scope_mark", &[], &[types::I64])
+    }
+
+    fn scope_release(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_scope_release", &[types::I64], &[])
+    }
+
+    fn scope_release_keep1(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_scope_release_keep1",
+            &[types::I64, self.ptr_ty],
+            &[],
+        )
+    }
+
+    fn scope_release_keep_many(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_scope_release_keep_many",
+            &[types::I64, self.ptr_ty, types::I64],
+            &[],
+        )
+    }
+
+    fn finish_main(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_finish_main", &[types::I8], &[])
+    }
+
+    fn bounds_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_bounds_panic",
+            &[types::I64, types::I64],
+            &[],
+        )
+    }
+
+    fn div_zero_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_div_zero_panic", &[], &[])
+    }
+
+    fn div_overflow_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_div_overflow_panic", &[], &[])
     }
 
     fn array_alloc(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
@@ -906,6 +1188,224 @@ impl RuntimeImports {
 }
 
 // ============================================================================
+// Allocation Analysis (Zero Scope-Mark Overhead for Non-Allocating Functions)
+// ============================================================================
+
+fn compute_allocating_fns(
+    fns: &[FnDecl],
+    fn_sigs: &BTreeMap<String, FnSigInfo>,
+) -> BTreeSet<String> {
+    let mut allocs = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for f in fns {
+            if allocs.contains(&f.name) {
+                continue;
+            }
+            if block_may_alloc(&f.body, &allocs, fn_sigs) {
+                allocs.insert(f.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    allocs
+}
+
+fn block_may_alloc(
+    block: &Block,
+    alloc_fns: &BTreeSet<String>,
+    fn_sigs: &BTreeMap<String, FnSigInfo>,
+) -> bool {
+    for stmt in &block.stmts {
+        if stmt_may_alloc(stmt, alloc_fns, fn_sigs) {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(|e| expr_may_alloc(e, alloc_fns, fn_sigs))
+}
+
+fn stmt_may_alloc(
+    stmt: &Stmt,
+    alloc_fns: &BTreeSet<String>,
+    fn_sigs: &BTreeMap<String, FnSigInfo>,
+) -> bool {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Return { value, .. } => expr_may_alloc(value, alloc_fns, fn_sigs),
+        Stmt::IndexAssign { index, value, .. } => {
+            expr_may_alloc(index, alloc_fns, fn_sigs) || expr_may_alloc(value, alloc_fns, fn_sigs)
+        }
+        Stmt::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_may_alloc(cond, alloc_fns, fn_sigs)
+                || block_may_alloc(then_block, alloc_fns, fn_sigs)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|eb| block_may_alloc(eb, alloc_fns, fn_sigs))
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_may_alloc(cond, alloc_fns, fn_sigs) || block_may_alloc(body, alloc_fns, fn_sigs)
+        }
+        Stmt::For {
+            start, end, body, ..
+        } => {
+            expr_may_alloc(start, alloc_fns, fn_sigs)
+                || expr_may_alloc(end, alloc_fns, fn_sigs)
+                || block_may_alloc(body, alloc_fns, fn_sigs)
+        }
+        Stmt::Loop { body, .. } | Stmt::Defer { body, .. } => {
+            block_may_alloc(body, alloc_fns, fn_sigs)
+        }
+        Stmt::Expr { expr, .. } => expr_may_alloc(expr, alloc_fns, fn_sigs),
+        _ => false,
+    }
+}
+
+fn expr_may_alloc(
+    expr: &Expr,
+    alloc_fns: &BTreeSet<String>,
+    fn_sigs: &BTreeMap<String, FnSigInfo>,
+) -> bool {
+    match expr {
+        Expr::ArrayLit(..) => true,
+        Expr::Call { callee, args, .. } => {
+            if matches!(callee.as_str(), "Array::fill" | "Array::clone") {
+                return true;
+            }
+            if alloc_fns.contains(callee)
+                || fn_sigs
+                    .get(callee)
+                    .is_some_and(|s| s.ret_ty.contains_array())
+            {
+                return true;
+            }
+            args.iter().any(|a| expr_may_alloc(a, alloc_fns, fn_sigs))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_may_alloc(receiver, alloc_fns, fn_sigs)
+                || args.iter().any(|a| expr_may_alloc(a, alloc_fns, fn_sigs))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_may_alloc(lhs, alloc_fns, fn_sigs) || expr_may_alloc(rhs, alloc_fns, fn_sigs)
+        }
+        Expr::Unary { operand, .. } => expr_may_alloc(operand, alloc_fns, fn_sigs),
+        Expr::Field { base, .. } => expr_may_alloc(base, alloc_fns, fn_sigs),
+        Expr::Index { base, index, .. } => {
+            expr_may_alloc(base, alloc_fns, fn_sigs) || expr_may_alloc(index, alloc_fns, fn_sigs)
+        }
+        Expr::Tuple(elems, _) => elems.iter().any(|e| expr_may_alloc(e, alloc_fns, fn_sigs)),
+        Expr::Region { body, .. } | Expr::Block(body) => block_may_alloc(body, alloc_fns, fn_sigs),
+        _ => false,
+    }
+}
+
+/// Recursively checks whether `block` (including any nested `Expr::Block`, `Expr::Region`,
+/// `Stmt::Let`, `Stmt::Expr`, `tail_expr`, etc.) assigns to any variable in `outer_array_vars`.
+fn block_assigns_any(block: &Block, outer_array_vars: &BTreeSet<String>) -> bool {
+    if outer_array_vars.is_empty() {
+        return false;
+    }
+    for stmt in &block.stmts {
+        if stmt_assigns_any(stmt, outer_array_vars) {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(|e| expr_assigns_any(e, outer_array_vars))
+}
+
+fn stmt_assigns_any(stmt: &Stmt, outer_array_vars: &BTreeSet<String>) -> bool {
+    match stmt {
+        Stmt::Assign { name, value, .. } => {
+            outer_array_vars.contains(name) || expr_assigns_any(value, outer_array_vars)
+        }
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Return { value, .. } => expr_assigns_any(value, outer_array_vars),
+        Stmt::IndexAssign { index, value, .. } => {
+            expr_assigns_any(index, outer_array_vars) || expr_assigns_any(value, outer_array_vars)
+        }
+        Stmt::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_assigns_any(cond, outer_array_vars)
+                || block_assigns_any(then_block, outer_array_vars)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|eb| block_assigns_any(eb, outer_array_vars))
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_assigns_any(cond, outer_array_vars) || block_assigns_any(body, outer_array_vars)
+        }
+        Stmt::For {
+            start, end, body, ..
+        } => {
+            expr_assigns_any(start, outer_array_vars)
+                || expr_assigns_any(end, outer_array_vars)
+                || block_assigns_any(body, outer_array_vars)
+        }
+        Stmt::Loop { body, .. } | Stmt::Defer { body, .. } => {
+            block_assigns_any(body, outer_array_vars)
+        }
+        Stmt::Expr { expr, .. } => expr_assigns_any(expr, outer_array_vars),
+        _ => false,
+    }
+}
+
+fn expr_assigns_any(expr: &Expr, outer_array_vars: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_assigns_any(lhs, outer_array_vars) || expr_assigns_any(rhs, outer_array_vars)
+        }
+        Expr::Unary { operand, .. } => expr_assigns_any(operand, outer_array_vars),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_assigns_any(a, outer_array_vars)),
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_assigns_any(receiver, outer_array_vars)
+                || args.iter().any(|a| expr_assigns_any(a, outer_array_vars))
+        }
+        Expr::Field { base, .. } => expr_assigns_any(base, outer_array_vars),
+        Expr::Index { base, index, .. } => {
+            expr_assigns_any(base, outer_array_vars) || expr_assigns_any(index, outer_array_vars)
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
+            elems.iter().any(|e| expr_assigns_any(e, outer_array_vars))
+        }
+        Expr::Region { body, .. } | Expr::Block(body) | Expr::Provide { body, .. } => {
+            block_assigns_any(body, outer_array_vars)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_assigns_any(scrutinee, outer_array_vars)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_assigns_any(g, outer_array_vars))
+                        || expr_assigns_any(&arm.body, outer_array_vars)
+                })
+        }
+        _ => false,
+    }
+}
+
+// ============================================================================
 // Function Lowering (AST -> Cranelift IR)
 // ============================================================================
 
@@ -914,11 +1414,13 @@ struct FnLowerer<'a, 'b> {
     module: &'a mut ObjectModule,
     runtime: &'a mut RuntimeImports,
     fn_sigs: &'a BTreeMap<String, FnSigInfo>,
+    allocating_fns: &'a BTreeSet<String>,
     ptr_ty: Type,
     ret_ty: ClType,
     sret_ptr: Option<Value>,
+    fn_scope_mark: Option<Value>,
     scopes: Vec<BTreeMap<String, (ClType, VarSlot)>>,
-    loop_stack: Vec<(ClBlock, ClBlock)>,
+    loop_stack: Vec<LoopFrame>,
     terminated: bool,
 }
 
@@ -938,6 +1440,100 @@ impl FnLowerer<'_, '_> {
             }
         }
         None
+    }
+
+    fn current_array_var_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for scope in &self.scopes {
+            for (k, (ty, _)) in scope {
+                if ty.contains_array() {
+                    names.insert(k.clone());
+                }
+            }
+        }
+        names
+    }
+
+    fn current_outer_array_slots(&self) -> Vec<(ClType, VarSlot)> {
+        let mut slots = Vec::new();
+        for scope in &self.scopes {
+            for (ty, slot) in scope.values() {
+                if ty.contains_array() {
+                    slots.push((ty.clone(), slot.clone()));
+                }
+            }
+        }
+        slots
+    }
+
+    fn emit_scope_mark(&mut self) -> Result<Value, String> {
+        let id = self.runtime.scope_mark(self.module)?;
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(fref, &[]);
+        Ok(self.builder.inst_results(call)[0])
+    }
+
+    fn emit_scope_release(&mut self, mark: Value) -> Result<(), String> {
+        let id = self.runtime.scope_release(self.module)?;
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(fref, &[mark]);
+        Ok(())
+    }
+
+    fn emit_scope_release_keep_ptrs(
+        &mut self,
+        mark: Value,
+        keep_ptrs: &[Value],
+    ) -> Result<(), String> {
+        match keep_ptrs.len() {
+            0 => self.emit_scope_release(mark),
+            1 => {
+                let id = self.runtime.scope_release_keep1(self.module)?;
+                let fref = self.module.declare_func_in_func(id, self.builder.func);
+                self.builder.ins().call(fref, &[mark, keep_ptrs[0]]);
+                Ok(())
+            }
+            n => {
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (n as u32) * 8,
+                    3,
+                ));
+                let base = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                for (i, ptr) in keep_ptrs.iter().enumerate() {
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), *ptr, base, (i as i32) * 8);
+                }
+                let count = self.builder.ins().iconst(types::I64, n as i64);
+                let id = self.runtime.scope_release_keep_many(self.module)?;
+                let fref = self.module.declare_func_in_func(id, self.builder.func);
+                self.builder.ins().call(fref, &[mark, base, count]);
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_scope_release_preserving_slots(
+        &mut self,
+        mark: Value,
+        outer_slots: &[(ClType, VarSlot)],
+    ) -> Result<(), String> {
+        let mut keep_ptrs = Vec::new();
+        for (ty, slot) in outer_slots {
+            let val = self.read_slot(slot);
+            val.collect_array_ptrs(ty, &mut keep_ptrs);
+        }
+        self.emit_scope_release_keep_ptrs(mark, &keep_ptrs)
+    }
+
+    fn emit_fn_scope_release_for_return(&mut self, ret_val: &ClVal) -> Result<(), String> {
+        let Some(mark) = self.fn_scope_mark else {
+            return Ok(());
+        };
+        let mut keep_ptrs = Vec::new();
+        ret_val.collect_array_ptrs(&self.ret_ty, &mut keep_ptrs);
+        self.emit_scope_release_keep_ptrs(mark, &keep_ptrs)
     }
 
     fn alloc_slot(&mut self, ty: &ClType) -> Result<VarSlot, String> {
@@ -993,12 +1589,7 @@ impl FnLowerer<'_, '_> {
         }
     }
 
-    fn declare_binding(
-        &mut self,
-        name: &str,
-        ty: ClType,
-        val: &ClVal,
-    ) -> Result<(), String> {
+    fn declare_binding(&mut self, name: &str, ty: ClType, val: &ClVal) -> Result<(), String> {
         if name == "_" {
             return Ok(());
         }
@@ -1010,20 +1601,22 @@ impl FnLowerer<'_, '_> {
         Ok(())
     }
 
-    fn emit_return_val(&mut self, val: &ClVal) {
+    fn emit_return_val(&mut self, val: &ClVal) -> Result<(), String> {
+        self.emit_fn_scope_release_for_return(val)?;
         let mut flat = Vec::new();
         val.flatten_values(&mut flat);
         if let Some(sret) = self.sret_ptr {
             for (i, v) in flat.iter().enumerate() {
                 self.builder
                     .ins()
-                    .store(MemFlagsData::new(), *v, sret, (i as i32) * 8);
+                    .store(MemFlagsData::trusted(), *v, sret, (i as i32) * 8);
             }
             self.builder.ins().return_(&[]);
         } else {
             self.builder.ins().return_(&flat);
         }
         self.terminated = true;
+        Ok(())
     }
 
     fn lower_fn(
@@ -1031,6 +1624,7 @@ impl FnLowerer<'_, '_> {
         f: &FnDecl,
         param_tys: &[ClType],
         uses_sret: bool,
+        needs_scope_mark: bool,
     ) -> Result<(), String> {
         let entry_block = self.builder.create_block();
         self.builder
@@ -1038,6 +1632,10 @@ impl FnLowerer<'_, '_> {
         self.builder.switch_to_block(entry_block);
         self.builder.seal_block(entry_block);
         self.terminated = false;
+
+        if needs_scope_mark {
+            self.fn_scope_mark = Some(self.emit_scope_mark()?);
+        }
 
         self.push_scope();
 
@@ -1057,14 +1655,13 @@ impl FnLowerer<'_, '_> {
         if !self.terminated {
             if let Some((t_ty, t_val)) = tail {
                 let coerced = self.coerce_val(t_val, &t_ty, &self.ret_ty.clone())?;
-                self.emit_return_val(&coerced);
+                self.emit_return_val(&coerced)?;
             } else if self.ret_ty == ClType::Unit {
-                self.builder.ins().return_(&[]);
-                self.terminated = true;
+                self.emit_return_val(&ClVal::Unit)?;
             } else {
                 // Fallback default return on unreachable fallthrough after `while true`.
                 let zero_val = self.emit_default_val(&self.ret_ty.clone())?;
-                self.emit_return_val(&zero_val);
+                self.emit_return_val(&zero_val)?;
             }
         }
 
@@ -1098,23 +1695,153 @@ impl FnLowerer<'_, '_> {
         expected_tail_ty: Option<&ClType>,
     ) -> Result<Option<(ClType, ClVal)>, String> {
         self.push_scope();
-        for stmt in &block.stmts {
+        let tail_is_stmt = block.tail_expr.is_none()
+            && block.stmts.last().is_some_and(|s| {
+                matches!(
+                    s,
+                    Stmt::If {
+                        else_block: Some(_),
+                        ..
+                    } | Stmt::Defer { .. }
+                )
+            });
+
+        let prefix_len = if tail_is_stmt {
+            block.stmts.len().saturating_sub(1)
+        } else {
+            block.stmts.len()
+        };
+
+        for stmt in &block.stmts[..prefix_len] {
             if self.terminated {
                 break;
             }
             self.lower_stmt(stmt)?;
         }
+
         let result = if !self.terminated {
             if let Some(tail) = &block.tail_expr {
                 Some(self.lower_expr(tail, expected_tail_ty)?)
+            } else if tail_is_stmt {
+                match block.stmts.last() {
+                    Some(Stmt::If {
+                        cond,
+                        then_block,
+                        else_block: Some(eb),
+                        ..
+                    }) => self.lower_if_value(cond, then_block, eb, expected_tail_ty)?,
+                    Some(Stmt::Defer { body, .. }) => self.lower_block(body, expected_tail_ty)?,
+                    _ => None,
+                }
             } else {
                 None
             }
         } else {
             None
         };
+
         self.pop_scope();
         Ok(result)
+    }
+
+    /// Lowers a value-producing `if cond { then_block } else { else_block }` by merging
+    /// branch values through Cranelift block parameters on `merge_cl`.
+    fn lower_if_value(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_block: &Block,
+        expected_ty: Option<&ClType>,
+    ) -> Result<Option<(ClType, ClVal)>, String> {
+        let (cond_ty, cond_val) = self.lower_expr(cond, Some(&ClType::Bool))?;
+        let cond_i8 = self.coerce_to_bool(cond_val.as_scalar()?, &cond_ty)?;
+
+        let then_cl = self.builder.create_block();
+        let else_cl = self.builder.create_block();
+        let merge_cl = self.builder.create_block();
+
+        self.builder
+            .ins()
+            .brif(cond_i8, then_cl, &[], else_cl, &[]);
+        self.builder.seal_block(then_cl);
+        self.builder.seal_block(else_cl);
+
+        let mut merged_ty: Option<ClType> = expected_ty.cloned();
+        let mut params_added = false;
+
+        if let Some(ref ty) = merged_ty {
+            let mut flat_tys = Vec::new();
+            ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+            for ir_ty in flat_tys {
+                self.builder.append_block_param(merge_cl, ir_ty);
+            }
+            params_added = true;
+        }
+
+        // Lower `then` branch.
+        self.builder.switch_to_block(then_cl);
+        self.terminated = false;
+        let then_opt = self.lower_block(then_block, merged_ty.as_ref())?;
+        let then_falls = !self.terminated;
+        if then_falls {
+            let (t_ty, t_val) = then_opt.unwrap_or((ClType::Unit, ClVal::Unit));
+            if merged_ty.is_none() {
+                merged_ty = Some(t_ty.clone());
+            }
+            let target_ty = merged_ty.clone().unwrap_or(ClType::Unit);
+            if !params_added {
+                let mut flat_tys = Vec::new();
+                target_ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+                for ir_ty in flat_tys {
+                    self.builder.append_block_param(merge_cl, ir_ty);
+                }
+                params_added = true;
+            }
+            let coerced = self.coerce_val(t_val, &t_ty, &target_ty)?;
+            let mut flat = Vec::new();
+            coerced.flatten_values(&mut flat);
+            let args: Vec<BlockArg> = flat.into_iter().map(BlockArg::Value).collect();
+            self.builder.ins().jump(merge_cl, &args);
+        }
+
+        // Lower `else` branch.
+        self.builder.switch_to_block(else_cl);
+        self.terminated = false;
+        let else_opt = self.lower_block(else_block, merged_ty.as_ref())?;
+        let else_falls = !self.terminated;
+        if else_falls {
+            let (e_ty, e_val) = else_opt.unwrap_or((ClType::Unit, ClVal::Unit));
+            if merged_ty.is_none() {
+                merged_ty = Some(e_ty.clone());
+            }
+            let target_ty = merged_ty.clone().unwrap_or(ClType::Unit);
+            if !params_added {
+                let mut flat_tys = Vec::new();
+                target_ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+                for ir_ty in flat_tys {
+                    self.builder.append_block_param(merge_cl, ir_ty);
+                }
+            }
+            let coerced = self.coerce_val(e_val, &e_ty, &target_ty)?;
+            let mut flat = Vec::new();
+            coerced.flatten_values(&mut flat);
+            let args: Vec<BlockArg> = flat.into_iter().map(BlockArg::Value).collect();
+            self.builder.ins().jump(merge_cl, &args);
+        }
+
+        self.builder.seal_block(merge_cl);
+        if then_falls || else_falls {
+            self.builder.switch_to_block(merge_cl);
+            self.terminated = false;
+            let res_ty = merged_ty.unwrap_or(ClType::Unit);
+            let params: Vec<Value> = self.builder.block_params(merge_cl).to_vec();
+            let mut cursor = 0usize;
+            let merged_val = ClVal::unflatten(&res_ty, &params, &mut cursor)?;
+            Ok(Some((res_ty, merged_val)))
+        } else {
+            self.terminated = true;
+            Ok(None)
+        }
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
@@ -1207,8 +1934,7 @@ impl FnLowerer<'_, '_> {
                 let target_ret = self.ret_ty.clone();
                 let (val_ty, val) = self.lower_expr(value, Some(&target_ret))?;
                 let coerced = self.coerce_val(val, &val_ty, &target_ret)?;
-                self.emit_return_val(&coerced);
-                Ok(())
+                self.emit_return_val(&coerced)
             }
             Stmt::If {
                 cond,
@@ -1259,6 +1985,21 @@ impl FnLowerer<'_, '_> {
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
+                let outer_arr_names = self.current_array_var_names();
+                let body_allocs = self.fn_scope_mark.is_some()
+                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
+                {
+                    self.current_outer_array_slots()
+                } else {
+                    Vec::new()
+                };
+                let pre_loop_mark = if body_allocs {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
+
                 let header_cl = self.builder.create_block();
                 let body_cl = self.builder.create_block();
                 let exit_cl = self.builder.create_block();
@@ -1276,11 +2017,19 @@ impl FnLowerer<'_, '_> {
 
                 self.builder.switch_to_block(body_cl);
                 self.terminated = false;
-                self.loop_stack.push((header_cl, exit_cl));
+                self.loop_stack.push(LoopFrame {
+                    continue_blk: header_cl,
+                    break_blk: exit_cl,
+                    scope_mark: pre_loop_mark,
+                    outer_array_slots: outer_array_slots.clone(),
+                });
                 let body_res = self.lower_block(body, None);
                 self.loop_stack.pop();
                 let _ = body_res?;
                 if !self.terminated {
+                    if let Some(m) = pre_loop_mark {
+                        self.emit_scope_release_preserving_slots(m, &outer_array_slots)?;
+                    }
                     self.builder.ins().jump(header_cl, &[]);
                 }
 
@@ -1298,10 +2047,26 @@ impl FnLowerer<'_, '_> {
                 body,
                 ..
             } => {
+                let outer_arr_names = self.current_array_var_names();
+                let body_allocs = self.fn_scope_mark.is_some()
+                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
+                {
+                    self.current_outer_array_slots()
+                } else {
+                    Vec::new()
+                };
+
                 let (start_ty, start_val) = self.lower_expr(start, Some(&ClType::Int))?;
                 let start_i64 = self.coerce_int(start_val.as_scalar()?, &start_ty, &ClType::Int)?;
                 let (end_ty, end_val) = self.lower_expr(end, Some(&ClType::Int))?;
                 let end_i64 = self.coerce_int(end_val.as_scalar()?, &end_ty, &ClType::Int)?;
+
+                let pre_loop_mark = if body_allocs {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
 
                 let iter_var = self.builder.declare_var(types::I64);
                 self.builder.def_var(iter_var, start_i64);
@@ -1333,13 +2098,21 @@ impl FnLowerer<'_, '_> {
                 {
                     scope.insert(var.clone(), (ClType::Int, VarSlot::Scalar(iter_var)));
                 }
-                self.loop_stack.push((step_cl, exit_cl));
+                self.loop_stack.push(LoopFrame {
+                    continue_blk: step_cl,
+                    break_blk: exit_cl,
+                    scope_mark: pre_loop_mark,
+                    outer_array_slots: outer_array_slots.clone(),
+                });
                 let body_res = self.lower_block(body, None);
                 self.loop_stack.pop();
                 self.pop_scope();
                 let _ = body_res?;
 
                 if !self.terminated {
+                    if let Some(m) = pre_loop_mark {
+                        self.emit_scope_release_preserving_slots(m, &outer_array_slots)?;
+                    }
                     self.builder.ins().jump(step_cl, &[]);
                 }
                 self.builder.seal_block(step_cl);
@@ -1357,17 +2130,40 @@ impl FnLowerer<'_, '_> {
                 Ok(())
             }
             Stmt::Loop { body, .. } => {
+                let outer_arr_names = self.current_array_var_names();
+                let body_allocs = self.fn_scope_mark.is_some()
+                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
+                {
+                    self.current_outer_array_slots()
+                } else {
+                    Vec::new()
+                };
+                let pre_loop_mark = if body_allocs {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
+
                 let header_cl = self.builder.create_block();
                 let exit_cl = self.builder.create_block();
                 self.builder.ins().jump(header_cl, &[]);
 
                 self.builder.switch_to_block(header_cl);
                 self.terminated = false;
-                self.loop_stack.push((header_cl, exit_cl));
+                self.loop_stack.push(LoopFrame {
+                    continue_blk: header_cl,
+                    break_blk: exit_cl,
+                    scope_mark: pre_loop_mark,
+                    outer_array_slots: outer_array_slots.clone(),
+                });
                 let body_res = self.lower_block(body, None);
                 self.loop_stack.pop();
                 let _ = body_res?;
                 if !self.terminated {
+                    if let Some(m) = pre_loop_mark {
+                        self.emit_scope_release_preserving_slots(m, &outer_array_slots)?;
+                    }
                     self.builder.ins().jump(header_cl, &[]);
                 }
 
@@ -1378,26 +2174,30 @@ impl FnLowerer<'_, '_> {
                 Ok(())
             }
             Stmt::Break { .. } => {
-                let Some(&(_, break_blk)) = self.loop_stack.last() else {
+                let Some(frame) = self.loop_stack.last().cloned() else {
                     return Err("`break` outside loop in Cranelift backend".to_string());
                 };
-                self.builder.ins().jump(break_blk, &[]);
+                if let Some(m) = frame.scope_mark {
+                    self.emit_scope_release_preserving_slots(m, &frame.outer_array_slots)?;
+                }
+                self.builder.ins().jump(frame.break_blk, &[]);
                 self.terminated = true;
                 Ok(())
             }
             Stmt::Continue { .. } => {
-                let Some(&(cont_blk, _)) = self.loop_stack.last() else {
+                let Some(frame) = self.loop_stack.last().cloned() else {
                     return Err("`continue` outside loop in Cranelift backend".to_string());
                 };
-                self.builder.ins().jump(cont_blk, &[]);
+                if let Some(m) = frame.scope_mark {
+                    self.emit_scope_release_preserving_slots(m, &frame.outer_array_slots)?;
+                }
+                self.builder.ins().jump(frame.continue_blk, &[]);
                 self.terminated = true;
                 Ok(())
             }
-            Stmt::Defer { body, cleanup, .. } => {
+            Stmt::Defer { body, .. } => {
+                // Core-QME `defer` (ADR-019) is abort-only: cleanup NEVER executes on normal exit.
                 let _ = self.lower_block(body, None)?;
-                if !self.terminated {
-                    let _ = self.lower_expr(cleanup, None)?;
-                }
                 Ok(())
             }
             Stmt::Expr { expr, .. } => {
@@ -1430,6 +2230,7 @@ impl FnLowerer<'_, '_> {
                     _ => ClType::Int,
                 };
                 let ir_ty = target_ty.ir_scalar_type(self.ptr_ty)?;
+                // Truncating bit-preserving cast supports full U64 range up to `u64::MAX`.
                 let v = self.builder.ins().iconst(ir_ty, *n as i64);
                 Ok((target_ty, ClVal::Scalar(v)))
             }
@@ -1462,7 +2263,10 @@ impl FnLowerer<'_, '_> {
                     }
                     UnOp::Not => {
                         if ty == ClType::Bool {
-                            Ok((ClType::Bool, ClVal::Scalar(self.builder.ins().bxor_imm_s(s, 1))))
+                            Ok((
+                                ClType::Bool,
+                                ClVal::Scalar(self.builder.ins().bxor_imm_s(s, 1)),
+                            ))
                         } else if ty.is_int_like() {
                             Ok((ty, ClVal::Scalar(self.builder.ins().bnot(s))))
                         } else {
@@ -1560,9 +2364,12 @@ impl FnLowerer<'_, '_> {
                 let arr_ptr = self.builder.inst_results(call)[0];
                 for (i, val) in lowered.into_iter().enumerate() {
                     let idx_v = self.builder.ins().iconst(types::I64, i as i64);
-                    self.emit_array_store(arr_ptr, idx_v, &final_elem_ty, val)?;
+                    self.emit_array_store_unchecked(arr_ptr, idx_v, &final_elem_ty, val)?;
                 }
-                Ok((ClType::Array(Box::new(final_elem_ty)), ClVal::Scalar(arr_ptr)))
+                Ok((
+                    ClType::Array(Box::new(final_elem_ty)),
+                    ClVal::Scalar(arr_ptr),
+                ))
             }
             Expr::Region { body, .. } | Expr::Block(body) => {
                 match self.lower_block(body, hint)? {
@@ -1657,13 +2464,28 @@ impl FnLowerer<'_, '_> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => None,
             _ => hint.filter(|t| t.is_int_like() || **t == ClType::Float),
         };
-        let (lt, lv) = self.lower_expr(lhs, op_hint)?;
-        let rhs_hint = if lt.is_int_like() || lt == ClType::Float || lt == ClType::Bool {
-            Some(&lt)
+
+        // When `lhs` is a pure integer literal (e.g., `0 < big` where `big: U64`), lower `rhs`
+        // first so the literal inherits `rhs`'s exact integer width & signedness!
+        let (lt, lv, rt, rv) = if matches!(lhs, Expr::Int(..)) && !matches!(rhs, Expr::Int(..)) {
+            let (rt, rv) = self.lower_expr(rhs, op_hint)?;
+            let lhs_hint = if rt.is_int_like() || rt == ClType::Float || rt == ClType::Bool {
+                Some(&rt)
+            } else {
+                op_hint
+            };
+            let (lt, lv) = self.lower_expr(lhs, lhs_hint)?;
+            (lt, lv, rt, rv)
         } else {
-            op_hint
+            let (lt, lv) = self.lower_expr(lhs, op_hint)?;
+            let rhs_hint = if lt.is_int_like() || lt == ClType::Float || lt == ClType::Bool {
+                Some(&lt)
+            } else {
+                op_hint
+            };
+            let (rt, rv) = self.lower_expr(rhs, rhs_hint)?;
+            (lt, lv, rt, rv)
         };
-        let (rt, rv) = self.lower_expr(rhs, rhs_hint)?;
 
         let l_s = lv.as_scalar()?;
         let r_s = rv.as_scalar()?;
@@ -1731,6 +2553,7 @@ impl FnLowerer<'_, '_> {
             BinOp::Sub => Ok((common, ClVal::Scalar(self.builder.ins().isub(li, ri)))),
             BinOp::Mul => Ok((common, ClVal::Scalar(self.builder.ins().imul(li, ri)))),
             BinOp::Div => {
+                self.emit_div_checks(li, ri, &common, unsigned)?;
                 let res = if unsigned {
                     self.builder.ins().udiv(li, ri)
                 } else {
@@ -1739,6 +2562,7 @@ impl FnLowerer<'_, '_> {
                 Ok((common, ClVal::Scalar(res)))
             }
             BinOp::Rem => {
+                self.emit_div_checks(li, ri, &common, unsigned)?;
                 let res = if unsigned {
                     self.builder.ins().urem(li, ri)
                 } else {
@@ -1814,6 +2638,64 @@ impl FnLowerer<'_, '_> {
         }
     }
 
+    fn emit_div_checks(
+        &mut self,
+        dividend: Value,
+        divisor: Value,
+        ty: &ClType,
+        unsigned: bool,
+    ) -> Result<(), String> {
+        let ir_ty = ty.ir_scalar_type(self.ptr_ty)?;
+        let zero = self.builder.ins().iconst(ir_ty, 0);
+        let nonzero = self.builder.ins().icmp(IntCC::NotEqual, divisor, zero);
+        let ok_blk = self.builder.create_block();
+        let zero_blk = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(nonzero, ok_blk, &[], zero_blk, &[]);
+        self.builder.seal_block(zero_blk);
+        self.builder.seal_block(ok_blk);
+
+        self.builder.switch_to_block(zero_blk);
+        let panic_id = self.runtime.div_zero_panic(self.module)?;
+        let panic_ref = self.module.declare_func_in_func(panic_id, self.builder.func);
+        self.builder.ins().call(panic_ref, &[]);
+        self.builder.ins().trap(TrapCode::INTEGER_DIVISION_BY_ZERO);
+
+        self.builder.switch_to_block(ok_blk);
+        self.terminated = false;
+
+        if !unsigned {
+            let min_const = match ir_ty {
+                types::I8 => i64::from(i8::MIN),
+                types::I32 => i64::from(i32::MIN),
+                _ => i64::MIN,
+            };
+            let min_val = self.builder.ins().iconst(ir_ty, min_const);
+            let neg_one = self.builder.ins().iconst(ir_ty, -1);
+            let is_min = self.builder.ins().icmp(IntCC::Equal, dividend, min_val);
+            let is_neg1 = self.builder.ins().icmp(IntCC::Equal, divisor, neg_one);
+            let is_ovf = self.builder.ins().band(is_min, is_neg1);
+            let ovf_blk = self.builder.create_block();
+            let safe_blk = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_ovf, ovf_blk, &[], safe_blk, &[]);
+            self.builder.seal_block(ovf_blk);
+            self.builder.seal_block(safe_blk);
+
+            self.builder.switch_to_block(ovf_blk);
+            let ovf_id = self.runtime.div_overflow_panic(self.module)?;
+            let ovf_ref = self.module.declare_func_in_func(ovf_id, self.builder.func);
+            self.builder.ins().call(ovf_ref, &[]);
+            self.builder.ins().trap(TrapCode::INTEGER_OVERFLOW);
+
+            self.builder.switch_to_block(safe_blk);
+            self.terminated = false;
+        }
+        Ok(())
+    }
+
     fn lower_call(
         &mut self,
         callee: &str,
@@ -1872,7 +2754,10 @@ impl FnLowerer<'_, '_> {
                 let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
                 let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
                 let ptr = self.builder.inst_results(call)[0];
-                return Ok((ClType::Array(Box::new(target_elem_ty)), ClVal::Scalar(ptr)));
+                return Ok((
+                    ClType::Array(Box::new(target_elem_ty)),
+                    ClVal::Scalar(ptr),
+                ));
             }
             ("Array::len", 1) => {
                 let (arr_ty, arr_val) = self.lower_expr(&args[0], None)?;
@@ -1880,10 +2765,12 @@ impl FnLowerer<'_, '_> {
                     return Err(format!("Array::len expected Array, got `{arr_ty:?}`"));
                 }
                 let ptr = arr_val.as_scalar()?;
-                let len = self
-                    .builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::new(), ptr, 0);
+                let len = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted().with_readonly(),
+                    ptr,
+                    0,
+                );
                 return Ok((ClType::Int, ClVal::Scalar(len)));
             }
             ("Array::clone", 1) => {
@@ -1961,7 +2848,7 @@ impl FnLowerer<'_, '_> {
                 .map(|(i, &ir_ty)| {
                     self.builder
                         .ins()
-                        .load(ir_ty, MemFlagsData::new(), addr, (i as i32) * 8)
+                        .load(ir_ty, MemFlagsData::trusted(), addr, (i as i32) * 8)
                 })
                 .collect()
         } else {
@@ -1982,10 +2869,12 @@ impl FnLowerer<'_, '_> {
         match (&recv_ty, method) {
             (ClType::Array(_), "len") if args.is_empty() => {
                 let ptr = recv_val.as_scalar()?;
-                let len = self
-                    .builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::new(), ptr, 0);
+                let len = self.builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted().with_readonly(),
+                    ptr,
+                    0,
+                );
                 Ok((ClType::Int, ClVal::Scalar(len)))
             }
             (ClType::Array(_), "borrow") => Ok((recv_ty, recv_val)),
@@ -2011,6 +2900,37 @@ impl FnLowerer<'_, '_> {
         }
     }
 
+    fn emit_bounds_check(&mut self, arr_ptr: Value, idx_i64: Value) -> Result<(), String> {
+        let len = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted().with_readonly(),
+            arr_ptr,
+            0,
+        );
+        // Single unsigned comparison verifies `0 <= idx < len` (negative indices wrap >= 2^63).
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_i64, len);
+        let ok_blk = self.builder.create_block();
+        let oob_blk = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(in_bounds, ok_blk, &[], oob_blk, &[]);
+        self.builder.seal_block(oob_blk);
+        self.builder.seal_block(ok_blk);
+
+        self.builder.switch_to_block(oob_blk);
+        let panic_id = self.runtime.bounds_panic(self.module)?;
+        let panic_ref = self.module.declare_func_in_func(panic_id, self.builder.func);
+        self.builder.ins().call(panic_ref, &[idx_i64, len]);
+        self.builder.ins().trap(TrapCode::HEAP_OUT_OF_BOUNDS);
+
+        self.builder.switch_to_block(ok_blk);
+        self.terminated = false;
+        Ok(())
+    }
+
     fn emit_array_elem_addr(
         &mut self,
         arr_ptr: Value,
@@ -2033,9 +2953,10 @@ impl FnLowerer<'_, '_> {
         idx_i64: Value,
         elem_ty: &ClType,
     ) -> Result<Value, String> {
+        self.emit_bounds_check(arr_ptr, idx_i64)?;
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
         let ir_ty = elem_ty.ir_scalar_type(self.ptr_ty)?;
-        Ok(self.builder.ins().load(ir_ty, MemFlagsData::new(), addr, 0))
+        Ok(self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, 0))
     }
 
     fn emit_array_store(
@@ -2045,8 +2966,21 @@ impl FnLowerer<'_, '_> {
         elem_ty: &ClType,
         val: Value,
     ) -> Result<(), String> {
+        self.emit_bounds_check(arr_ptr, idx_i64)?;
+        self.emit_array_store_unchecked(arr_ptr, idx_i64, elem_ty, val)
+    }
+
+    fn emit_array_store_unchecked(
+        &mut self,
+        arr_ptr: Value,
+        idx_i64: Value,
+        elem_ty: &ClType,
+        val: Value,
+    ) -> Result<(), String> {
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
-        self.builder.ins().store(MemFlagsData::new(), val, addr, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::trusted(), val, addr, 0);
         Ok(())
     }
 
@@ -2121,6 +3055,8 @@ impl FnLowerer<'_, '_> {
     }
 }
 
+/// Resolves the common integer operand type, preserving unsignedness when an unsigned type
+/// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal.
 fn common_int_type(a: &ClType, b: &ClType) -> Result<ClType, String> {
     if !a.is_int_like() || !b.is_int_like() {
         return Err(format!("expected integer operands, got `{a:?}` and `{b:?}`"));
@@ -2128,16 +3064,16 @@ fn common_int_type(a: &ClType, b: &ClType) -> Result<ClType, String> {
     if a == b {
         return Ok(a.clone());
     }
-    if matches!(a, ClType::Int) || matches!(b, ClType::Int) {
-        return Ok(ClType::Int);
-    }
     if matches!(a, ClType::U64) || matches!(b, ClType::U64) {
         return Ok(ClType::U64);
     }
     if matches!(a, ClType::U32) || matches!(b, ClType::U32) {
         return Ok(ClType::U32);
     }
-    Ok(ClType::U8)
+    if matches!(a, ClType::U8) || matches!(b, ClType::U8) {
+        return Ok(ClType::U8);
+    }
+    Ok(ClType::Int)
 }
 
 // ============================================================================
@@ -2200,7 +3136,7 @@ fn emit_main_wrapper(
                 .map(|(i, &ir_ty)| {
                     builder
                         .ins()
-                        .load(ir_ty, MemFlagsData::new(), addr, (i as i32) * 8)
+                        .load(ir_ty, MemFlagsData::trusted(), addr, (i as i32) * 8)
                 })
                 .collect()
         } else {
@@ -2223,6 +3159,13 @@ fn emit_main_wrapper(
             let nl_ref = module.declare_func_in_func(nl_id, builder.func);
             builder.ins().call(nl_ref, &[]);
         }
+
+        let returns_arr = builder
+            .ins()
+            .iconst(types::I8, i64::from(entry_info.ret_ty.contains_array()));
+        let finish_id = runtime.finish_main(module)?;
+        let finish_ref = module.declare_func_in_func(finish_id, builder.func);
+        builder.ins().call(finish_ref, &[returns_arr]);
 
         let zero = builder.ins().iconst(types::I32, 0);
         builder.ins().return_(&[zero]);
@@ -2302,7 +3245,9 @@ fn emit_print_value(
         }
         (ClType::Array(_), ClVal::Scalar(ptr)) => {
             // Print array length as fallback when an entry fn returns an Array directly.
-            let len = builder.ins().load(types::I64, MemFlagsData::new(), *ptr, 0);
+            let len = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted().with_readonly(), *ptr, 0);
             let id = runtime.print_i64(module)?;
             let r = module.declare_func_in_func(id, builder.func);
             builder.ins().call(r, &[len]);

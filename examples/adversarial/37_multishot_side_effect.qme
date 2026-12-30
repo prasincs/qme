@@ -1,0 +1,24 @@
+// expect-error: E-CFL-MultishotSideEffect
+// Adversarial 37 (Wave 4 A6): Side Effects Inside `Multishot` Handler Body
+// Prefix-replay semantics would duplicate `print_str` and outer `let mut` mutations exponentially.
+// Statically rejected by `E-CFL-MultishotSideEffect`.
+
+effect Choice : Multishot {
+  op flip() -> Bool
+}
+
+fn pwn_multishot_side_effect() -> Int {
+  let mut outer_hits: Int = 0;
+  provide ch : Cap<Choice> with {
+    op flip() -> Bool {
+      let a: Int = resume(true);
+      let b: Int = resume(false);
+      return a + b;
+    }
+  } in {
+    print_str("DUPLICATED");
+    outer_hits = outer_hits + 1;
+    let x: Bool = perform ch.flip();
+    if x { 1 } else { 0 }
+  }
+}

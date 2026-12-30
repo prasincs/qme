@@ -35,19 +35,24 @@ fn run_pipeline(n: Int, y: Cap<Yield>) -> Int ! Yield {
   return acc;
 }
 
-// Handler A: squares each input and accumulates sum into captured mutable struct `stats`
+// Handler A: squares each input and accumulates `omega` mutable state (`calls`, `sum`),
+// then stores the summary into a `mut unique Counter` via field assignment.
 fn demo_handler_a(n: Int) -> (Int, Int, Int) {
-  let mut stats: unique Counter = Counter { calls: 0, sum: 0 };
+  let mut calls: Int = 0;
+  let mut sum: Int = 0;
   let total: Int = provide y : Cap<Yield> with {
     op emit(x: Int) -> Int {
-      stats.calls = stats.calls + 1;
+      calls = calls + 1;
       let sq: Int = x * x;
-      stats.sum = stats.sum + sq;
+      sum = sum + sq;
       return sq;
     }
   } in {
     run_pipeline(n, y)
   };
+  let mut stats: unique Counter = Counter { calls: 0, sum: 0 };
+  stats.calls = calls;
+  stats.sum = sum;
   return (total, stats.calls, stats.sum);
 }
 

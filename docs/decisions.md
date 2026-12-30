@@ -373,5 +373,28 @@ Status legend:
 - **Backtrack / Migration Path:**
   - `codegen_cranelift.rs` lives cleanly in `qme-harness` alongside `codegen_rust.rs` in `qme-core`, sharing the identical frontend `check -> fold_comptime -> erase_fn_grade0` pipeline.
 
+---
+
+## ADR-026: Milestone M4 Wave 4 & 4.5 — Adversarial Roast #4/#5 Hardening, Zero-Leak/Trap-Safe Cranelift, & Blood-Class Systems Parity
+- **Decision ID & Status:** `ADR-026` — **Accepted (M4 Complete; 10/10 Independent Verification PASS, 251/251 Tests, 73/73 `.qme` Suite, 71/71 Audited Lean Theorems)**
+- **Context & Tradeoff:** Closed every single empirically-verified break uncovered by Round-4 (`A1–A7`, `B1–B5`, `C2–C4`) and Round-5 (`R5-1..R5-6`) adversarial roasts while keeping `#![forbid(unsafe_code)]` intact across all 6 crates and `specs/SHA256SUMS` (`7/7 OK`) untouched:
+  1. **Compiler Soundness & Linearity Hardening (`crates/qme-core/src/lang/checker.rs`, `examples/adversarial/33..37`):**
+     - Pre-invalidated handler-mutated and body-mutated `SmtFactEnv` variables across `Expr::Provide` and `Expr::Match` arms (closing both ex-falso holes `A1` & `R5-3`).
+     - Enforced `Mode::global_shared()` capture rules on `LinearOneShot`/`Multishot` clauses, rejected `unique` captures in `AbortiveOneShot`, tracked single-shot `resume_count` across branches/loops/`match` arms (`A2`, `R5-6`).
+     - Enforced Fire Triangle / `Obs_0` / `! IO` purity on `read_file`, `write_file`, `print_*`, and transitive `impure_io_fns` wrappers (`A3`, `R5-4`), plus `E-CFL-MultishotSideEffect` purity inside `Multishot` handlers (`A6`).
+     - Separated `min_runtime_uses` vs `runtime_uses` across `if`/`match`, forbade outer linear consumption in loops (`E-QTT-LinearLoop`), keyed `loop_scope_stack` by binding `id`, required `mut && unique` + refinement checks on `Stmt::FieldAssign`, and stopped `FieldAssign`/`IndexAssign` from discharging `once`/`1` linear handles (`A4`, `A5`, `R5-5`).
+  2. **Blood-Class App Optimization (`codegen_rust.rs`, `examples/{blood_json_parser,blood_bgrep}.qme`):**
+     - Added in-place `vec_pop` peephole, direct slice `str_byte_at`, `U64::MAX` literal emission, and register cursors — cutting `blood_json_parser.qme` (`1.719x` -> `0.951x–1.073x`) and `blood_bgrep.qme` (`1.283x` -> `0.943x–0.999x`) down to Rust parity with `0 B` Grade-0 erasure (`A7`).
+  3. **Memory-Safe, Zero-Leak, Fast-Compile Cranelift Backend (`crates/qme-harness/src/codegen_cranelift.rs`):**
+     - Fixed tail `Stmt::If` values, unsigned `U64`/`Usize` ops, abort-only `Stmt::Defer`, inline single-branch unsigned bounds checks, `qme_rt_array_alloc` multiplication overflow checks, and signed `MIN / -1` traps (clean exit `101`, zero `SIGSEGV`/`SIGFPE`) (`B1–B4`, `R5-2`).
+     - Added recursive `block_assigns_any` + `pre_loop_mark` live-slot preservation (`0` UAF, `0` leaks, `< 512 KB` peak vs `40 MB` naive on 500-iter array reassignment), `--opt-level none|speed|speed_and_size` (`30.8–56.5 ms` compile+link = `6.3x–10.8x` faster than `rustc -O3`), and `break`/`continue` (`B5`, `R5-1`).
+  4. **Honest Non-DCE Gate 3 & Wasm Verification (`gate3.rs`, `wasm_bench.rs`):**
+     - Kept L0+L1+L2 live past `-C lto=fat` (`+6,659 B` real L1+L2 code in `.wasm`, `27,500 B == 27,500 B`, `0 B` Grade-0 diff), wired `49` real cross-module `// use` edges in Gate 3 Step 2 (`18.65 ms`, `0` spurious), and timed both direct (`1.31 ns`) and cross-function cap-passed (`1.28 ns`) 10M-resume user-defined handlers (`C2–C4`).
+- **Assumptions / Backtrack Triggers:**
+  1. Remaining roadmap limits are explicit and non-soundness: Cranelift currently lowers numeric/array/tuple compute (structs/enums/strings/effects use `--backend rust`), no DWARF emission yet, no `HashMap`/networking/OS threads, and multi-file codegen linking follows `qme-salsa`'s cross-module typechecker.
+- **Backtrack / Migration Path:**
+  - All Wave 4/4.5 checks and backend flags (`--backend cranelift|rust`, `--opt-level`) are strictly additive; Wave 5 can cleanly layer Rust-compatible functional/lazy syntax (`|>`, `|x|` closures, `{ ..s, f: v }`, `lazy`/`force`) atop the same verified frontend.
+
+
 
 

@@ -1,14 +1,12 @@
 // Core-QME M4 Real-World Systems App: Blood-Class JSON Parser & Validator (`blood_json_parser.qme`)
 // Demonstrates:
-// - Real file I/O (`read_file`) and zero-copy byte scanning (`str_len`, `str_byte_at`)
-// - Mutable struct field updates (`p.pos = p.pos + 1;`, `p.objects = ...`)
+// - Real file I/O (`read_file` tracked by `! IO` effect row) and zero-copy byte scanning (`str_len`, `str_byte_at`)
+// - Mutable `unique` struct field updates (`p.objects = ...`, `p.valid = ...`)
 // - Real `break;` and `continue;` loop control
 // - Dynamic `Vec<Int>` container stack (`vec_new`, `vec_push`, `vec_pop`, `vec_len`) for nesting validation
 // - Grade-0 `obs { #probe(...); }` instrumentation (erased to `0 B` native `.text`)
 
 struct JsonParser {
-  pos: Int,
-  len: Int,
   objects: Int,
   arrays: Int,
   strings: Int,
@@ -16,19 +14,10 @@ struct JsonParser {
   valid: Bool,
 }
 
-fn is_ws(b: Int) -> Bool {
-  return b == 32 || b == 9 || b == 10 || b == 13;
-}
-
-fn is_digit(b: Int) -> Bool {
-  return b >= 48 && b <= 57;
-}
-
 fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
   let n: Int = str_len(src);
+  let mut pos: Int = 0;
   let mut p: unique JsonParser = JsonParser {
-    pos: 0,
-    len: n,
     objects: 0,
     arrays: 0,
     strings: 0,
@@ -39,10 +28,10 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
   let mut stack: unique Vec<Int> = vec_new();
   let mut saw_value: Bool = false;
 
-  while p.pos < p.len {
-    let b: Int = str_byte_at(src, p.pos);
-    if is_ws(b) {
-      p.pos = p.pos + 1;
+  while pos >= 0 && pos < n {
+    let b: Int = str_byte_at(src, pos);
+    if b == 32 || b == 9 || b == 10 || b == 13 {
+      pos = pos + 1;
       continue;
     }
 
@@ -51,7 +40,7 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
       p.objects = p.objects + 1;
       stack = vec_push(stack, 1);
       saw_value = true;
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       continue;
     }
 
@@ -67,7 +56,7 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
         p.valid = false;
         break;
       }
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       continue;
     }
 
@@ -76,7 +65,7 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
       p.arrays = p.arrays + 1;
       stack = vec_push(stack, 2);
       saw_value = true;
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       continue;
     }
 
@@ -92,13 +81,13 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
         p.valid = false;
         break;
       }
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       continue;
     }
 
     // ':' (58) or ',' (44)
     if b == 58 || b == 44 {
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       continue;
     }
 
@@ -106,21 +95,21 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
     if b == 34 {
       p.strings = p.strings + 1;
       saw_value = true;
-      p.pos = p.pos + 1;
+      pos = pos + 1;
       let mut closed: Bool = false;
-      while p.pos < p.len {
-        let ch: Int = str_byte_at(src, p.pos);
+      while pos >= 0 && pos < n {
+        let ch: Int = str_byte_at(src, pos);
         // '\\' (92) escape sequence
         if ch == 92 {
-          p.pos = p.pos + 2;
+          pos = pos + 2;
           continue;
         }
         if ch == 34 {
-          p.pos = p.pos + 1;
+          pos = pos + 1;
           closed = true;
           break;
         }
-        p.pos = p.pos + 1;
+        pos = pos + 1;
       }
       if !closed {
         p.valid = false;
@@ -129,24 +118,24 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
       continue;
     }
 
-    // Number: '-' (45) or '0'..'9'
-    if b == 45 || is_digit(b) {
+    // Number: '-' (45) or '0'..'9' (48..57)
+    if b == 45 || (b >= 48 && b <= 57) {
       p.numbers = p.numbers + 1;
       saw_value = true;
       if b == 45 {
-        p.pos = p.pos + 1;
+        pos = pos + 1;
       }
       let mut digits: Int = 0;
-      while p.pos < p.len {
-        let ch: Int = str_byte_at(src, p.pos);
-        if is_digit(ch) {
+      while pos >= 0 && pos < n {
+        let ch: Int = str_byte_at(src, pos);
+        if ch >= 48 && ch <= 57 {
           digits = digits + 1;
-          p.pos = p.pos + 1;
+          pos = pos + 1;
           continue;
         }
         // '.' (46), 'e' (101), 'E' (69), '+' (43), '-' (45)
         if ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {
-          p.pos = p.pos + 1;
+          pos = pos + 1;
           continue;
         }
         break;
@@ -159,23 +148,23 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
     }
 
     // 't' (116) -> "true"
-    if b == 116 && p.pos + 4 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 4), "true") {
+    if b == 116 && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "true") {
       saw_value = true;
-      p.pos = p.pos + 4;
+      pos = pos + 4;
       continue;
     }
 
     // 'f' (102) -> "false"
-    if b == 102 && p.pos + 5 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 5), "false") {
+    if b == 102 && pos + 5 <= n && str_eq(str_slice(src, pos, pos + 5), "false") {
       saw_value = true;
-      p.pos = p.pos + 5;
+      pos = pos + 5;
       continue;
     }
 
     // 'n' (110) -> "null"
-    if b == 110 && p.pos + 4 <= p.len && str_eq(str_slice(src, p.pos, p.pos + 4), "null") {
+    if b == 110 && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "null") {
       saw_value = true;
-      p.pos = p.pos + 4;
+      pos = pos + 4;
       continue;
     }
 
@@ -189,7 +178,7 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
   return (p.objects, p.arrays, p.strings, p.numbers, ok);
 }
 
-fn parse_json_file(path: String) -> (Int, Int, Int, Int, Bool) {
+fn parse_json_file(path: String) -> (Int, Int, Int, Int, Bool) ! IO {
   let content: String = read_file(path);
   return parse_json_str(content);
 }

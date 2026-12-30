@@ -1,0 +1,16 @@
+// expect-error: E-FireTriangle
+// expect-error: E-Obs0-Isolation
+// expect-error: E-Effect-Undeclared
+// Adversarial 35 (Wave 4 A3): `std.io` Fire Triangle, `Obs_0`, and Effect Purity Attack
+// Rejects `read_file`/`write_file` in `spec` predicates (`Prop_0`), `obs` blocks (`Obs_0`),
+// `proof { defeq(...) }`, and pure functions lacking `! IO`.
+
+spec BadSpec {
+  predicate leaks(p: String) := write_file(p, p);
+}
+
+fn pure_reads(p: String) -> String {
+  obs { #probe(write_file(p, p)); }
+  proof { defeq(read_file(p), read_file(p)); }
+  return read_file(p);
+}

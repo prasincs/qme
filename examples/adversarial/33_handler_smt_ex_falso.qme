@@ -1,0 +1,24 @@
+// expect-error: E-SMT-Refuted
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 33 (Wave 4 A1): Handler `SmtFactEnv` Ex Falso Attack
+// A user-defined handler clause mutates captured `x = -10`.
+// `provide` MUST pre-invalidate `x` before checking `body` and at every `perform`,
+// rejecting `proof { assert x == 5; }` and `{ v: Int | v > 0 }`.
+
+effect Step : LinearOneShot {
+  op step() -> ()
+}
+
+fn pwn_smt() -> Int {
+  let mut x: Int = 5;
+  provide h : Cap<Step> with {
+    op step() -> () {
+      x = -10;
+    }
+  } in {
+    let _ = perform h.step();
+    proof { assert x == 5; }
+    let pos: { v: Int | v > 0 } = x;
+    pos
+  }
+}

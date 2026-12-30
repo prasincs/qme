@@ -1,0 +1,25 @@
+// expect-error: E-Mode-Capture
+// expect-error: E-CFL-Violation
+// Adversarial 34 (Wave 4 A2): Handler Clause Linear Capture & Double `resume` in `LinearOneShot`
+// Rejects both capturing a `1 once` binding inside a `Many` handler clause
+// AND calling `resume(...)` more than once in a `LinearOneShot` handler.
+
+effect Yield : LinearOneShot {
+  op emit(x: Int) -> Int
+}
+
+fn pwn_linear() -> Int {
+  let lin: 1 once Int = 42;
+  let r: Int = provide h : Cap<Yield> with {
+    op emit(x: Int) -> Int {
+      let a: Int = resume(x + lin);
+      let b: Int = resume(a + 1);
+      return b;
+    }
+  } in {
+    let u: Int = perform h.emit(1);
+    let v: Int = perform h.emit(2);
+    u + v
+  };
+  return r + lin;
+}

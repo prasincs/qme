@@ -478,9 +478,10 @@ pub fn run_gate3_inner(repo_root: &Path, opts: &Gate3Options) -> Result<GateMetr
     // Step 2: Incremental Compiler & InfoTree Stability (`qme-salsa`)
     let inc_meas = measure_incremental_compiler(&channel_src, config.prototype_loc_scale)?;
     println!(
-        "[Step 2/4] Incremental Salsa  : {} LOC ({} modules) | single-def={:.2}ms | channel-edit={:.2}ms | comment-edit={:.2}ms | spurious_reloads={}",
+        "[Step 2/4] Incremental Salsa  : {} LOC ({} modules, {} cross-mod edges) | root-body-edit={:.2}ms | channel-edit={:.2}ms | comment-edit={:.2}ms | spurious_reloads={}",
         inc_meas.workspace_loc_measured,
         SCALED_MODULES_COUNT + 1,
+        inc_meas.cross_module_edges,
         inc_meas.incremental_check_latency_ms,
         inc_meas.channel_edit_latency_ms,
         inc_meas.comment_edit_latency_ms,
@@ -490,12 +491,14 @@ pub fn run_gate3_inner(repo_root: &Path, opts: &Gate3Options) -> Result<GateMetr
     // Step 3: Systems Runtime, 1-Shot Handler Resume, & 0 B Grade-0 Binary Overhead
     let sys_meas = measure_systems_runtime(&channel_src, &sieve_src, &effect_bench_src)?;
     println!(
-        "[Step 3/4] Systems & Grade-0  : {} -> qme={:.2}ms vs rust={:.2}ms (ratio={:.3}x) | 1-shot={:.2}ns/resume | grade0_overhead={}B (sha256_equal={}, erased={})",
+        "[Step 3/4] Systems & Grade-0  : {} -> qme={:.2}ms vs rust={:.2}ms (ratio={:.3}x) | 1-shot={:.2}ns/resume (direct={:.2}ns, cap-passed={:.2}ns) | grade0_overhead={}B (sha256_equal={}, erased={}, L0+L1+L2 live)",
         sys_meas.runtime_benchmark_name,
         sys_meas.runtime_qme_ms,
         sys_meas.runtime_rust_ms,
         sys_meas.runtime_vs_rust_ratio,
         sys_meas.oneshot_handler_resume_ns,
+        sys_meas.oneshot_direct_resume_ns,
+        sys_meas.oneshot_passed_resume_ns,
         sys_meas.grade0_binary_overhead_bytes,
         sys_meas.grade0_sha256_equal,
         sys_meas.grade0_erased_stmts
@@ -683,6 +686,7 @@ pub fn run_gate3_inner(repo_root: &Path, opts: &Gate3Options) -> Result<GateMetr
 
 struct IncrementalMeasurements {
     workspace_loc_measured: usize,
+    cross_module_edges: usize,
     incremental_check_latency_ms: f64,
     channel_edit_latency_ms: f64,
     comment_edit_latency_ms: f64,
@@ -694,22 +698,40 @@ fn generate_scaled_module(
     fns_per_module: usize,
     tweak_fn: Option<(usize, i64)>,
 ) -> String {
-    let mut out = String::with_capacity(fns_per_module * 260);
+    let mut out = String::with_capacity(fns_per_module * 280);
+    if mod_idx > 0 {
+        let prev_idx = mod_idx - 1;
+        let _ = writeln!(out, "// use pkg_{prev_idx:02}.qme");
+    }
     for f in 0..fns_per_module {
         let salt: i64 = match tweak_fn {
             Some((target, v)) if target == f => v,
             _ => ((mod_idx * 31 + f * 17) % 97 + 1) as i64,
         };
-        let _ = writeln!(out, "fn m{mod_idx:02}_f{f:04}(x: Int, y: Int) -> Int {{");
-        let _ = writeln!(out, "  let mut acc: Int = x + {salt};");
-        let _ = writeln!(out, "  let mut buf: unique Array<Int, 4> = Array::fill(4, y);");
-        let _ = writeln!(out, "  for i in 0..4 {{");
-        let _ = writeln!(out, "    buf = buf.set_inplace(i, buf[i] + acc);");
-        let _ = writeln!(out, "    acc = acc + i;");
-        let _ = writeln!(out, "  }}");
-        let _ = writeln!(out, "  obs {{ #probe(acc, buf); }}");
-        let _ = writeln!(out, "  return acc + buf[0];");
-        let _ = writeln!(out, "}}");
+        if f == 0 && mod_idx > 0 {
+            let prev_idx = mod_idx - 1;
+            // 1 `// use` line + 9 lines here = 10 LOC for `f == 0`, wiring a live cross-module call.
+            let _ = writeln!(out, "fn m{mod_idx:02}_f{f:04}(x: Int, y: Int) -> Int {{");
+            let _ = writeln!(out, "  let mut acc: Int = m{prev_idx:02}_f0000(x, y) + {salt};");
+            let _ = writeln!(out, "  let mut buf: unique Array<Int, 4> = Array::fill(4, y);");
+            let _ = writeln!(out, "  for i in 0..4 {{");
+            let _ = writeln!(out, "    buf = buf.set_inplace(i, buf[i] + acc);");
+            let _ = writeln!(out, "  }}");
+            let _ = writeln!(out, "  obs {{ #probe(acc, buf); }}");
+            let _ = writeln!(out, "  return acc + buf[0];");
+            let _ = writeln!(out, "}}");
+        } else {
+            let _ = writeln!(out, "fn m{mod_idx:02}_f{f:04}(x: Int, y: Int) -> Int {{");
+            let _ = writeln!(out, "  let mut acc: Int = x + {salt};");
+            let _ = writeln!(out, "  let mut buf: unique Array<Int, 4> = Array::fill(4, y);");
+            let _ = writeln!(out, "  for i in 0..4 {{");
+            let _ = writeln!(out, "    buf = buf.set_inplace(i, buf[i] + acc);");
+            let _ = writeln!(out, "    acc = acc + i;");
+            let _ = writeln!(out, "  }}");
+            let _ = writeln!(out, "  obs {{ #probe(acc, buf); }}");
+            let _ = writeln!(out, "  return acc + buf[0];");
+            let _ = writeln!(out, "}}");
+        }
     }
     out
 }
@@ -756,9 +778,9 @@ fn measure_incremental_compiler(
     prototype_loc_scale: u64,
 ) -> Result<IncrementalMeasurements, String> {
     // In release mode, construct the full `prototype_loc_scale` (100,000 LOC = 50 x 200 x 10 LOC)
-    // plus `examples/async_channel_l3.qme`. In debug tests, use a fast 50-module scaled workspace
-    // (3,000 LOC + channel) so `cargo test -p qme-harness` stays brisk while exercising the exact
-    // same `QmeSalsaDb` query graph and early-cutoff invariants.
+    // with 49 real cross-module `// use pkg_XX.qme` import edges (`pkg_00.qme -> ... -> pkg_49.qme`)
+    // plus `examples/async_channel_l3.qme`. In debug tests, use a fast 50-module chained workspace
+    // (3,000 LOC + channel) exercising the exact same 2-tier `ModuleInterface` early-cutoff graph.
     let fns_per_module: usize = if cfg!(debug_assertions) {
         6
     } else {
@@ -783,26 +805,52 @@ fn measure_incremental_compiler(
         db.set_module_source(&modules[i + 1], src);
     }
 
+    // Verify all 49 real cross-module import edges are registered in `QmeSalsaDb`.
+    let cross_module_edges: usize = modules[1..]
+        .iter()
+        .map(|m| db.module_imports(m).len())
+        .sum();
+    if cross_module_edges != SCALED_MODULES_COUNT - 1 {
+        return Err(format!(
+            "expected {} cross-module import edges in Step 2 chain, found {cross_module_edges}",
+            SCALED_MODULES_COUNT - 1
+        ));
+    }
+    if db.module_importers("pkg_00.qme") != vec!["pkg_01.qme".to_string()] {
+        return Err("expected `pkg_01.qme` to import root module `pkg_00.qme`".to_string());
+    }
+
     // Cold full check + InfoTree materialization across all 51 modules.
     let _ = check_all_salsa_modules(&db, &modules)?;
 
     let mut spurious_widget_reloads = 0u64;
 
-    // 1. Warm single-definition leaf edit across the 50-module scaled workspace (`pkg_49.qme`).
-    let mut leaf_samples = Vec::with_capacity(trials);
+    // 1. Warm upstream root body-only edit on `pkg_00.qme::m00_f0000` (transitively imported by all
+    //    49 downstream packages `pkg_01.qme..pkg_49.qme`): 2-tier `ModuleInterface` SHA-256 early
+    //    cutoff MUST prevent any downstream cascade (exact 1 def recomputed, 0 spurious reloads!).
+    let root_iface_before = db
+        .module_interface_hash("pkg_00.qme")
+        .ok_or_else(|| "missing ModuleInterface hash for `pkg_00.qme`".to_string())?;
+    let mut root_edit_samples = Vec::with_capacity(trials);
     for t in 0..trials {
         let before_chk = total_check_recomputes(&db, &modules);
         let before_it = total_infotree_recomputes(&db, &modules);
-        let edited = generate_scaled_module(
-            SCALED_MODULES_COUNT - 1,
-            fns_per_module,
-            Some((fns_per_module - 1, 700 + t as i64)),
-        );
+        let edited = generate_scaled_module(0, fns_per_module, Some((0, 700 + t as i64)));
 
         let start = Instant::now();
-        db.set_module_source(&modules[SCALED_MODULES_COUNT], edited);
+        db.set_module_source(&modules[1], edited);
         let _ = check_all_salsa_modules(&db, &modules)?;
-        leaf_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        root_edit_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+
+        let root_iface_after = db
+            .module_interface_hash("pkg_00.qme")
+            .ok_or_else(|| "missing ModuleInterface hash for `pkg_00.qme` after edit".to_string())?;
+        if root_iface_after != root_iface_before {
+            return Err(
+                "body-only edit to `pkg_00.qme::m00_f0000` unexpectedly changed ModuleInterface hash"
+                    .to_string(),
+            );
+        }
 
         let d_chk = total_check_recomputes(&db, &modules).saturating_sub(before_chk);
         let d_it = total_infotree_recomputes(&db, &modules).saturating_sub(before_it);
@@ -863,7 +911,7 @@ fn measure_incremental_compiler(
         spurious_widget_reloads += total_check_recomputes(&db, &modules).saturating_sub(before_chk);
         spurious_widget_reloads += total_infotree_recomputes(&db, &modules).saturating_sub(before_it);
 
-        // Comment + line shift on `pkg_25.qme`
+        // Comment + line shift on mid-chain `pkg_25.qme` (preserving its `// use pkg_24.qme` edge!)
         let before_chk2 = total_check_recomputes(&db, &modules);
         let before_it2 = total_infotree_recomputes(&db, &modules);
         let commented_pkg = format!("// Gate 3 comment-only edit {t}\n\n{base_mid}");
@@ -877,13 +925,14 @@ fn measure_incremental_compiler(
             total_infotree_recomputes(&db, &modules).saturating_sub(before_it2);
     }
 
-    let leaf_ms = median_f64(leaf_samples);
+    let root_edit_ms = median_f64(root_edit_samples);
     let channel_edit_ms = median_f64(channel_edit_samples);
     let comment_edit_ms = median_f64(comment_samples);
-    let incremental_check_latency_ms = leaf_ms.max(channel_edit_ms);
+    let incremental_check_latency_ms = root_edit_ms.max(channel_edit_ms);
 
     Ok(IncrementalMeasurements {
         workspace_loc_measured,
+        cross_module_edges,
         incremental_check_latency_ms,
         channel_edit_latency_ms: channel_edit_ms,
         comment_edit_latency_ms: comment_edit_ms,
@@ -901,6 +950,8 @@ struct SystemsMeasurements {
     runtime_rust_ms: f64,
     runtime_vs_rust_ratio: f64,
     oneshot_handler_resume_ns: f64,
+    oneshot_direct_resume_ns: f64,
+    oneshot_passed_resume_ns: f64,
     grade0_binary_overhead_bytes: u64,
     grade0_sha256_equal: bool,
     grade0_erased_stmts: usize,
@@ -1036,6 +1087,7 @@ fn measure_systems_runtime_in_dir(
     }
 
     let channel_main = r#"
+// L0: ring buffer batch + demo
 let demo = demo_async_channel_l3();
 assert_eq!(demo, (true, true, true));
 let (sent_sum, recv_sum, all_ok) = channel_l0_run_batch(
@@ -1043,7 +1095,48 @@ let (sent_sum, recv_sum, all_ok) = channel_l0_run_batch(
     std::hint::black_box(100_000_i64),
 );
 assert!(all_ok && sent_sum == recv_sum);
-println!("{:?}|{}", demo, sent_sum);
+
+// L1: owned cooperative step (kept live past -O3 LLVM DCE)
+let (ch_l1, sr_l1) = channel_l1_owned_step(
+    std::hint::black_box(channel_l0_new(std::hint::black_box(4_i64))),
+    std::hint::black_box(42_i64),
+);
+assert_eq!(sr_l1, SendResult::Ok);
+assert_eq!(ch_l1.count, 1);
+
+// L2: colorless-async modal session (normal completion + abortive Cancel with LIFO defer)
+__qme_extern_reset_overrides();
+__qme_extern_clear_log();
+let mut c_norm = QmeDefaultHandler_Cancel::default();
+let r_l2_norm = channel_l2_async_session(
+    std::hint::black_box(10_i64),
+    std::hint::black_box(20_i64),
+    std::hint::black_box(channel_l0_new(4_i64)),
+    std::hint::black_box(777_i64),
+    &mut c_norm,
+);
+assert_eq!(r_l2_norm, Ok(true));
+assert_eq!(
+    __qme_extern_take_log(),
+    vec!["park_until_ready", "channel_is_cancelled", "close_tx_handle", "close_rx_handle"]
+);
+
+__qme_extern_set_bool("channel_is_cancelled", true);
+__qme_extern_clear_log();
+let mut c_abort = QmeDefaultHandler_Cancel::default();
+let r_l2_abort = channel_l2_async_session(
+    std::hint::black_box(10_i64),
+    std::hint::black_box(20_i64),
+    std::hint::black_box(channel_l0_new(4_i64)),
+    std::hint::black_box(777_i64),
+    &mut c_abort,
+);
+assert!(r_l2_abort.is_err());
+assert_eq!(
+    __qme_extern_take_log(),
+    vec!["park_until_ready", "channel_is_cancelled", "close_rx_handle", "close_tx_handle"]
+);
+println!("{:?}|{}|l1_ok|l2_ok", demo, sent_sum);
 "#;
 
     let opts = RustCodegenOptions {
@@ -1081,12 +1174,15 @@ println!("{:?}|{}", demo, sent_sum);
     let text_without = read_elf_text_size_bytes(&bin_without)?;
     let grade0_binary_overhead_bytes = text_with.abs_diff(text_without);
 
-    // Execute both compiled channel binaries to verify live native `-O3` parity.
+    // Execute both compiled channel binaries to verify live native `-O3` L0+L1+L2 parity.
     let out_with = run_binary_stdout(&bin_with)?;
     let out_without = run_binary_stdout(&bin_without)?;
-    if out_with != out_without || !out_with.starts_with("(true, true, true)|") {
+    if out_with != out_without
+        || !out_with.starts_with("(true, true, true)|")
+        || !out_with.ends_with("|l1_ok|l2_ok")
+    {
         return Err(format!(
-            "compiled async_channel_l3 parity failure: with=`{out_with}` without=`{out_without}`"
+            "compiled async_channel_l3 L0+L1+L2 parity failure: with=`{out_with}` without=`{out_without}`"
         ));
     }
 
@@ -1184,31 +1280,46 @@ println!("{{}} {{}}", expected_count.unwrap(), median_ns);
     };
 
     // 3c. REAL Compiled `.qme` 1-Shot Lexical `Yield` Handler Resume Latency Benchmark
-    //     (`examples/effect_handler_bench.qme::run_effect_bench(10_000_000)` via
-    //     `emit_rust_binary_source` -> `rustc -C opt-level=3 -C target-cpu=native`).
+    //     Measures BOTH direct lexical `run_effect_bench(10_000_000)` AND cross-function
+    //     `Cap<Yield>` evidence-passing `run_effect_bench_passed(10_000_000)` via
+    //     `emit_rust_binary_source` -> `rustc -C opt-level=3 -C target-cpu=native`,
+    //     reporting the conservative worst-case (max) as `oneshot_handler_resume_ns`.
     const EFFECT_RESUMES: i64 = 10_000_000;
     const EFFECT_INNER_ITERS: usize = 5;
     let effect_main = format!(
         r#"
 let n: i64 = std::hint::black_box({EFFECT_RESUMES}_i64);
-let warm = run_effect_bench(std::hint::black_box(100_000_i64));
-std::hint::black_box(warm);
-let mut samples_ns = Vec::with_capacity({EFFECT_INNER_ITERS});
+let warm_d = run_effect_bench(std::hint::black_box(100_000_i64));
+let warm_p = run_effect_bench_passed(std::hint::black_box(100_000_i64));
+assert_eq!(warm_d, warm_p, "warmup direct vs cap-passed checksum mismatch");
+std::hint::black_box(warm_d);
+
+let mut direct_ns = Vec::with_capacity({EFFECT_INNER_ITERS});
+let mut passed_ns = Vec::with_capacity({EFFECT_INNER_ITERS});
 let mut expected_chk: Option<i64> = None;
 for _ in 0..{EFFECT_INNER_ITERS} {{
     let t0 = std::time::Instant::now();
-    let chk = std::hint::black_box(run_effect_bench(std::hint::black_box(n)));
-    let elapsed_ns = t0.elapsed().as_nanos();
+    let chk_d = std::hint::black_box(run_effect_bench(std::hint::black_box(n)));
+    let dt_d = t0.elapsed().as_nanos();
+
+    let t1 = std::time::Instant::now();
+    let chk_p = std::hint::black_box(run_effect_bench_passed(std::hint::black_box(n)));
+    let dt_p = t1.elapsed().as_nanos();
+
+    assert_eq!(chk_d, chk_p, "direct vs cap-passed 10M checksum mismatch");
     if let Some(exp) = expected_chk {{
-        assert_eq!(chk, exp, "non-deterministic run_effect_bench checksum");
+        assert_eq!(chk_d, exp, "non-deterministic run_effect_bench checksum");
     }} else {{
-        expected_chk = Some(chk);
+        expected_chk = Some(chk_d);
     }}
-    samples_ns.push(elapsed_ns);
+    direct_ns.push(dt_d);
+    passed_ns.push(dt_p);
 }}
-samples_ns.sort_unstable();
-let median_ns = samples_ns[samples_ns.len() / 2];
-println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
+direct_ns.sort_unstable();
+passed_ns.sort_unstable();
+let med_direct = direct_ns[direct_ns.len() / 2];
+let med_passed = passed_ns[passed_ns.len() / 2];
+println!("{{}} {{}} {{}} {{}}", n, med_direct, med_passed, expected_chk.unwrap());
 "#
     );
 
@@ -1224,7 +1335,8 @@ println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
         .map_err(|e| format!("write `{}`: {e}", rs_oneshot.display()))?;
     compile_rustc_o3_native(&rs_oneshot, &bin_oneshot)?;
 
-    let mut oneshot_samples = Vec::with_capacity(3);
+    let mut direct_samples = Vec::with_capacity(3);
+    let mut passed_samples = Vec::with_capacity(3);
     let mut expected_effect_chk: Option<i64> = None;
     for _ in 0..3 {
         let out = run_binary_stdout(&bin_oneshot)?;
@@ -1234,11 +1346,16 @@ println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
             .ok_or_else(|| format!("missing resume count in effect bench output `{out}`"))?
             .parse()
             .map_err(|e| format!("invalid resume count in `{out}`: {e}"))?;
-        let elapsed_ns: u128 = parts
+        let direct_elapsed_ns: u128 = parts
             .next()
-            .ok_or_else(|| format!("missing elapsed ns in effect bench output `{out}`"))?
+            .ok_or_else(|| format!("missing direct elapsed ns in effect bench output `{out}`"))?
             .parse()
-            .map_err(|e| format!("invalid elapsed ns in `{out}`: {e}"))?;
+            .map_err(|e| format!("invalid direct elapsed ns in `{out}`: {e}"))?;
+        let passed_elapsed_ns: u128 = parts
+            .next()
+            .ok_or_else(|| format!("missing passed elapsed ns in effect bench output `{out}`"))?
+            .parse()
+            .map_err(|e| format!("invalid passed elapsed ns in `{out}`: {e}"))?;
         let chk: i64 = parts
             .next()
             .ok_or_else(|| format!("missing checksum in effect bench output `{out}`"))?
@@ -1258,9 +1375,12 @@ println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
         } else {
             expected_effect_chk = Some(chk);
         }
-        oneshot_samples.push((elapsed_ns as f64) / (resumes as f64));
+        direct_samples.push((direct_elapsed_ns as f64) / (resumes as f64));
+        passed_samples.push((passed_elapsed_ns as f64) / (resumes as f64));
     }
-    let oneshot_handler_resume_ns = median_f64(oneshot_samples);
+    let oneshot_direct_resume_ns = median_f64(direct_samples);
+    let oneshot_passed_resume_ns = median_f64(passed_samples);
+    let oneshot_handler_resume_ns = oneshot_direct_resume_ns.max(oneshot_passed_resume_ns);
 
     Ok(SystemsMeasurements {
         runtime_benchmark_name: format!(
@@ -1270,6 +1390,8 @@ println!("{{}} {{}} {{}}", n, median_ns, expected_chk.unwrap());
         runtime_rust_ms,
         runtime_vs_rust_ratio,
         oneshot_handler_resume_ns,
+        oneshot_direct_resume_ns,
+        oneshot_passed_resume_ns,
         grade0_binary_overhead_bytes,
         grade0_sha256_equal,
         grade0_erased_stmts,

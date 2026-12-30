@@ -1,0 +1,38 @@
+// expect-error: E-QTT-LinearLoop
+// expect-error: E-QTT-Linearity
+// expect-error: E-QTT-LinearDrop
+// Adversarial 36 (Wave 4 A4): Loop & `if`-without-`else` Linearity Leaks
+// Rejects:
+// 1. Consuming an outer `1 once` binding inside a `for` loop (`E-QTT-LinearLoop`)
+// 2. Conditional-only consumption in `if flag { use_once(lin); }` without `else` (`E-QTT-Linearity`)
+// 3. Shadowing an outer variable name inside a loop and dropping it via `break` (`E-QTT-LinearDrop`)
+
+fn use_once(x: 1 once Int) -> Int {
+  return x + 1;
+}
+
+fn pwn_outer_loop() -> Int {
+  let lin: 1 once Int = 42;
+  let mut s: Int = 0;
+  for i in 0..5 {
+    s = s + use_once(lin);
+  }
+  return s;
+}
+
+fn pwn_if_no_else(flag: Bool) -> Int {
+  let lin: 1 once Int = 42;
+  if flag {
+    let _u: Int = use_once(lin);
+  }
+  return 0;
+}
+
+fn pwn_shadow_break() -> Int {
+  let tok: Int = 1;
+  for i in 0..3 {
+    let tok: 1 once Int = i;
+    break;
+  }
+  return tok;
+}
