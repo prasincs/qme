@@ -43,8 +43,12 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
 }
 
 fn compile_rust_binary(rs_path: &Path, bin_path: &Path, native_cpu: bool) {
+    compile_rust_binary_with(rs_path, bin_path, native_cpu, &[]);
+}
+
+fn compile_rust_binary_with(rs_path: &Path, bin_path: &Path, native_cpu: bool, extra: &[&str]) {
     let mut cmd = Command::new("rustc");
-    cmd.arg("-C").arg("opt-level=3");
+    cmd.arg("-C").arg("opt-level=3").args(extra);
     if native_cpu {
         cmd.arg("-C").arg("target-cpu=native");
     }
@@ -830,10 +834,14 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
     );
     println!("==========================================================================================================================");
     println!(
-        "{:<30} | {:>10} | {:>10} | {:>8} | {:>12} | {:>14} | {:>14}",
-        "Workload", "QME (ms)", "Rust (ms)", "Ratio", ".text (B)", "Asm Insns(Q/R)", "Checksum"
+        "{:<30} | {:>10} | {:>10} | {:>8} | {:>12} | {:>12} | {:>14} | {:>14}",
+        "Workload", "QME (ms)", "Rust (ms)", "Ratio", "vs unchecked", ".text (B)", "Asm Insns(Q/R)", "Checksum"
     );
-    println!("{}", "-".repeat(122));
+    println!(
+        "  Ratio = QME vs Rust built with `-C overflow-checks=on` (same overflow semantics, ADR-029; this is the guard)."
+    );
+    println!("  vs unchecked = QME vs release-mode wrapping Rust (informational: the price of trapping without a range proof).");
+    println!("{}", "-".repeat(137));
 
     let mut slow_workloads = Vec::new();
 
@@ -871,7 +879,11 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
         fs::write(&rust_lib_rs, &w.rust_baseline_lib).expect("write rust lib");
         fs::write(&rust_bin_rs, &rust_bin_src).expect("write rust bin");
 
-        compile_rust_binary(&rust_bin_rs, &rust_bin, true);
+        // QME traps on integer overflow (ADR-029), so the guard baseline does too. The
+        // wrapping build is timed separately and reported, never used to pass or fail.
+        compile_rust_binary_with(&rust_bin_rs, &rust_bin, true, &["-C", "overflow-checks=on"]);
+        let rust_bin_unchecked = dir.join(format!("w{idx}_rust_bin_unchecked"));
+        compile_rust_binary(&rust_bin_rs, &rust_bin_unchecked, true);
         compile_rust_lib_asm(&rust_lib_rs, &rust_lib_asm, &format!("rust_w{idx}"));
 
         // 3. Profile `.text` size and hot-function x86-64 asm instruction count
@@ -918,13 +930,24 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
         let qme_med = median(qme_times);
         let rust_med = median(rust_times);
         let ratio = qme_med / rust_med.max(1e-9);
+        let unchecked_med = median(
+            (0..pairs * 2)
+                .map(|_| {
+                    let (chk, ms) = parse_checksum_and_ms(&run_binary_stdout(&rust_bin_unchecked));
+                    assert_eq!(chk, expected_checksum, "unchecked baseline checksum on {}", w.label);
+                    ms
+                })
+                .collect(),
+        );
+        let ratio_unchecked = qme_med / unchecked_med.max(1e-9);
 
         println!(
-            "{:<30} | {:>10.3} | {:>10.3} | {:>7.3}x | {:>5}/{:<6} | {:>6}/{:<7} | {:>14}",
+            "{:<30} | {:>10.3} | {:>10.3} | {:>7.3}x | {:>11.3}x | {:>5}/{:<6} | {:>6}/{:<7} | {:>14}",
             w.label,
             qme_med,
             rust_med,
             ratio,
+            ratio_unchecked,
             qme_text_bytes,
             rust_text_bytes,
             qme_asm_insns,
