@@ -16,9 +16,11 @@ spec SpectralNormSpec {
 }
 
 // Evaluates element A[i, j] = 1 / ((i + j) * (i + j + 1) / 2 + i + 1).
-fn eval_a(i: Int, j: Int) -> Float {
-  let ij: Int = i + j;
-  let denom: Int = (ij * (ij + 1)) / 2 + i + 1;
+// Matrix indices are `Nat` (>= 0), allowing QME's refinement-guided codegen to
+// strength-reduce `/ 2` to an exact shift `>> 1` with zero signed-division fixups.
+fn eval_a(i: Nat, j: Nat) -> Float {
+  let ij: Nat = i + j;
+  let denom: Nat = (ij * (ij + 1)) / 2 + i + 1;
   return 1.0 / int_to_float(denom);
 }
 

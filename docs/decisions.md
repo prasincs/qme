@@ -436,3 +436,22 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Strictly additive & opt-in (`--no-std`); default `std` codegen and all existing `emit_rust_from_source` callers remain 100% unchanged.
 
+---
+
+## ADR-029: Abstraction-Driven Safe Rust Codegen (`Array<T, n>` Reslicing, `unique` `&mut [T]`, Perceus Local-Slab Reuse, `Nat` Shift Reduction, & POD `Copy` Structs)
+- **Decision ID & Status:** `ADR-029` — **Accepted (Implemented, Soundness-Tested, Paired ABBA Benchmarked vs. `blood-benchmarks` C)**
+- **Context & Tradeoff:** Post-public head-to-head benchmarking against `anomalyco/blood-benchmarks` C (`-O3 -march=native`) revealed two fixable codegen gaps where `crates/qme-core/src/codegen_rust.rs` discarded static facts already proved by QME's type/mode/SMT checker:
+  1. **`Array<T, n>` Dependent-Length Safe Reslicing + Direct `usize` Loop Indexing:** Preserves immutable integer length parameters `n` on borrowed/`&mut [T]` array parameters via entry reslicing (`let __qme_len_n = n.max(0) as usize; let u = &u[..__qme_len_n];`) paired with direct `usize` loop induction variables (`u[__qme_u_1]`), enabling LLVM to elide inner-loop bounds checks and auto-unroll under `#![forbid(unsafe_code)]`.
+  2. **`unique` Pass-Through In-Place Lowering (`compute_inplace_array_fns`):** Greatest fixed-point pass lowering non-resizing pass-through `fn f(..., a: unique Array<T, _>) -> unique Array<T, _>` to `#[inline] fn __qme_inplace_f(..., a: &mut [T])` + ABI-preserving `pub fn` wrapper, eliminating 24-byte `Vec` moves across hot recursive and iterative loops.
+  3. **Perceus Local-Slab Reuse Hoisting (`compute_reuse_slab_fns`):** Detects non-recursive callees with strictly local, non-escaping `unique Array::fill` buffers of `Copy` elements invoked in a caller loop or `>= 2` times, hoists a single reusable `Vec<T>` slab into the caller, and **always re-initializes `&mut slab[..len].fill(init)`** for unconditional semantic soundness (verified by adversarial stale-read execution test).
+  4. **`Nat` Non-Negative Refinement Strength Reduction & POD `Copy` Struct Derivation (`compute_copy_structs`):** Lowers proven non-negative `/ 2^k` and `% 2^k` to exact shifts/masks (never touching signed `Int`), and derives `Copy` on non-generic all-`Copy` structs (`struct TreeNode { left: U32, right: U32 }`), eliminating `.clone()` on indexed loads and matching `c_arena.c`'s 8-byte `Node` layout.
+  5. **Measured Paired 3-Round ABBA Impact (`Intel Xeon @ 2.30GHz`, `rustc 1.100.0`, `gcc 13.3.0`):**
+     - `spectral-norm (N=2,500)`: `471.75 ms` (`1.171×` C) → **`419.72 ms` (`1.034×` C)** (`C = 406.00 ms`, exact `1.274224153`; 0 bounds checks, `sar $1` in 4× unrolled loop).
+     - `binary-trees-arena (N=16)`: `145.89 ms` (`2.724×` C) → **`92.00 ms`** (`1.837×` C, `0.633×` safe Rust) with zero source edits → **`73.65 ms` (`1.417×` C)** (`C = 51.98 ms`, exact `14985902`, `1.98×` speedup) with 8-byte `TreeNode` + `Nat` depth refinement.
+     - Full case-study writeup archived in `docs/case_studies_abstractions.md`.
+- **Assumptions / Backtrack Triggers:**
+  1. `Array<T, n>` reslicing relies on QME's static length contract `arr.len() >= n` (checked by `checker.rs`); `Nat` shift reduction relies on `checker.rs`/`qme-smt` non-negativity guarantees.
+  2. Perceus local-slab hoisting is strictly suppressed inside closures, `lazy` thunks, `provide` handler clauses, and recursive callees so `&mut Vec<T>` slabs never alias or cross closure capture boundaries.
+- **Backtrack / Migration Path:**
+  - Every `pub fn` wrapper preserves the exact original Rust ABI; disabling any pass in `RustEmitter::new` reverts cleanly to owned `Vec<T>` emission with zero AST, checker, or frozen-spec changes.
+

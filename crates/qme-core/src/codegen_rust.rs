@@ -583,17 +583,49 @@ enum CaptureKind {
 struct VarInfo {
     ty: LoweredTy,
     is_borrowed: bool,
+    is_mut_slice: bool,
     is_cap_ref: bool,
     capture: CaptureKind,
+    usize_alias: Option<String>,
+    is_nonneg: bool,
 }
 
 impl VarInfo {
     fn owned(ty: LoweredTy) -> Self {
+        let is_nonneg = ty.is_unsigned_int();
         Self {
             ty,
             is_borrowed: false,
+            is_mut_slice: false,
             is_cap_ref: false,
             capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg,
+        }
+    }
+
+    fn owned_nonneg(ty: LoweredTy, is_nonneg: bool) -> Self {
+        let nonneg = is_nonneg || ty.is_unsigned_int();
+        Self {
+            ty,
+            is_borrowed: false,
+            is_mut_slice: false,
+            is_cap_ref: false,
+            capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg: nonneg,
+        }
+    }
+
+    fn loop_index(ty: LoweredTy, usize_var: String) -> Self {
+        Self {
+            ty,
+            is_borrowed: false,
+            is_mut_slice: false,
+            is_cap_ref: false,
+            capture: CaptureKind::Local,
+            usize_alias: Some(usize_var),
+            is_nonneg: true,
         }
     }
 
@@ -601,8 +633,23 @@ impl VarInfo {
         Self {
             ty,
             is_borrowed: true,
+            is_mut_slice: false,
             is_cap_ref: false,
             capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg: false,
+        }
+    }
+
+    fn mut_slice(ty: LoweredTy) -> Self {
+        Self {
+            ty,
+            is_borrowed: false,
+            is_mut_slice: true,
+            is_cap_ref: false,
+            capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg: false,
         }
     }
 
@@ -610,8 +657,11 @@ impl VarInfo {
         Self {
             ty: LoweredTy::Cap(eff),
             is_borrowed: false,
+            is_mut_slice: false,
             is_cap_ref: true,
             capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg: false,
         }
     }
 
@@ -619,8 +669,11 @@ impl VarInfo {
         Self {
             ty: LoweredTy::Cap(eff),
             is_borrowed: false,
+            is_mut_slice: false,
             is_cap_ref: false,
             capture: CaptureKind::Local,
+            usize_alias: None,
+            is_nonneg: false,
         }
     }
 
@@ -628,8 +681,11 @@ impl VarInfo {
         Self {
             ty,
             is_borrowed: false,
+            is_mut_slice: false,
             is_cap_ref: false,
             capture,
+            usize_alias: None,
+            is_nonneg: false,
         }
     }
 }
@@ -970,6 +1026,22 @@ enum CodegenResume {
     },
 }
 
+#[derive(Debug, Clone)]
+struct InplaceArrayInfo {
+    param_idx: usize,
+    param_name: String,
+    body_var: String,
+    skip_first_stmt: bool,
+    elem_ty: LoweredTy,
+}
+
+#[derive(Debug, Clone)]
+struct ReuseSlabInfo {
+    stmt_idx: usize,
+    var_name: String,
+    elem_ty: LoweredTy,
+}
+
 struct RustEmitter<'a> {
     program: &'a Program,
     opts: &'a RustCodegenOptions,
@@ -981,7 +1053,10 @@ struct RustEmitter<'a> {
     has_extern_fns: bool,
     variant_to_enum: BTreeMap<String, String>,
     boxed_enum_fields: BTreeMap<(String, String), Vec<bool>>,
+    copy_structs: BTreeSet<String>,
     fn_sigs: BTreeMap<String, FnSig>,
+    inplace_fns: BTreeMap<String, InplaceArrayInfo>,
+    reuse_slab_fns: BTreeMap<String, ReuseSlabInfo>,
     uses_carry_split: bool,
     uses_carry_split_signed: bool,
     uses_many_lazy: bool,
@@ -993,6 +1068,10 @@ struct RustEmitter<'a> {
     abort_targets: RefCell<Vec<AbortTarget>>,
     active_defers: RefCell<Vec<DeferFrame>>,
     lazy_mutated_vars: RefCell<BTreeSet<String>>,
+    active_inplace_var: RefCell<Option<String>>,
+    active_len_usizes: RefCell<BTreeMap<String, String>>,
+    active_reuse_slabs: RefCell<BTreeMap<String, String>>,
+    closure_nest_depth: RefCell<usize>,
 }
 
 impl<'a> RustEmitter<'a> {
@@ -1030,7 +1109,17 @@ impl<'a> RustEmitter<'a> {
 
         let has_extern_fns = !extern_fns.is_empty();
         let boxed_enum_fields = compute_boxed_enum_fields(&structs, &enums);
+        let copy_structs = compute_copy_structs(&structs, &enums);
         let fn_sigs = compute_fn_signatures(&fns, &extern_fns, &structs, &enums, &effects);
+        let inplace_fns = compute_inplace_array_fns(&fns, &fn_sigs);
+        let reuse_slab_fns = compute_reuse_slab_fns(
+            &fns,
+            &fn_sigs,
+            &inplace_fns,
+            &copy_structs,
+            &structs,
+            &enums,
+        );
         let (uses_carry_split, uses_carry_split_signed, uses_many_lazy) =
             scan_builtin_helpers(&fns);
 
@@ -1045,7 +1134,10 @@ impl<'a> RustEmitter<'a> {
             has_extern_fns,
             variant_to_enum,
             boxed_enum_fields,
+            copy_structs,
             fn_sigs,
+            inplace_fns,
+            reuse_slab_fns,
             uses_carry_split,
             uses_carry_split_signed,
             uses_many_lazy,
@@ -1057,6 +1149,10 @@ impl<'a> RustEmitter<'a> {
             abort_targets: RefCell::new(Vec::new()),
             active_defers: RefCell::new(Vec::new()),
             lazy_mutated_vars: RefCell::new(BTreeSet::new()),
+            active_inplace_var: RefCell::new(None),
+            active_len_usizes: RefCell::new(BTreeMap::new()),
+            active_reuse_slabs: RefCell::new(BTreeMap::new()),
+            closure_nest_depth: RefCell::new(0),
         }
     }
 
@@ -1647,7 +1743,11 @@ impl<'a> RustEmitter<'a> {
     fn emit_struct(&self, st: &StructDecl, out: &mut String) {
         let it = self.int_ty();
         *self.active_type_params.borrow_mut() = st.type_params.iter().cloned().collect();
-        out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+        if self.copy_structs.contains(&st.name) {
+            out.push_str("#[derive(Debug, Clone, Copy, PartialEq)]\n");
+        } else {
+            out.push_str("#[derive(Debug, Clone, PartialEq)]\n");
+        }
         let gp = if st.type_params.is_empty() {
             String::new()
         } else {
@@ -1698,6 +1798,421 @@ impl<'a> RustEmitter<'a> {
         self.active_type_params.borrow_mut().clear();
     }
 
+    fn emit_dep_len_reslices(
+        &self,
+        func: &FnDecl,
+        sig: &FnSig,
+        body: &Block,
+        env: &BTreeMap<String, VarInfo>,
+        inplace_param: Option<(usize, &str)>,
+        out: &mut String,
+    ) {
+        let it = self.int_ty();
+        // Collect immutable, unshadowed integer parameters eligible as dependent array lengths.
+        let mut int_params: BTreeMap<String, LoweredTy> = BTreeMap::new();
+        for (pname, pty, _) in &sig.params {
+            if pty.is_any_int() && !block_mutates_or_rebinds_var(body, pname) {
+                int_params.insert(pname.clone(), pty.clone());
+            }
+        }
+        if int_params.is_empty() {
+            return;
+        }
+        // Map each length parameter to the borrowed / mut-slice array parameters indexed by it.
+        let mut by_len: BTreeMap<String, Vec<(String, LoweredTy, bool)>> = BTreeMap::new();
+        for (i, (ast_p, (pname, pty, pass))) in func.params.iter().zip(sig.params.iter()).enumerate()
+        {
+            let LoweredTy::Array(elem_ty) = pty else {
+                continue;
+            };
+            let Some(len_var) = extract_array_len_param(&ast_p.ty) else {
+                continue;
+            };
+            if !int_params.contains_key(&len_var) {
+                continue;
+            }
+            if let Some((ip_idx, body_var)) = inplace_param
+                && i == ip_idx
+            {
+                if env.get(body_var).is_some_and(|v| v.is_mut_slice) {
+                    by_len
+                        .entry(len_var)
+                        .or_default()
+                        .push((body_var.to_string(), (**elem_ty).clone(), true));
+                }
+            } else if matches!(pass, ParamPassMode::Borrowed)
+                && env.get(pname).is_some_and(|v| v.is_borrowed)
+            {
+                by_len
+                    .entry(len_var)
+                    .or_default()
+                    .push((pname.clone(), (**elem_ty).clone(), false));
+            }
+        }
+        let mut len_usizes = BTreeMap::new();
+        for (len_var, arrs) in by_len {
+            let lident = escape_ident(&len_var);
+            let len_tmp = format!("__qme_len_{lident}");
+            let lty = &int_params[&len_var];
+            if lty.is_unsigned_int() {
+                let _ = writeln!(out, "    let {len_tmp}: usize = ({lident}) as usize;");
+            } else if lty.is_fixed_int() {
+                let _ = writeln!(
+                    out,
+                    "    let {len_tmp}: usize = (({lident}) as {it}).max(0_{it}) as usize;"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    let {len_tmp}: usize = ({lident}).max(0_{it}) as usize;"
+                );
+            }
+            for (arr_name, elem_ty, is_mut) in arrs {
+                let aident = escape_ident(&arr_name);
+                let ers = elem_ty.to_owned_rust(it);
+                if is_mut {
+                    let _ = writeln!(
+                        out,
+                        "    let {aident}: &mut [{ers}] = &mut {aident}[..{len_tmp}];"
+                    );
+                } else {
+                    let _ = writeln!(out, "    let {aident}: &[{ers}] = &{aident}[..{len_tmp}];");
+                }
+            }
+            len_usizes.insert(len_var, len_tmp);
+        }
+        *self.active_len_usizes.borrow_mut() = len_usizes;
+    }
+
+    fn emit_hoisted_reuse_slabs(&self, func: &FnDecl, body: &Block, out: &mut String) {
+        let it = self.int_ty();
+        let mut counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+        collect_reuse_callee_uses_block(body, &self.reuse_slab_fns, false, false, &mut counts);
+        let mut active = BTreeMap::new();
+        for (callee, (count, in_loop)) in counts {
+            if callee == func.name {
+                continue;
+            }
+            if (in_loop || count >= 2)
+                && let Some(rinfo) = self.reuse_slab_fns.get(&callee)
+            {
+                let slab_var = format!("__qme_slab_{}", escape_ident(&callee));
+                let ers = rinfo.elem_ty.to_owned_rust(it);
+                let _ = writeln!(out, "    let mut {slab_var}: Vec<{ers}> = Vec::new();");
+                active.insert(callee, slab_var);
+            }
+        }
+        *self.active_reuse_slabs.borrow_mut() = active;
+    }
+
+    fn emit_inplace_fn_and_wrapper(
+        &self,
+        func: &FnDecl,
+        sig: &FnSig,
+        info: &InplaceArrayInfo,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let it = self.int_ty();
+        let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        let mut helper_params = Vec::with_capacity(sig.params.len());
+        let mut wrapper_params = Vec::with_capacity(sig.params.len());
+        let mut forward_args = Vec::with_capacity(sig.params.len());
+        let mut cap_bounds: Vec<String> = Vec::new();
+
+        for (i, (ast_p, (pname, pty, pass))) in func.params.iter().zip(sig.params.iter()).enumerate()
+        {
+            let ident = escape_ident(pname);
+            if i == info.param_idx {
+                let ers = info.elem_ty.to_owned_rust(it);
+                let bident = escape_ident(&info.body_var);
+                helper_params.push(format!("{bident}: &mut [{ers}]"));
+                wrapper_params.push(format!("mut {ident}: {}", pty.to_owned_rust(it)));
+                forward_args.push(format!("&mut {ident}"));
+                env.insert(info.body_var.clone(), VarInfo::mut_slice(pty.clone()));
+                continue;
+            }
+            match pass {
+                ParamPassMode::Copy => {
+                    let prs = pty.to_owned_rust(it);
+                    helper_params.push(format!("{ident}: {prs}"));
+                    wrapper_params.push(format!("{ident}: {prs}"));
+                    forward_args.push(ident);
+                    env.insert(
+                        pname.clone(),
+                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                    );
+                }
+                ParamPassMode::Borrowed => {
+                    let brs = pty.to_borrowed_rust(it);
+                    helper_params.push(format!("{ident}: {brs}"));
+                    wrapper_params.push(format!("{ident}: {brs}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::borrowed(pty.clone()));
+                }
+                ParamPassMode::Owned { mutable } => {
+                    let m = if *mutable { "mut " } else { "" };
+                    let prs = pty.to_owned_rust(it);
+                    helper_params.push(format!("{m}{ident}: {prs}"));
+                    wrapper_params.push(format!("{m}{ident}: {prs}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::owned(pty.clone()));
+                }
+                ParamPassMode::Cap(eff_name) => {
+                    let h_ty = format!("__QmeH_{pname}");
+                    cap_bounds.push(format!("{h_ty}: QmeCap_{eff_name}"));
+                    helper_params.push(format!("{ident}: &mut {h_ty}"));
+                    wrapper_params.push(format!("{ident}: &mut {h_ty}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::cap_ref(eff_name.clone()));
+                }
+            }
+        }
+
+        let mut all_bounds: Vec<String> = func
+            .type_params
+            .iter()
+            .map(|t| format!("{}: Clone + PartialEq", escape_ident(t)))
+            .collect();
+        all_bounds.extend(cap_bounds);
+        let gp = if all_bounds.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", all_bounds.join(", "))
+        };
+        let helper_name = format!("__qme_inplace_{}", escape_ident(&func.name));
+        let _ = writeln!(
+            out,
+            "#[inline]\nfn {helper_name}{gp}({}) {{",
+            helper_params.join(", ")
+        );
+
+        let body_to_emit = if info.skip_first_stmt {
+            Block {
+                stmts: func.body.stmts[1..].to_vec(),
+                tail_expr: func.body.tail_expr.clone(),
+                span: func.body.span,
+            }
+        } else {
+            func.body.clone()
+        };
+
+        self.emit_dep_len_reslices(
+            func,
+            sig,
+            &body_to_emit,
+            &env,
+            Some((info.param_idx, &info.body_var)),
+            out,
+        );
+        self.emit_hoisted_reuse_slabs(func, &body_to_emit, out);
+        *self.active_inplace_var.borrow_mut() = Some(info.body_var.clone());
+
+        let mut lazy_muts = BTreeSet::new();
+        collect_lazy_mutated_vars_block(&body_to_emit, &mut lazy_muts);
+        *self.lazy_mutated_vars.borrow_mut() = lazy_muts;
+
+        let mut tmp_counter = 0usize;
+        let live_out = LiveSet::new();
+        let res = self.emit_block_contents(
+            &body_to_emit,
+            &mut env,
+            &live_out,
+            true,
+            false,
+            1,
+            &mut tmp_counter,
+            out,
+        );
+        self.lazy_mutated_vars.borrow_mut().clear();
+        *self.active_inplace_var.borrow_mut() = None;
+        self.active_len_usizes.borrow_mut().clear();
+        self.active_reuse_slabs.borrow_mut().clear();
+        res?;
+        out.push_str("}\n\n");
+
+        // Emit ABI-preserving public wrapper delegating to the zero-move `&mut [T]` helper.
+        let ret_rust = sig.ret_ty.to_owned_rust(it);
+        let p_ret = escape_ident(&info.param_name);
+        let _ = writeln!(
+            out,
+            "#[inline]\npub fn {}{gp}({}) -> {ret_rust} {{\n    {helper_name}({});\n    {p_ret}\n}}\n",
+            escape_ident(&func.name),
+            wrapper_params.join(", "),
+            forward_args.join(", ")
+        );
+        Ok(())
+    }
+
+    fn emit_reuse_fn_and_wrapper(
+        &self,
+        func: &FnDecl,
+        sig: &FnSig,
+        rinfo: &ReuseSlabInfo,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let it = self.int_ty();
+        let ers = rinfo.elem_ty.to_owned_rust(it);
+        let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
+        let mut helper_params = Vec::with_capacity(sig.params.len() + 1);
+        let mut wrapper_params = Vec::with_capacity(sig.params.len());
+        let mut forward_args = Vec::with_capacity(sig.params.len() + 1);
+        let mut cap_bounds: Vec<String> = Vec::new();
+
+        for (ast_p, (pname, pty, pass)) in func.params.iter().zip(sig.params.iter()) {
+            let ident = escape_ident(pname);
+            match pass {
+                ParamPassMode::Copy => {
+                    let prs = pty.to_owned_rust(it);
+                    helper_params.push(format!("{ident}: {prs}"));
+                    wrapper_params.push(format!("{ident}: {prs}"));
+                    forward_args.push(ident);
+                    env.insert(
+                        pname.clone(),
+                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                    );
+                }
+                ParamPassMode::Borrowed => {
+                    let brs = pty.to_borrowed_rust(it);
+                    helper_params.push(format!("{ident}: {brs}"));
+                    wrapper_params.push(format!("{ident}: {brs}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::borrowed(pty.clone()));
+                }
+                ParamPassMode::Owned { mutable } => {
+                    let m = if *mutable { "mut " } else { "" };
+                    let prs = pty.to_owned_rust(it);
+                    helper_params.push(format!("{m}{ident}: {prs}"));
+                    wrapper_params.push(format!("{m}{ident}: {prs}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::owned(pty.clone()));
+                }
+                ParamPassMode::Cap(eff_name) => {
+                    let h_ty = format!("__QmeH_{pname}");
+                    cap_bounds.push(format!("{h_ty}: QmeCap_{eff_name}"));
+                    helper_params.push(format!("{ident}: &mut {h_ty}"));
+                    wrapper_params.push(format!("{ident}: &mut {h_ty}"));
+                    forward_args.push(ident);
+                    env.insert(pname.clone(), VarInfo::cap_ref(eff_name.clone()));
+                }
+            }
+        }
+        helper_params.push(format!("__qme_slab: &mut Vec<{ers}>"));
+        forward_args.push("&mut __qme_slab".to_string());
+
+        let gp = if cap_bounds.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", cap_bounds.join(", "))
+        };
+        let ret_rust = sig.ret_ty.to_owned_rust(it);
+        let ret_sig = if sig.ret_ty == LoweredTy::Unit {
+            String::new()
+        } else {
+            format!(" -> {ret_rust}")
+        };
+        let helper_name = format!("__qme_reuse_{}", escape_ident(&func.name));
+        let _ = writeln!(
+            out,
+            "#[inline]\nfn {helper_name}{gp}({}){ret_sig} {{",
+            helper_params.join(", ")
+        );
+
+        self.emit_dep_len_reslices(func, sig, &func.body, &env, None, out);
+        self.emit_hoisted_reuse_slabs(func, &func.body, out);
+
+        let mut lazy_muts = BTreeSet::new();
+        collect_lazy_mutated_vars_block(&func.body, &mut lazy_muts);
+        *self.lazy_mutated_vars.borrow_mut() = lazy_muts;
+
+        let mut tmp_counter = 0usize;
+        let pre_block = Block {
+            stmts: func.body.stmts[..rinfo.stmt_idx].to_vec(),
+            tail_expr: None,
+            span: func.body.span,
+        };
+        let post_block = Block {
+            stmts: func.body.stmts[rinfo.stmt_idx + 1..].to_vec(),
+            tail_expr: func.body.tail_expr.clone(),
+            span: func.body.span,
+        };
+        let mut live_after_fill = liveness_block(&post_block, &LiveSet::new());
+        kill_var(&mut live_after_fill, &rinfo.var_name);
+        let pre_live_out = liveness_stmt(&func.body.stmts[rinfo.stmt_idx], &live_after_fill);
+
+        let res = (|| -> Result<(), String> {
+            self.emit_block_contents(
+                &pre_block,
+                &mut env,
+                &pre_live_out,
+                false,
+                false,
+                1,
+                &mut tmp_counter,
+                out,
+            )?;
+
+            // Emit Perceus local-slab reuse at `rinfo.stmt_idx`:
+            // grows once to max needed length, slices `&mut __qme_slab[..len]`, and initializes.
+            let Stmt::Let {
+                name,
+                value: Expr::Call { args, .. },
+                ..
+            } = &func.body.stmts[rinfo.stmt_idx]
+            else {
+                return Err("internal reuse_slab stmt mismatch".to_string());
+            };
+            let mut live_after_len = live_after_fill.clone();
+            add_expr_reads(&args[1], &mut live_after_len);
+            let len_s = self.emit_expr(&args[0], &env, &live_after_len, &mut tmp_counter)?;
+            let init_ty = self.infer_expr_ty(&args[1], &env);
+            let init_s = self.emit_expr_owned(&args[1], &env, &live_after_fill, &mut tmp_counter)?;
+            let init_s = self.coerce_int_str(init_s, &init_ty, &rinfo.elem_ty);
+            let vident = escape_ident(name);
+            let _ = writeln!(out, "    let __qme_rlen: usize = ({len_s}) as usize;");
+            let _ = writeln!(out, "    let __qme_rinit: {ers} = {init_s};");
+            let _ = writeln!(
+                out,
+                "    if __qme_slab.len() < __qme_rlen {{ __qme_slab.resize(__qme_rlen, __qme_rinit); }}"
+            );
+            let _ = writeln!(
+                out,
+                "    let {vident}: &mut [{ers}] = &mut __qme_slab[..__qme_rlen];"
+            );
+            let _ = writeln!(out, "    {vident}.fill(__qme_rinit);");
+            env.insert(
+                name.clone(),
+                VarInfo::mut_slice(LoweredTy::Array(Box::new(rinfo.elem_ty.clone()))),
+            );
+
+            self.emit_block_contents(
+                &post_block,
+                &mut env,
+                &LiveSet::new(),
+                true,
+                false,
+                1,
+                &mut tmp_counter,
+                out,
+            )
+        })();
+
+        self.lazy_mutated_vars.borrow_mut().clear();
+        self.active_len_usizes.borrow_mut().clear();
+        self.active_reuse_slabs.borrow_mut().clear();
+        res?;
+        out.push_str("}\n\n");
+
+        // Emit ABI-preserving public wrapper for standalone/external calls.
+        let _ = writeln!(
+            out,
+            "pub fn {}{gp}({}){ret_sig} {{\n    let mut __qme_slab: Vec<{ers}> = Vec::new();\n    {helper_name}({})\n}}\n",
+            escape_ident(&func.name),
+            wrapper_params.join(", "),
+            forward_args.join(", ")
+        );
+        Ok(())
+    }
+
     fn emit_fn(&self, func: &FnDecl, out: &mut String) -> Result<(), String> {
         let sig = self
             .fn_sigs
@@ -1714,6 +2229,31 @@ impl<'a> RustEmitter<'a> {
         };
         let returns_result = sig.can_abort || sig.multishot_effect.is_some();
         self.active_defers.borrow_mut().clear();
+        *self.active_inplace_var.borrow_mut() = None;
+        self.active_len_usizes.borrow_mut().clear();
+        self.active_reuse_slabs.borrow_mut().clear();
+        *self.closure_nest_depth.borrow_mut() = 0;
+
+        if let Some(info) = self.inplace_fns.get(&func.name).cloned() {
+            let res = self.emit_inplace_fn_and_wrapper(func, sig, &info, out);
+            self.active_defers.borrow_mut().clear();
+            self.active_type_params.borrow_mut().clear();
+            *self.active_ret_ty.borrow_mut() = LoweredTy::Unit;
+            *self.active_fn_can_abort.borrow_mut() = false;
+            *self.active_multishot_effect.borrow_mut() = None;
+            return res;
+        }
+
+        if let Some(rinfo) = self.reuse_slab_fns.get(&func.name).cloned() {
+            let res = self.emit_reuse_fn_and_wrapper(func, sig, &rinfo, out);
+            self.active_defers.borrow_mut().clear();
+            self.active_type_params.borrow_mut().clear();
+            *self.active_ret_ty.borrow_mut() = LoweredTy::Unit;
+            *self.active_fn_can_abort.borrow_mut() = false;
+            *self.active_multishot_effect.borrow_mut() = None;
+            return res;
+        }
+
         if sig.can_abort {
             self.abort_targets.borrow_mut().push(AbortTarget::FnReturn);
         }
@@ -1754,7 +2294,8 @@ impl<'a> RustEmitter<'a> {
         let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
         let mut params_str = Vec::with_capacity(sig.params.len());
         let mut cap_bounds: Vec<String> = Vec::new();
-        for (i, (pname, pty, pass)) in sig.params.iter().enumerate() {
+        for (i, (ast_p, (pname, pty, pass))) in func.params.iter().zip(sig.params.iter()).enumerate()
+        {
             if let Some((ridx, ref local_name)) = renamed_owned_param
                 && i == ridx
             {
@@ -1767,7 +2308,10 @@ impl<'a> RustEmitter<'a> {
             match pass {
                 ParamPassMode::Copy => {
                     params_str.push(format!("{ident}: {}", pty.to_owned_rust(it)));
-                    env.insert(pname.clone(), VarInfo::owned(pty.clone()));
+                    env.insert(
+                        pname.clone(),
+                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                    );
                 }
                 ParamPassMode::Borrowed => {
                     params_str.push(format!("{ident}: {}", pty.to_borrowed_rust(it)));
@@ -1827,6 +2371,9 @@ impl<'a> RustEmitter<'a> {
             func.body.clone()
         };
 
+        self.emit_dep_len_reslices(func, sig, &body_to_emit, &env, None, out);
+        self.emit_hoisted_reuse_slabs(func, &body_to_emit, out);
+
         let mut lazy_muts = BTreeSet::new();
         collect_lazy_mutated_vars_block(&body_to_emit, &mut lazy_muts);
         *self.lazy_mutated_vars.borrow_mut() = lazy_muts;
@@ -1844,6 +2391,8 @@ impl<'a> RustEmitter<'a> {
             out,
         );
         self.lazy_mutated_vars.borrow_mut().clear();
+        self.active_len_usizes.borrow_mut().clear();
+        self.active_reuse_slabs.borrow_mut().clear();
         if res.is_ok()
             && returns_result
             && body_to_emit.tail_expr.is_none()
@@ -1933,19 +2482,35 @@ impl<'a> RustEmitter<'a> {
                 if let Some(rhs) = forward_rhs {
                     let pad = "    ".repeat(indent);
                     let empty = LiveSet::new();
-                    let val_ty = self.infer_expr_ty(rhs, &local_env);
-                    let val_s = self.emit_expr_owned(rhs, &local_env, &empty, tmp_counter)?;
-                    let ret_ty = self.active_ret_ty.borrow().clone();
-                    let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
-                    if *self.active_fn_can_abort.borrow()
-                        || self.active_multishot_effect.borrow().is_some()
+                    if let Some(ref ip_var) = *self.active_inplace_var.borrow()
+                        && ip_var == ret_var
                     {
-                        let _ = writeln!(out, "{pad}return Ok({val_s});");
+                        if let Some(call_s) = self.try_emit_inplace_call(
+                            rhs,
+                            ip_var,
+                            &local_env,
+                            &empty,
+                            tmp_counter,
+                        )? {
+                            let _ = writeln!(out, "{pad}return {call_s};");
+                            idx += 2;
+                            continue;
+                        }
                     } else {
-                        let _ = writeln!(out, "{pad}return {val_s};");
+                        let val_ty = self.infer_expr_ty(rhs, &local_env);
+                        let val_s = self.emit_expr_owned(rhs, &local_env, &empty, tmp_counter)?;
+                        let ret_ty = self.active_ret_ty.borrow().clone();
+                        let val_s = self.coerce_int_str(val_s, &val_ty, &ret_ty);
+                        if *self.active_fn_can_abort.borrow()
+                            || self.active_multishot_effect.borrow().is_some()
+                        {
+                            let _ = writeln!(out, "{pad}return Ok({val_s});");
+                        } else {
+                            let _ = writeln!(out, "{pad}return {val_s};");
+                        }
+                        idx += 2;
+                        continue;
                     }
-                    idx += 2;
-                    continue;
                 }
             }
 
@@ -2155,6 +2720,19 @@ impl<'a> RustEmitter<'a> {
 
         if let Some(tail) = &block.tail_expr {
             let pad = "    ".repeat(indent);
+            if tail_wants_owned
+                && let Some(ref ip_var) = *self.active_inplace_var.borrow()
+            {
+                if matches!(tail.as_ref(), Expr::Var(v, _) if v == ip_var) {
+                    return Ok(());
+                }
+                if let Some(call_s) =
+                    self.try_emit_inplace_call(tail, ip_var, &local_env, live_out, tmp_counter)?
+                {
+                    let _ = writeln!(out, "{pad}{call_s};");
+                    return Ok(());
+                }
+            }
             let expr_s = if tail_wants_owned {
                 self.emit_expr_owned(tail, &local_env, live_out, tmp_counter)?
             } else {
@@ -2320,8 +2898,10 @@ impl<'a> RustEmitter<'a> {
                         Some(LoweredTy::LazyOnce(i) | LoweredTy::LazyMany(i)) => *i,
                         _ => self.infer_expr_ty(body, env),
                     };
-                    let body_s =
-                        self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                    *self.closure_nest_depth.borrow_mut() += 1;
+                    let body_res = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter);
+                    *self.closure_nest_depth.borrow_mut() -= 1;
+                    let body_s = body_res?;
                     let use_move = !expr_captures_local_cell(body, env);
                     let mv = if use_move { "move " } else { "" };
                     if is_once {
@@ -2403,7 +2983,9 @@ impl<'a> RustEmitter<'a> {
                         String::new()
                     };
                     let _ = writeln!(out, "{pad}let {mut_kw}{ident}{ty_ann} = {rhs_s};");
-                    env.insert(name.clone(), VarInfo::owned(inferred_ty));
+                    let nonneg = !needs_mut
+                        && (ty.as_ref().is_some_and(type_is_nonneg) || expr_is_nonneg(value, env));
+                    env.insert(name.clone(), VarInfo::owned_nonneg(inferred_ty, nonneg));
                 }
                 Ok(())
             }
@@ -2472,6 +3054,14 @@ impl<'a> RustEmitter<'a> {
                         out,
                     );
                 }
+                // Fast-path pass-through `unique Array` in-place call:
+                //   `a = f(..., a, ...);` -> `__qme_inplace_f(..., &mut a, ...);`
+                if let Some(call_s) =
+                    self.try_emit_inplace_call(value, name, env, live_after, tmp_counter)?
+                {
+                    let _ = writeln!(out, "{pad}{call_s};");
+                    return Ok(());
+                }
                 // Fast-path in-place Vec ops:
                 //   `v = vec_push(v, x);` -> `v.push(x);`
                 //   `v = vec_set(v, i, x);` -> `v[i as usize] = x;`
@@ -2531,6 +3121,10 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     rhs_s
                 };
+                if let Some(info) = env.get_mut(name) {
+                    info.usize_alias = None;
+                    info.is_nonneg = info.ty.is_unsigned_int();
+                }
                 let lhs = self.emit_var_lhs(name, env);
                 let is_cell = env.get(name).is_some_and(|i| {
                     matches!(i.capture, CaptureKind::SelfCell | CaptureKind::LocalCell(_))
@@ -2607,6 +3201,18 @@ impl<'a> RustEmitter<'a> {
             }
             Stmt::Return { value, .. } => {
                 let empty = LiveSet::new();
+                if let Some(ref ip_var) = *self.active_inplace_var.borrow() {
+                    if matches!(value, Expr::Var(v, _) if v == ip_var) {
+                        let _ = writeln!(out, "{pad}return;");
+                        return Ok(());
+                    }
+                    if let Some(call_s) =
+                        self.try_emit_inplace_call(value, ip_var, env, &empty, tmp_counter)?
+                    {
+                        let _ = writeln!(out, "{pad}return {call_s};");
+                        return Ok(());
+                    }
+                }
                 let val_ty = self.infer_expr_ty(value, env);
                 let val_s = self.emit_expr_owned(value, env, &empty, tmp_counter)?;
                 let ret_ty = self.active_ret_ty.borrow().clone();
@@ -2678,7 +3284,13 @@ impl<'a> RustEmitter<'a> {
                 add_expr_reads(end, &mut live_after_start);
                 let end_ty = self.infer_expr_ty(end, env);
                 let end_s = self.emit_expr(end, env, &body_live_out, tmp_counter)?;
-                let end_usize_s = if end_ty.is_unsigned_int() {
+                let dep_len_usize = match end {
+                    Expr::Var(ev, _) => self.active_len_usizes.borrow().get(ev).cloned(),
+                    _ => None,
+                };
+                let end_usize_s = if let Some(ref dep_u) = dep_len_usize {
+                    dep_u.clone()
+                } else if end_ty.is_unsigned_int() {
                     format!("({end_s}) as usize")
                 } else if end_ty.is_fixed_int() {
                     format!("(({end_s}) as {it}).max(0_{it}) as usize")
@@ -2735,6 +3347,10 @@ impl<'a> RustEmitter<'a> {
                         let inner_pad = "    ".repeat(indent + 1);
                         let vident = escape_ident(var);
                         let _ = writeln!(out, "{inner_pad}let {vident}: {it} = {idx_var} as {it};");
+                        body_env.insert(
+                            var.clone(),
+                            VarInfo::loop_index(LoweredTy::Int, idx_var),
+                        );
                     }
                     self.emit_block_contents(
                         body,
@@ -2873,6 +3489,119 @@ impl<'a> RustEmitter<'a> {
         }
     }
 
+    fn emit_index_usize(
+        &self,
+        index: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        if let Expr::Var(v, _) = index
+            && let Some(u_alias) = env.get(v).and_then(|i| i.usize_alias.as_ref())
+        {
+            return Ok(u_alias.clone());
+        }
+        let idx_s = self.emit_expr(index, env, live_after, tmp_counter)?;
+        Ok(format!("({idx_s}) as usize"))
+    }
+
+    fn try_emit_inplace_call(
+        &self,
+        expr: &Expr,
+        target_var: &str,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<Option<String>, String> {
+        let Expr::Call { callee, args, .. } = expr else {
+            return Ok(None);
+        };
+        let Some(info) = self.inplace_fns.get(callee) else {
+            return Ok(None);
+        };
+        let Some(sig) = self.fn_sigs.get(callee) else {
+            return Ok(None);
+        };
+        let Some(Expr::Var(arg_var, _)) = args.get(info.param_idx) else {
+            return Ok(None);
+        };
+        if arg_var != target_var {
+            return Ok(None);
+        }
+        let Some(tinfo) = env.get(target_var) else {
+            return Ok(None);
+        };
+        if tinfo.capture != CaptureKind::Local || tinfo.is_borrowed || !tinfo.ty.is_array() {
+            return Ok(None);
+        }
+        // Ensure no other argument reads `target_var` (avoids `&mut x` / `&x` borrow conflicts).
+        for (j, arg) in args.iter().enumerate() {
+            if j == info.param_idx {
+                continue;
+            }
+            let mut reads = LiveSet::new();
+            add_expr_reads(arg, &mut reads);
+            if is_var_live(&reads, target_var) {
+                return Ok(None);
+            }
+        }
+        let mut emitted_args = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let mut live_i = live_after.clone();
+            for rem in &args[i + 1..] {
+                add_expr_reads(rem, &mut live_i);
+            }
+            if i == info.param_idx {
+                let ident = escape_ident(target_var);
+                if tinfo.is_mut_slice {
+                    emitted_args.push(format!("&mut *{ident}"));
+                } else {
+                    emitted_args.push(format!("&mut {ident}"));
+                }
+                continue;
+            }
+            let (pty, pass) = sig
+                .params
+                .get(i)
+                .map_or((&LoweredTy::Unknown, &ParamPassMode::Copy), |(_, t, m)| {
+                    (t, m)
+                });
+            let arg_ty = self.infer_expr_ty(arg, env);
+            let arg_s = match pass {
+                ParamPassMode::Copy => {
+                    let s = self.emit_expr(arg, env, &live_i, tmp_counter)?;
+                    self.coerce_int_str(s, &arg_ty, pty)
+                }
+                ParamPassMode::Borrowed => {
+                    self.emit_borrow_expr(arg, env, &live_i, tmp_counter)?
+                }
+                ParamPassMode::Owned { .. } => {
+                    let s = self.emit_expr_owned(arg, env, &live_i, tmp_counter)?;
+                    self.coerce_int_str(s, &arg_ty, pty)
+                }
+                ParamPassMode::Cap(_) => {
+                    if let Expr::Var(vname, _) = arg {
+                        let ident = escape_ident(vname);
+                        if env.get(vname).is_some_and(|i| i.is_cap_ref) {
+                            format!("&mut *{ident}")
+                        } else {
+                            format!("&mut {ident}")
+                        }
+                    } else {
+                        let s = self.emit_expr(arg, env, &live_i, tmp_counter)?;
+                        format!("&mut ({s})")
+                    }
+                }
+            };
+            emitted_args.push(arg_s);
+        }
+        Ok(Some(format!(
+            "__qme_inplace_{}({})",
+            escape_ident(callee),
+            emitted_args.join(", ")
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_index_assign_stmt(
         &self,
@@ -2894,7 +3623,7 @@ impl<'a> RustEmitter<'a> {
         let mut live_after_val = live_after.clone();
         live_after_val.insert(LivePlace::Whole(target.to_string()));
 
-        let idx_s = self.emit_expr(index, env, &live_after_idx, tmp_counter)?;
+        let idx_u = self.emit_index_usize(index, env, &live_after_idx, tmp_counter)?;
         let val_ty = self.infer_expr_ty(value, env);
         let val_s = self.emit_expr_owned(value, env, &live_after_val, tmp_counter)?;
         let val_s = if let Some(VarInfo {
@@ -2922,10 +3651,10 @@ impl<'a> RustEmitter<'a> {
             let val_tmp = next_tmp(tmp_counter, "val");
             let _ = writeln!(
                 out,
-                "{pad}{{ let {idx_tmp} = ({idx_s}) as usize; let {val_tmp} = {val_s}; {tident}[{idx_tmp}] = {val_tmp}; }}"
+                "{pad}{{ let {idx_tmp} = {idx_u}; let {val_tmp} = {val_s}; {tident}[{idx_tmp}] = {val_tmp}; }}"
             );
         } else {
-            let _ = writeln!(out, "{pad}{tident}[({idx_s}) as usize] = {val_s};");
+            let _ = writeln!(out, "{pad}{tident}[{idx_u}] = {val_s};");
         }
         Ok(())
     }
@@ -2971,7 +3700,7 @@ impl<'a> RustEmitter<'a> {
                 if info.ty.is_copy() {
                     return ident;
                 }
-                if info.is_borrowed {
+                if info.is_borrowed || info.is_mut_slice {
                     if info.ty.is_array() {
                         return format!("({ident}).to_vec()");
                     }
@@ -3024,6 +3753,8 @@ impl<'a> RustEmitter<'a> {
                 CaptureKind::Local => {
                     if info.is_borrowed {
                         ident
+                    } else if info.is_mut_slice {
+                        format!("&*{ident}")
                     } else {
                         format!("&{ident}")
                     }
@@ -3074,11 +3805,11 @@ impl<'a> RustEmitter<'a> {
                 let mut live_after_base = live_after.clone();
                 add_expr_reads(index, &mut live_after_base);
                 let base_s = self.emit_expr(base, env, &live_after_base, tmp_counter)?;
-                let idx_s = self.emit_expr(index, env, live_after, tmp_counter)?;
-                if elem_ty.is_copy() {
-                    Ok(format!("{base_s}[({idx_s}) as usize]"))
+                let idx_u = self.emit_index_usize(index, env, live_after, tmp_counter)?;
+                if is_copy_lowered_ty(&elem_ty, &self.copy_structs) {
+                    Ok(format!("{base_s}[{idx_u}]"))
                 } else {
-                    Ok(format!("({base_s}[({idx_s}) as usize]).clone()"))
+                    Ok(format!("({base_s}[{idx_u}]).clone()"))
                 }
             }
             Expr::MethodCall {
@@ -3091,11 +3822,11 @@ impl<'a> RustEmitter<'a> {
                 let mut live_after_recv = live_after.clone();
                 add_expr_reads(&args[0], &mut live_after_recv);
                 let recv_s = self.emit_expr(receiver, env, &live_after_recv, tmp_counter)?;
-                let idx_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
-                if elem_ty.is_copy() {
-                    Ok(format!("{recv_s}[({idx_s}) as usize]"))
+                let idx_u = self.emit_index_usize(&args[0], env, live_after, tmp_counter)?;
+                if is_copy_lowered_ty(&elem_ty, &self.copy_structs) {
+                    Ok(format!("{recv_s}[{idx_u}]"))
                 } else {
-                    Ok(format!("({recv_s}[({idx_s}) as usize]).clone()"))
+                    Ok(format!("({recv_s}[{idx_u}]).clone()"))
                 }
             }
             _ => self.emit_expr(expr, env, live_after, tmp_counter),
@@ -3190,6 +3921,27 @@ impl<'a> RustEmitter<'a> {
                         l = self.coerce_int_str(l, &l_ty, &r_ty);
                     }
                 }
+                // Refinement-guided strength reduction: for proven non-negative `Nat` / loop-index
+                // integers, exact division/modulo by a power of two lowers to a single shift/mask.
+                if matches!(op, BinOp::Div | BinOp::Rem)
+                    && l_ty.is_any_int()
+                    && let Expr::Int(k, _) = rhs.as_ref()
+                    && *k > 0
+                    && (*k as u128).is_power_of_two()
+                    && expr_is_nonneg(lhs, env)
+                {
+                    let shift = (*k as u128).trailing_zeros();
+                    if matches!(op, BinOp::Div) {
+                        return Ok(format!("(({l}) >> {shift}_u32)"));
+                    }
+                    let mask = *k - 1;
+                    let mask_ty = if l_ty.is_fixed_int() {
+                        l_ty.to_owned_rust(it)
+                    } else {
+                        it.to_string()
+                    };
+                    return Ok(format!("(({l}) & {mask}_{mask_ty})"));
+                }
                 match op {
                     BinOp::Implies => Ok(format!("(!({l}) || ({r}))")),
                     BinOp::Eq | BinOp::Ne => {
@@ -3223,8 +3975,8 @@ impl<'a> RustEmitter<'a> {
                 let mut live_after_base = live_after.clone();
                 add_expr_reads(index, &mut live_after_base);
                 let base_s = self.emit_expr(base, env, &live_after_base, tmp_counter)?;
-                let idx_s = self.emit_expr(index, env, live_after, tmp_counter)?;
-                Ok(format!("{base_s}[({idx_s}) as usize]"))
+                let idx_u = self.emit_index_usize(index, env, live_after, tmp_counter)?;
+                Ok(format!("{base_s}[{idx_u}]"))
             }
             Expr::Tuple(elems, _) => {
                 if elems.is_empty() {
@@ -3447,15 +4199,24 @@ impl<'a> RustEmitter<'a> {
                     }
                     inner_env.insert(p.name.clone(), VarInfo::owned(pty));
                 }
-                let body_s = self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter)?;
+                *self.closure_nest_depth.borrow_mut() += 1;
+                let body_res = self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter);
+                *self.closure_nest_depth.borrow_mut() -= 1;
+                let body_s = body_res?;
                 Ok(format!("|{}| {body_s}", pparts.join(", ")))
             }
             Expr::Thunk { body, .. } => {
-                let body_s = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                *self.closure_nest_depth.borrow_mut() += 1;
+                let body_res = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter);
+                *self.closure_nest_depth.borrow_mut() -= 1;
+                let body_s = body_res?;
                 Ok(format!("|| {body_s}"))
             }
             Expr::Lazy { body, .. } => {
-                let body_s = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter)?;
+                *self.closure_nest_depth.borrow_mut() += 1;
+                let body_res = self.emit_expr_owned(body, env, &LiveSet::new(), tmp_counter);
+                *self.closure_nest_depth.borrow_mut() -= 1;
+                let body_s = body_res?;
                 let mv = if expr_captures_local_cell(body, env) {
                     ""
                 } else {
@@ -4756,7 +5517,23 @@ impl<'a> RustEmitter<'a> {
                 };
                 emitted_args.push(arg_s);
             }
-            let call_s = format!("{}({})", escape_ident(callee), emitted_args.join(", "));
+            let reuse_slab = if *self.closure_nest_depth.borrow() == 0
+                && !args.iter().any(|a| expr_calls_fn(a, callee))
+            {
+                self.active_reuse_slabs.borrow().get(callee).cloned()
+            } else {
+                None
+            };
+            let call_s = if let Some(slab_var) = reuse_slab {
+                emitted_args.push(format!("&mut {slab_var}"));
+                format!(
+                    "__qme_reuse_{}({})",
+                    escape_ident(callee),
+                    emitted_args.join(", ")
+                )
+            } else {
+                format!("{}({})", escape_ident(callee), emitted_args.join(", "))
+            };
             if sig.can_abort {
                 return self.wrap_abort_expr(&call_s, None, tmp_counter);
             }
@@ -5302,11 +6079,10 @@ impl<'a> RustEmitter<'a> {
                 } else {
                     arm_env.insert(
                         name.clone(),
-                        VarInfo {
-                            ty: pat_ty.clone(),
-                            is_borrowed: is_borrowed && !pat_ty.is_copy(),
-                            is_cap_ref: false,
-                            capture: CaptureKind::Local,
+                        if is_borrowed && !pat_ty.is_copy() {
+                            VarInfo::borrowed(pat_ty.clone())
+                        } else {
+                            VarInfo::owned(pat_ty.clone())
                         },
                     );
                     ident
@@ -5783,11 +6559,10 @@ impl<'a> RustEmitter<'a> {
                     stmts.push(format!("let {ident} = {scrut_expr};"));
                     arm_env.insert(
                         name.clone(),
-                        VarInfo {
-                            ty: pat_ty.clone(),
-                            is_borrowed: is_borrowed && !pat_ty.is_copy(),
-                            is_cap_ref: false,
-                            capture: CaptureKind::Local,
+                        if is_borrowed && !pat_ty.is_copy() {
+                            VarInfo::borrowed(pat_ty.clone())
+                        } else {
+                            VarInfo::owned(pat_ty.clone())
                         },
                     );
                 }
@@ -6801,6 +7576,835 @@ fn compute_fn_signatures(
         );
     }
     sigs
+}
+
+fn extract_array_len_param(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Refined { base, .. } => extract_array_len_param(base),
+        TypeKind::Named {
+            name,
+            value_indices,
+            ..
+        } if matches!(name.as_str(), "Array" | "Vec" | "Seq") => {
+            if value_indices.len() == 1
+                && let Expr::Var(v, _) = &value_indices[0]
+            {
+                Some(v.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn type_is_nonneg(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize => true,
+        TypeKind::Refined { base, .. } => type_is_nonneg(base),
+        _ => false,
+    }
+}
+
+fn expr_is_nonneg(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
+    match expr {
+        Expr::Int(n, _) => *n >= 0,
+        Expr::Var(name, _) => env
+            .get(name)
+            .is_some_and(|i| i.is_nonneg || i.ty.is_unsigned_int()),
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Shr | BinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } => expr_is_nonneg(lhs, env) && expr_is_nonneg(rhs, env),
+        _ => false,
+    }
+}
+
+fn block_mutates_or_rebinds_var(block: &Block, var: &str) -> bool {
+    if block_mutates_var(block, var) {
+        return true;
+    }
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Let { name, .. } => name == var,
+            Stmt::LetTuple { bindings, .. } => bindings.iter().any(|b| b.name == var),
+            Stmt::For {
+                var: lv, body, ..
+            } => lv == var || block_mutates_or_rebinds_var(body, var),
+            Stmt::While { body, .. } | Stmt::Loop { body, .. } | Stmt::Defer { body, .. } => {
+                block_mutates_or_rebinds_var(body, var)
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                block_mutates_or_rebinds_var(then_block, var)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_mutates_or_rebinds_var(eb, var))
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+fn expr_mentions_var(expr: &Expr, var: &str) -> bool {
+    let mut reads = LiveSet::new();
+    add_expr_reads(expr, &mut reads);
+    is_var_live(&reads, var)
+}
+
+fn expr_calls_fn(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            callee == target || args.iter().any(|a| expr_calls_fn(a, target))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_calls_fn(receiver, target) || args.iter().any(|a| expr_calls_fn(a, target))
+        }
+        Expr::Unary { operand, .. }
+        | Expr::Field { base: operand, .. }
+        | Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => expr_calls_fn(operand, target),
+        Expr::Binary { lhs, rhs, .. } => expr_calls_fn(lhs, target) || expr_calls_fn(rhs, target),
+        Expr::Index { base, index, .. } => {
+            expr_calls_fn(base, target) || expr_calls_fn(index, target)
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) | Expr::Perform { args: elems, .. } => {
+            elems.iter().any(|e| expr_calls_fn(e, target))
+        }
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().is_some_and(|b| expr_calls_fn(b, target))
+                || fields.iter().any(|(_, v)| expr_calls_fn(v, target))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_calls_fn(scrutinee, target)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| expr_calls_fn(g, target))
+                        || expr_calls_fn(&a.body, target)
+                })
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => block_calls_fn(body, target),
+        Expr::Provide { clauses, body, .. } => {
+            clauses.iter().any(|c| block_calls_fn(&c.body, target)) || block_calls_fn(body, target)
+        }
+        _ => false,
+    }
+}
+
+fn block_calls_fn(block: &Block, target: &str) -> bool {
+    for stmt in &block.stmts {
+        let hit = match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. }
+            | Stmt::Expr { expr: value, .. } => expr_calls_fn(value, target),
+            Stmt::IndexAssign { index, value, .. } => {
+                expr_calls_fn(index, target) || expr_calls_fn(value, target)
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                expr_calls_fn(start, target)
+                    || expr_calls_fn(end, target)
+                    || block_calls_fn(body, target)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_calls_fn(cond, target) || block_calls_fn(body, target)
+            }
+            Stmt::Loop { body, .. } => block_calls_fn(body, target),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expr_calls_fn(cond, target)
+                    || block_calls_fn(then_block, target)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_calls_fn(eb, target))
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                expr_calls_fn(cleanup, target) || block_calls_fn(body, target)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_ref()
+        .is_some_and(|t| expr_calls_fn(t, target))
+}
+
+fn expr_reads_array_as_slice(
+    expr: &Expr,
+    var: &str,
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> bool {
+    if !expr_mentions_var(expr, var) {
+        return true;
+    }
+    match expr {
+        Expr::Index { base, index, .. } => {
+            let base_ok = matches!(base.as_ref(), Expr::Var(v, _) if v == var)
+                || expr_reads_array_as_slice(base, var, fn_sigs);
+            base_ok && expr_reads_array_as_slice(index, var, fn_sigs)
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if matches!(method.as_str(), "len" | "get") => {
+            let recv_ok = matches!(receiver.as_ref(), Expr::Var(v, _) if v == var)
+                || expr_reads_array_as_slice(receiver, var, fn_sigs);
+            recv_ok
+                && args
+                    .iter()
+                    .all(|a| expr_reads_array_as_slice(a, var, fn_sigs))
+        }
+        Expr::Call { callee, args, .. } => {
+            if (callee == "vec_len" && args.len() == 1)
+                || (callee == "vec_get" && args.len() == 2)
+            {
+                let first_ok = matches!(&args[0], Expr::Var(v, _) if v == var)
+                    || expr_reads_array_as_slice(&args[0], var, fn_sigs);
+                return first_ok
+                    && args[1..]
+                        .iter()
+                        .all(|a| expr_reads_array_as_slice(a, var, fn_sigs));
+            }
+            let Some(sig) = fn_sigs.get(callee) else {
+                return false;
+            };
+            args.iter().enumerate().all(|(i, a)| {
+                if matches!(a, Expr::Var(v, _) if v == var) {
+                    sig.params
+                        .get(i)
+                        .is_some_and(|(_, _, pm)| matches!(pm, ParamPassMode::Borrowed))
+                } else {
+                    expr_reads_array_as_slice(a, var, fn_sigs)
+                }
+            })
+        }
+        Expr::Unary { operand, .. } => expr_reads_array_as_slice(operand, var, fn_sigs),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_reads_array_as_slice(lhs, var, fn_sigs)
+                && expr_reads_array_as_slice(rhs, var, fn_sigs)
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => elems
+            .iter()
+            .all(|e| expr_reads_array_as_slice(e, var, fn_sigs)),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref()
+                .is_none_or(|b| expr_reads_array_as_slice(b, var, fn_sigs))
+                && fields
+                    .iter()
+                    .all(|(_, v)| expr_reads_array_as_slice(v, var, fn_sigs))
+        }
+        _ => false,
+    }
+}
+
+fn is_inplace_passthrough_call(
+    expr: &Expr,
+    var: &str,
+    inplace_map: &BTreeMap<String, InplaceArrayInfo>,
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> bool {
+    let Expr::Call { callee, args, .. } = expr else {
+        return false;
+    };
+    let Some(info) = inplace_map.get(callee) else {
+        return false;
+    };
+    if !matches!(args.get(info.param_idx), Some(Expr::Var(v, _)) if v == var) {
+        return false;
+    }
+    args.iter().enumerate().all(|(j, a)| {
+        j == info.param_idx
+            || (!expr_mentions_var(a, var) && expr_reads_array_as_slice(a, var, fn_sigs))
+    })
+}
+
+fn is_inplace_self_assign_rhs(
+    rhs: &Expr,
+    var: &str,
+    inplace_map: &BTreeMap<String, InplaceArrayInfo>,
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> bool {
+    if let Expr::MethodCall {
+        receiver,
+        method,
+        args,
+        ..
+    } = rhs
+        && method == "set_inplace"
+        && args.len() == 2
+        && matches!(receiver.as_ref(), Expr::Var(v, _) if v == var)
+    {
+        return args
+            .iter()
+            .all(|a| expr_reads_array_as_slice(a, var, fn_sigs));
+    }
+    if let Expr::Call { callee, args, .. } = rhs
+        && callee == "vec_set"
+        && args.len() == 3
+        && matches!(&args[0], Expr::Var(v, _) if v == var)
+    {
+        return args[1..]
+            .iter()
+            .all(|a| expr_reads_array_as_slice(a, var, fn_sigs));
+    }
+    is_inplace_passthrough_call(rhs, var, inplace_map, fn_sigs)
+}
+
+fn block_preserves_inplace_param(
+    block: &Block,
+    var: &str,
+    inplace_map: &BTreeMap<String, InplaceArrayInfo>,
+    fn_sigs: &BTreeMap<String, FnSig>,
+    is_fn_tail: bool,
+) -> bool {
+    let last_idx = block.stmts.len().saturating_sub(1);
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        let stmt_is_tail = is_fn_tail && block.tail_expr.is_none() && idx == last_idx;
+        let ok = match stmt {
+            Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => true,
+            Stmt::Let { name, value, .. } => {
+                name != var && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::LetTuple { bindings, value, .. } => {
+                bindings.iter().all(|b| b.name != var)
+                    && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::Assign { name, value, .. } => {
+                if name == var {
+                    is_inplace_self_assign_rhs(value, var, inplace_map, fn_sigs)
+                } else {
+                    expr_reads_array_as_slice(value, var, fn_sigs)
+                }
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                expr_reads_array_as_slice(index, var, fn_sigs)
+                    && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                target != var && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::Return { value, .. } => {
+                matches!(value, Expr::Var(v, _) if v == var)
+                    || is_inplace_passthrough_call(value, var, inplace_map, fn_sigs)
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expr_reads_array_as_slice(cond, var, fn_sigs)
+                    && block_preserves_inplace_param(
+                        then_block,
+                        var,
+                        inplace_map,
+                        fn_sigs,
+                        stmt_is_tail,
+                    )
+                    && else_block.as_ref().is_none_or(|eb| {
+                        block_preserves_inplace_param(eb, var, inplace_map, fn_sigs, stmt_is_tail)
+                    })
+            }
+            Stmt::For {
+                var: lv,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                lv != var
+                    && expr_reads_array_as_slice(start, var, fn_sigs)
+                    && expr_reads_array_as_slice(end, var, fn_sigs)
+                    && block_preserves_inplace_param(body, var, inplace_map, fn_sigs, false)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_reads_array_as_slice(cond, var, fn_sigs)
+                    && block_preserves_inplace_param(body, var, inplace_map, fn_sigs, false)
+            }
+            Stmt::Loop { body, .. } => {
+                block_preserves_inplace_param(body, var, inplace_map, fn_sigs, false)
+            }
+            Stmt::Defer { .. } => false,
+            Stmt::Expr { expr, .. } => expr_reads_array_as_slice(expr, var, fn_sigs),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        if is_fn_tail {
+            matches!(tail.as_ref(), Expr::Var(v, _) if v == var)
+                || is_inplace_passthrough_call(tail, var, inplace_map, fn_sigs)
+        } else {
+            expr_reads_array_as_slice(tail, var, fn_sigs)
+        }
+    } else {
+        true
+    }
+}
+
+fn compute_inplace_array_fns(
+    fns: &[&FnDecl],
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> BTreeMap<String, InplaceArrayInfo> {
+    let mut candidates: BTreeMap<String, InplaceArrayInfo> = BTreeMap::new();
+    for f in fns {
+        let Some(sig) = fn_sigs.get(&f.name) else {
+            continue;
+        };
+        if sig.can_abort || sig.multishot_effect.is_some() {
+            continue;
+        }
+        let LoweredTy::Array(ref ret_elem) = sig.ret_ty else {
+            continue;
+        };
+        // Find unique pass-through Array parameter matching the return type.
+        let mut chosen: Option<InplaceArrayInfo> = None;
+        for (i, (ast_p, (pname, pty, pass))) in
+            f.params.iter().zip(sig.params.iter()).enumerate()
+        {
+            let is_unique = ast_p.mode.uniqueness == Uniqueness::Unique
+                || ast_p.ty.mode.uniqueness == Uniqueness::Unique;
+            if !is_unique || pty != &sig.ret_ty || !matches!(pass, ParamPassMode::Owned { .. }) {
+                continue;
+            }
+            let (body_var, skip_first_stmt) = if let Some(Stmt::Let {
+                name: local,
+                mutable: true,
+                value: Expr::Var(param_ref, _),
+                ..
+            }) = f.body.stmts.first()
+                && param_ref == pname
+                && !sig
+                    .params
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (pn, _, _))| j != i && pn == local)
+            {
+                let rest = Block {
+                    stmts: f.body.stmts[1..].to_vec(),
+                    tail_expr: f.body.tail_expr.clone(),
+                    span: f.body.span,
+                };
+                let rest_live = liveness_block(&rest, &LiveSet::new());
+                if !is_var_live(&rest_live, param_ref) {
+                    (local.clone(), true)
+                } else {
+                    (pname.clone(), false)
+                }
+            } else {
+                (pname.clone(), false)
+            };
+            chosen = Some(InplaceArrayInfo {
+                param_idx: i,
+                param_name: pname.clone(),
+                body_var,
+                skip_first_stmt,
+                elem_ty: (**ret_elem).clone(),
+            });
+            break;
+        }
+        if let Some(info) = chosen {
+            candidates.insert(f.name.clone(), info);
+        }
+    }
+
+    // Greatest fixed-point pruning: keep only functions whose bodies preserve the unique array
+    // purely in-place across every branch, return, and callee.
+    loop {
+        let mut to_remove = Vec::new();
+        for f in fns {
+            let Some(info) = candidates.get(&f.name) else {
+                continue;
+            };
+            let body = if info.skip_first_stmt {
+                Block {
+                    stmts: f.body.stmts[1..].to_vec(),
+                    tail_expr: f.body.tail_expr.clone(),
+                    span: f.body.span,
+                }
+            } else {
+                f.body.clone()
+            };
+            if !block_preserves_inplace_param(&body, &info.body_var, &candidates, fn_sigs, true) {
+                to_remove.push(f.name.clone());
+            }
+        }
+        if to_remove.is_empty() {
+            break;
+        }
+        for name in to_remove {
+            candidates.remove(&name);
+        }
+    }
+    candidates
+}
+
+fn block_var_is_local_slice(
+    block: &Block,
+    var: &str,
+    inplace_fns: &BTreeMap<String, InplaceArrayInfo>,
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> bool {
+    for stmt in &block.stmts {
+        let ok = match stmt {
+            Stmt::ObsBlock { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => true,
+            Stmt::Let { name, value, .. } => {
+                name != var && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::LetTuple { bindings, value, .. } => {
+                bindings.iter().all(|b| b.name != var)
+                    && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::Assign { name, value, .. } => {
+                if name == var {
+                    is_inplace_self_assign_rhs(value, var, inplace_fns, fn_sigs)
+                } else {
+                    expr_reads_array_as_slice(value, var, fn_sigs)
+                }
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                expr_reads_array_as_slice(index, var, fn_sigs)
+                    && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::FieldAssign { target, value, .. } => {
+                target != var && expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::Return { value, .. } | Stmt::Expr { expr: value, .. } => {
+                expr_reads_array_as_slice(value, var, fn_sigs)
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expr_reads_array_as_slice(cond, var, fn_sigs)
+                    && block_var_is_local_slice(then_block, var, inplace_fns, fn_sigs)
+                    && else_block
+                        .as_ref()
+                        .is_none_or(|eb| block_var_is_local_slice(eb, var, inplace_fns, fn_sigs))
+            }
+            Stmt::For {
+                var: lv,
+                start,
+                end,
+                body,
+                ..
+            } => {
+                lv != var
+                    && expr_reads_array_as_slice(start, var, fn_sigs)
+                    && expr_reads_array_as_slice(end, var, fn_sigs)
+                    && block_var_is_local_slice(body, var, inplace_fns, fn_sigs)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_reads_array_as_slice(cond, var, fn_sigs)
+                    && block_var_is_local_slice(body, var, inplace_fns, fn_sigs)
+            }
+            Stmt::Loop { body, .. } => block_var_is_local_slice(body, var, inplace_fns, fn_sigs),
+            Stmt::Defer { .. } => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    block
+        .tail_expr
+        .as_ref()
+        .is_none_or(|t| expr_reads_array_as_slice(t, var, fn_sigs))
+}
+
+fn is_copy_lowered_ty(ty: &LoweredTy, copy_structs: &BTreeSet<String>) -> bool {
+    match ty {
+        LoweredTy::Struct(name, args) => args.is_empty() && copy_structs.contains(name),
+        LoweredTy::Tuple(elems) => elems.iter().all(|e| is_copy_lowered_ty(e, copy_structs)),
+        other => other.is_copy(),
+    }
+}
+
+fn compute_copy_structs(
+    structs: &BTreeMap<String, &StructDecl>,
+    enums: &BTreeMap<String, &EnumDecl>,
+) -> BTreeSet<String> {
+    let empty_tps = BTreeSet::new();
+    let mut copy_set = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for (name, st) in structs {
+            if copy_set.contains(name) || !st.type_params.is_empty() {
+                continue;
+            }
+            let all_copy = st.fields.iter().all(|f| {
+                let fty = lower_type_expr(&f.ty, structs, enums, &empty_tps);
+                !matches!(fty, LoweredTy::Unknown) && is_copy_lowered_ty(&fty, &copy_set)
+            });
+            if all_copy {
+                copy_set.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    copy_set
+}
+
+fn compute_reuse_slab_fns(
+    fns: &[&FnDecl],
+    fn_sigs: &BTreeMap<String, FnSig>,
+    inplace_fns: &BTreeMap<String, InplaceArrayInfo>,
+    copy_structs: &BTreeSet<String>,
+    structs: &BTreeMap<String, &StructDecl>,
+    enums: &BTreeMap<String, &EnumDecl>,
+) -> BTreeMap<String, ReuseSlabInfo> {
+    let mut out = BTreeMap::new();
+    let empty_tps = BTreeSet::new();
+    for f in fns {
+        let Some(sig) = fn_sigs.get(&f.name) else {
+            continue;
+        };
+        if sig.can_abort
+            || sig.multishot_effect.is_some()
+            || !f.type_params.is_empty()
+            || inplace_fns.contains_key(&f.name)
+            || block_calls_fn(&f.body, &f.name)
+        {
+            continue;
+        }
+        for (stmt_idx, stmt) in f.body.stmts.iter().enumerate() {
+            let Stmt::Let {
+                name,
+                mode,
+                ty,
+                value: Expr::Call { callee, args, .. },
+                ..
+            } = stmt
+            else {
+                continue;
+            };
+            if callee != "Array::fill" || args.len() != 2 {
+                continue;
+            }
+            let is_unique = mode.uniqueness == Uniqueness::Unique
+                || ty
+                    .as_ref()
+                    .is_some_and(|t| t.mode.uniqueness == Uniqueness::Unique);
+            if !is_unique {
+                continue;
+            }
+            let elem_ty = match ty
+                .as_ref()
+                .map(|t| lower_type_expr(t, structs, enums, &empty_tps))
+            {
+                Some(LoweredTy::Array(et)) => *et,
+                _ => continue,
+            };
+            if !is_copy_lowered_ty(&elem_ty, copy_structs) {
+                continue;
+            }
+            let post_block = Block {
+                stmts: f.body.stmts[stmt_idx + 1..].to_vec(),
+                tail_expr: f.body.tail_expr.clone(),
+                span: f.body.span,
+            };
+            if block_var_is_local_slice(&post_block, name, inplace_fns, fn_sigs) {
+                out.insert(
+                    f.name.clone(),
+                    ReuseSlabInfo {
+                        stmt_idx,
+                        var_name: name.clone(),
+                        elem_ty,
+                    },
+                );
+                break;
+            }
+        }
+    }
+    // Only emit Perceus reuse-slab variants for functions actually called inside a loop or
+    // multiple times by another function (avoids unnecessary helper wrappers on top-level entries).
+    let mut actually_reused = BTreeSet::new();
+    for caller in fns {
+        let mut counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+        collect_reuse_callee_uses_block(&caller.body, &out, false, false, &mut counts);
+        for (callee, (count, in_loop)) in counts {
+            if callee != caller.name && (in_loop || count >= 2) {
+                actually_reused.insert(callee);
+            }
+        }
+    }
+    out.retain(|name, _| actually_reused.contains(name));
+    out
+}
+
+fn collect_reuse_callee_uses_expr(
+    expr: &Expr,
+    reuse_fns: &BTreeMap<String, ReuseSlabInfo>,
+    in_loop: bool,
+    in_closure: bool,
+    out: &mut BTreeMap<String, (usize, bool)>,
+) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if !in_closure
+                && reuse_fns.contains_key(callee)
+                && !args.iter().any(|a| expr_calls_fn(a, callee))
+            {
+                let entry = out.entry(callee.clone()).or_insert((0, false));
+                entry.0 += 1;
+                entry.1 |= in_loop;
+            }
+            for a in args {
+                collect_reuse_callee_uses_expr(a, reuse_fns, in_loop, in_closure, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_reuse_callee_uses_expr(receiver, reuse_fns, in_loop, in_closure, out);
+            for a in args {
+                collect_reuse_callee_uses_expr(a, reuse_fns, in_loop, in_closure, out);
+            }
+        }
+        Expr::Unary { operand, .. } | Expr::Field { base: operand, .. } => {
+            collect_reuse_callee_uses_expr(operand, reuse_fns, in_loop, in_closure, out);
+        }
+        Expr::Closure { body: operand, .. }
+        | Expr::Thunk { body: operand, .. }
+        | Expr::Lazy { body: operand, .. } => {
+            collect_reuse_callee_uses_expr(operand, reuse_fns, in_loop, true, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_reuse_callee_uses_expr(lhs, reuse_fns, in_loop, in_closure, out);
+            collect_reuse_callee_uses_expr(rhs, reuse_fns, in_loop, in_closure, out);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_reuse_callee_uses_expr(base, reuse_fns, in_loop, in_closure, out);
+            collect_reuse_callee_uses_expr(index, reuse_fns, in_loop, in_closure, out);
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) | Expr::Perform { args: elems, .. } => {
+            for e in elems {
+                collect_reuse_callee_uses_expr(e, reuse_fns, in_loop, in_closure, out);
+            }
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_reuse_callee_uses_expr(b, reuse_fns, in_loop, in_closure, out);
+            }
+            for (_, v) in fields {
+                collect_reuse_callee_uses_expr(v, reuse_fns, in_loop, in_closure, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_reuse_callee_uses_expr(scrutinee, reuse_fns, in_loop, in_closure, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_reuse_callee_uses_expr(g, reuse_fns, in_loop, in_closure, out);
+                }
+                collect_reuse_callee_uses_expr(&a.body, reuse_fns, in_loop, in_closure, out);
+            }
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            collect_reuse_callee_uses_block(body, reuse_fns, in_loop, in_closure, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for c in clauses {
+                collect_reuse_callee_uses_block(&c.body, reuse_fns, in_loop, true, out);
+            }
+            collect_reuse_callee_uses_block(body, reuse_fns, in_loop, in_closure, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_reuse_callee_uses_block(
+    block: &Block,
+    reuse_fns: &BTreeMap<String, ReuseSlabInfo>,
+    in_loop: bool,
+    in_closure: bool,
+    out: &mut BTreeMap<String, (usize, bool)>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. }
+            | Stmt::Expr { expr: value, .. } => {
+                collect_reuse_callee_uses_expr(value, reuse_fns, in_loop, in_closure, out);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_reuse_callee_uses_expr(index, reuse_fns, in_loop, in_closure, out);
+                collect_reuse_callee_uses_expr(value, reuse_fns, in_loop, in_closure, out);
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_reuse_callee_uses_expr(start, reuse_fns, in_loop, in_closure, out);
+                collect_reuse_callee_uses_expr(end, reuse_fns, in_loop, in_closure, out);
+                collect_reuse_callee_uses_block(body, reuse_fns, true, in_closure, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_reuse_callee_uses_expr(cond, reuse_fns, true, in_closure, out);
+                collect_reuse_callee_uses_block(body, reuse_fns, true, in_closure, out);
+            }
+            Stmt::Loop { body, .. } => {
+                collect_reuse_callee_uses_block(body, reuse_fns, true, in_closure, out);
+            }
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_reuse_callee_uses_expr(cond, reuse_fns, in_loop, in_closure, out);
+                collect_reuse_callee_uses_block(then_block, reuse_fns, in_loop, in_closure, out);
+                if let Some(eb) = else_block {
+                    collect_reuse_callee_uses_block(eb, reuse_fns, in_loop, in_closure, out);
+                }
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_reuse_callee_uses_expr(cleanup, reuse_fns, in_loop, in_closure, out);
+                collect_reuse_callee_uses_block(body, reuse_fns, in_loop, in_closure, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &block.tail_expr {
+        collect_reuse_callee_uses_expr(t, reuse_fns, in_loop, in_closure, out);
+    }
 }
 
 fn block_mutates_var(block: &Block, var: &str) -> bool {
@@ -8092,5 +9696,126 @@ mod tests {
         assert_eq!(e1.sha256_hex, e2.sha256_hex);
         // Read-only param `a` must lower to zero-copy slice `&[i64]`!
         assert!(e1.rust_source.contains("pub fn sum_arr(a: &[i64]) -> i64"));
+    }
+
+    #[test]
+    fn abstraction_driven_dependent_reslice_and_nat_shift_soundness() {
+        let src = r#"
+            fn half_nat(x: Nat) -> Nat {
+              return (x * (x + 1)) / 2;
+            }
+            fn half_signed(x: Int) -> Int {
+              return x / 2;
+            }
+            fn scale_add(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+              let mut dst: unique Array<Float, n> = out;
+              for i in 0..n {
+                dst[i] = u[i] * 2.0;
+              }
+              return dst;
+            }
+        "#;
+        let emitted = emit_rust_from_source(src, &RustCodegenOptions::default()).expect("emit");
+        let rs = &emitted.rust_source;
+        // `Nat` division by 2 strength-reduces to `>> 1_u32`; signed `Int` MUST stay `/ (2_i64)`!
+        assert!(
+            rs.contains(">> 1_u32"),
+            "expected Nat / 2 strength reduction:\n{rs}"
+        );
+        assert!(
+            rs.contains("pub fn half_signed(x: i64) -> i64 {\n    return ((x) / (2_i64));"),
+            "signed Int / 2 must NOT be strength-reduced to shift:\n{rs}"
+        );
+        // Dependent `Array<Float, n>` emits safe entry reslicing + direct `usize` indexing + `&mut [f64]` helper!
+        assert!(
+            rs.contains("fn __qme_inplace_scale_add(n: i64, u: &[f64], dst: &mut [f64])"),
+            "expected unique pass-through &mut [f64] helper:\n{rs}"
+        );
+        assert!(
+            rs.contains("let u: &[f64] = &u[..__qme_len_n];")
+                && rs.contains("let dst: &mut [f64] = &mut dst[..__qme_len_n];"),
+            "expected safe dependent-length reslices:\n{rs}"
+        );
+        assert!(
+            rs.contains("dst[__qme_u_0] = ((u[__qme_u_0]) * (2.0_f64));"),
+            "expected direct usize loop-index addressing:\n{rs}"
+        );
+    }
+
+    #[test]
+    fn perceus_local_slab_reuse_and_pod_copy_struct_soundness() {
+        let src = r#"
+            struct PairU32 {
+              left: U32,
+              right: U32,
+            }
+            struct OwnedBox {
+              label: String,
+              count: Int,
+            }
+            fn scratch_step(n: Nat) -> Int {
+              let z: U32 = 0;
+              let mut buf: unique Array<PairU32, n> = Array::fill(n, PairU32 { left: z, right: z });
+              let p: PairU32 = buf[0];
+              let one: U32 = 1;
+              let next: U32 = p.left + one;
+              buf[0] = PairU32 { left: next, right: p.right };
+              let after: PairU32 = buf[0];
+              return after.left;
+            }
+            fn run_loop() -> Int {
+              let mut total: Int = 0;
+              for _i in 0..5 {
+                total = total + scratch_step(8);
+              }
+              return total;
+            }
+        "#;
+        let emitted = emit_rust_from_source(src, &RustCodegenOptions::default()).expect("emit");
+        let rs = &emitted.rust_source;
+        // POD struct `PairU32` derives `Copy`; `OwnedBox` (contains `String`) must NOT derive `Copy`.
+        assert!(
+            rs.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct PairU32"),
+            "expected POD Copy derive on PairU32:\n{rs}"
+        );
+        assert!(
+            rs.contains("#[derive(Debug, Clone, PartialEq)]\npub struct OwnedBox"),
+            "non-POD OwnedBox must NOT derive Copy:\n{rs}"
+        );
+        // Loop caller must hoist one reusable slab and callee must re-fill on every call (no stale reads!).
+        assert!(
+            rs.contains("let mut __qme_slab_scratch_step: Vec<PairU32> = Vec::new();"),
+            "expected hoisted Perceus slab in run_loop:\n{rs}"
+        );
+        assert!(
+            rs.contains("fn __qme_reuse_scratch_step(n: i64, __qme_slab: &mut Vec<PairU32>) -> i64")
+                && rs.contains("buf.fill(__qme_rinit);"),
+            "expected sound slab re-initialization in __qme_reuse_scratch_step:\n{rs}"
+        );
+
+        // Compile and execute the generated Rust to prove `run_loop() == 5` (NOT `1+2+3+4+5 = 15`!).
+        let tmp = std::env::temp_dir().join(format!("qme_slab_sound_{}", std::process::id()));
+        let rs_path = tmp.with_extension("rs");
+        let bin_path = tmp.with_extension("bin");
+        let full = format!("{rs}\nfn main() {{ println!(\"{{}}\", run_loop()); }}\n");
+        std::fs::write(&rs_path, &full).expect("write test rs");
+        let status = std::process::Command::new("rustc")
+            .args(["-C", "opt-level=2", "--edition=2024", "-o"])
+            .arg(&bin_path)
+            .arg(&rs_path)
+            .status()
+            .expect("spawn rustc");
+        assert!(status.success(), "rustc failed on generated slab reuse test:\n{full}");
+        let out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("run compiled binary");
+        let _ = std::fs::remove_file(&rs_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "5",
+            "Perceus slab reuse MUST reinitialize slice so 5 iterations sum to 5 (not stale 15)"
+        );
     }
 }

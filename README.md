@@ -569,7 +569,8 @@ QME enforces strict anti-cheat boundaries, but **it is pre-alpha research softwa
 ## Further Reading
 
 - **Milestone Verification Walkthrough & Receipts:** [`walkthrough.md`](walkthrough.md)
-- **Architecture Decision & Tradeoff Log (`ADR-001`–`ADR-028`):** [`docs/decisions.md`](docs/decisions.md)
+- **Abstractions-in-Action Case Studies (`spectral-norm` & `binary-trees-arena`):** [`docs/case_studies_abstractions.md`](docs/case_studies_abstractions.md)
+- **Architecture Decision & Tradeoff Log (`ADR-001`–`ADR-029`):** [`docs/decisions.md`](docs/decisions.md)
 - **Core-QME Kernel Calculus Grammar & Judgments (Frozen):** [`specs/core_qme_calculus.md`](specs/core_qme_calculus.md)
 - **Verified Semantic Zoom Contract (Frozen):** [`specs/semantic_zoom_contract.md`](specs/semantic_zoom_contract.md)
 - **Research Baseline & Literature Synthesis (Immutable):** [`docs/research_baseline.md`](docs/research_baseline.md)
