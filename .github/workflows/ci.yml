@@ -22,14 +22,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
   rust-and-governance:
     name: Pure-Rust Workspace, Clippy & Governance
     runs-on: ubuntu-latest
-    env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,6 +39,9 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-and-governance
+          cache-on-failure: true
       - name: Verify Stage A & Stage B Frozen SHA-256 Manifest
         run: sha256sum -c specs/SHA256SUMS
       - name: Build fail-closed qme-hooks release binary
@@ -61,6 +66,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: gate1-fuzz
+          cache-on-failure: true
       - name: Run Gate 1 Soundness Fuzzing (proptest + bolero across 7 frozen properties)
         env:
           PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '1024' || '512') }}
@@ -76,24 +84,28 @@ jobs:
         env:
           PROPTEST_CASES: ${{ github.event.inputs.proptest_cases || (github.event_name == 'schedule' && '128' || '64') }}
         run: |
-          cargo test --release -p qme-core --test algorithm_mapping_oracle -- --nocapture
-          cargo test --release -p qme-core --test roaring_and_aes_oracle -- --nocapture
-          cargo test --release -p qme-core --test carbon_stress_oracles -- --nocapture
-          cargo test --release -p qme-core --test boxless_trees_oracle -- --nocapture
-          cargo test --release -p qme-core --test m2_lang_features -- --nocapture
-          cargo test --release -p qme-core --test m25_credibility_fixes -- --nocapture
-          cargo test --release -p qme-core --test m3_channel_oracle -- --nocapture
-          cargo test --release -p qme-core --test m4_types_and_clbg -- --nocapture
-          cargo test --release -p qme-core --test m4_soundness_smt -- --nocapture
-          cargo test --release -p qme-core --test m4_compiled_effects -- --nocapture
-          cargo test --release -p qme-core --test m4_user_handlers_and_io -- --nocapture
-          cargo test --release -p qme-core --test m5_functional_lazy -- --nocapture
-          cargo test --release -p qme-harness --test m4_cranelift_tests -- --nocapture
-          cargo test --release -p qme-harness --test m5_cli_tests -- --nocapture
-          cargo test --release -p qme-harness --test m5_lsp_tests -- --nocapture
+          cargo test --release -p qme-core \
+            --test algorithm_mapping_oracle \
+            --test roaring_and_aes_oracle \
+            --test carbon_stress_oracles \
+            --test boxless_trees_oracle \
+            --test m2_lang_features \
+            --test m25_credibility_fixes \
+            --test m3_channel_oracle \
+            --test m4_types_and_clbg \
+            --test m4_soundness_smt \
+            --test m4_compiled_effects \
+            --test m4_user_handlers_and_io \
+            --test m5_functional_lazy \
+            --test tree_perf_bench \
+            --test native_codegen_bench \
+            -- --nocapture
+          cargo test --release -p qme-harness \
+            --test m4_cranelift_tests \
+            --test m5_cli_tests \
+            --test m5_lsp_tests \
+            -- --nocapture
           cargo test --release -p qme-web -- --nocapture
-          cargo test --release -p qme-core --test tree_perf_bench -- --nocapture
-          cargo test --release -p qme-core --test native_codegen_bench -- --nocapture
           cargo test --release -p qme-salsa --test cross_module_compile_scale -- --nocapture
       - name: Run Gate 3 Systems, Incremental Salsa, Semantic Zoom & Wasm32 Benchmarks
         run: |
@@ -107,21 +119,44 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install elan & Lean 4 v4.37.0
+        with:
+          key: gate2-lean-doppio
+          cache-on-failure: true
+      - name: Cache elan & Lean 4 v4.37.0 toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('proofs/lean-toolchain') }}
+      - name: Install elan & Lean 4 v4.37.0 (on cache miss)
         run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.0
+          else
+            echo "Restored elan + Lean 4 from cache: $($HOME/.elan/bin/lean --version)"
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Cache Lean 4 .lake build
         uses: actions/cache@v4
         with:
           path: proofs/.lake/build
           key: lean4-v4.37.0-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.toml', 'proofs/**/*.lean') }}
-      - name: Fetch & SHA-256 verify pinned leanprover/doppio
+          restore-keys: |
+            lean4-v4.37.0-
+      - name: Cache pinned leanprover/doppio binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/core-qme/bin
+          key: doppio-${{ runner.os }}-ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa
+      - name: Fetch (on cache miss) & SHA-256 verify pinned leanprover/doppio
         run: |
           mkdir -p "$HOME/.cache/core-qme/bin"
-          curl -sSfL "https://raw.githubusercontent.com/leanprover/doppio/519cff12133ef034313107a7b46c8822be52f905/checker/bin/doppio" \
-            -o "$HOME/.cache/core-qme/bin/doppio"
-          chmod +x "$HOME/.cache/core-qme/bin/doppio"
+          if [ ! -x "$HOME/.cache/core-qme/bin/doppio" ]; then
+            curl -sSfL "https://raw.githubusercontent.com/leanprover/doppio/519cff12133ef034313107a7b46c8822be52f905/checker/bin/doppio" \
+              -o "$HOME/.cache/core-qme/bin/doppio"
+            chmod +x "$HOME/.cache/core-qme/bin/doppio"
+          else
+            echo "Restored pinned doppio from cache"
+          fi
           echo "ad803a392c206e5ace44983dac0fac5e2b6b59371b280e47b41e69c58fa17bfa  $HOME/.cache/core-qme/bin/doppio" | sha256sum -c -
       - name: Run Gate 2 (lake build + AxiomAudit + leanexport + con-ron --compare + doppio)
         run: |

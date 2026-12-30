@@ -17,6 +17,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      TRUNK_VERSION: "0.21.14"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,14 +33,29 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: pages-wasm
+          cache-on-failure: true
 
-      - name: Install Trunk
-        env:
-          TRUNK_VERSION: "0.21.14"
+      - name: Cache Trunk binary & wasm-bindgen/wasm-opt tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/trunk
+            ~/.cache/trunk
+          key: trunk-${{ runner.os }}-v0.21.14-${{ hashFiles('Cargo.lock', 'Trunk.static.toml') }}
+          restore-keys: |
+            trunk-${{ runner.os }}-v0.21.14-
+
+      - name: Install Trunk (on cache miss)
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/bin/trunk" ]; then
+            curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz -C "$HOME/.local/bin"
+          else
+            echo "Restored Trunk from cache"
+          fi
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/trunk" --version
 

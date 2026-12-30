@@ -181,6 +181,16 @@ fn commit_checked(
 
 ---
 
+## Why All This Type Theory? Watch Verified Semantic Zoom (`382 LOC → 13 LOC`)
+
+Why combine QTT linearity, 3-axis OxCaml modes, lexical modal effects, Event-B witnesses, and proof-carrying SMT in one language? **So you can write zero-allocation, native-speed systems code — and zoom out to a tiny, machine-checked mathematical spec (`29.38×` smaller) with `0 B` runtime overhead.**
+
+Watch the live-verified 4-layer bounded channel ([`examples/async_channel_l3.qme`](examples/async_channel_l3.qme)) collapse step-by-step from a 382-line Perceus ring buffer (`L0`) into an unrolled sequence (`L1`), a colorless-async fiber session (`L2`), and a 13-line pure FIFO contract (`L3`) — or **[try the interactive Semantic Zoom slider live in your browser](https://prasincs.github.io/qme/zoom)**:
+
+![QME Verified Semantic Zoom L0 to L3 Walkthrough](docs/assets/semantic_zoom_demo.gif)
+
+---
+
 ## Core Design Goals: Expressive High-Performance Code
 
 QME is built around two practical goals that mainstream systems languages rarely achieve simultaneously: **making high-performance systems code dramatically more expressive without sacrificing native speed**, and **separating mathematical algorithms from target-specific representation and optimization**.

@@ -76,3 +76,15 @@ Key material for a **"What Our 71 Lean 4 Theorems Actually Prove (and What They 
 Key material for a **"Zero-JS Language Playground & WebMCP Browser Verification"** post (Issue `#3`):
 - Exact `prasincs/akshar` pure-Rust web wrapper (`Leptos 0.8` CSR + `Trunk` + `[profile.wasm-release]` + GitHub Pages + Netlify PR previews) running real `.qme` → `.wasm` showcase modules AND the full `qme-core` + `qme-smt` + `qme-viz` workbench locally in the browser.
 - Built-in **WebMCP (`navigator.modelContext` + `window.__qmeWebMcp`)** in pure Rust (`wasm-bindgen`, `#![forbid(unsafe_code)]`) enabling deterministic AI-agent browser verification and recorded usage videos for every web feature.
+
+---
+
+## 7. Post-Public Head-to-Head vs. `anomalyco/blood-benchmarks@510e46f` (Issue `#12`)
+
+Measured immediately after flipping `prasincs/qme` public on `Intel(R) Xeon(R) CPU @ 2.30GHz` (`rustc 1.100.0`, `gcc 13.3.0`, 3 paired ABBA rounds after warmup):
+- **`nbody` (`N = 5,000,000`):** QME `391.65 ms` vs. verbatim `blood-benchmarks` C `-O3 -march=native` `534.31 ms` (**`0.733×`**, `1.36×` faster, `EXACT` 9-decimal parity).
+- **`fannkuch-redux` (`N = 10`):** QME `345.09 ms` vs. C `-O3` `362.23 ms` (**`0.953×`**, `1.05×` faster, `EXACT`).
+- **`spectral-norm` (`N = 2,500`):** QME `471.75 ms` vs. C `-O3` `402.85 ms` (**`1.171×`**, `EXACT`, full Rust bounds checks retained).
+- **`binary-trees-arena` (`N = 16`):** QME `145.89 ms` vs. C `c_arena.c` `53.56 ms` (`2.724×` — honest algorithmic caveat: `c_arena.c` reuses a single persistent slab across depths while QME's `clbg_binary_trees_arena.qme` allocates a fresh `Vec<i64>` per tree and matches safe Rust at `0.982×`).
+- **Full v0.1 Launch Receipts:** `Gate 3 PASS [KEEP]` (`bench/results.jsonl`), `1M LOC` Salsa `18.83–20.92 ms` (`0.170 ms` warm no-op, `0` downstream), Cranelift `27.76–49.79 ms` (`4.45×–10.73×` faster than `rustc`), `#![no_std]` Wasm `20,567 B` raw / `8,171 B` gz (`1.93×` smaller than Rust `std` `cdylib`).
+
