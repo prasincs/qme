@@ -227,7 +227,11 @@ pub fn check_program(program: &Program) -> CheckReport {
         functions: checker.functions,
         verified_edges: checker.verified_edges,
         verified_chains: checker.verified_chains,
-        debug_zooms: checker.debug_zooms,
+        debug_zooms: {
+            let mut zooms = checker.debug_zooms;
+            crate::lang::debug_zoom::downgrade_recursive_cycles(&mut zooms);
+            zooms
+        },
         smt_discharged: checker.smt_discharged,
         proven_no_overflow: checker.proven_no_overflow,
     }

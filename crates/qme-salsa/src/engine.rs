@@ -2098,6 +2098,8 @@ impl QmeSalsaDb {
                 }
             }
 
+            qme_core::lang::debug_zoom::downgrade_recursive_cycles(&mut debug_zooms);
+
             // Preserve BTreeMap effect ordering to match `qme_core::lang::check_program`.
             effects.sort_by(|a, b| a.name.cmp(&b.name));
 

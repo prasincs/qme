@@ -71,9 +71,9 @@ fn print_help(bin_name: &str) {
     println!("Usage:");
     println!("  {bin_name} check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & type/mode/QTT/SMT check with caret diagnostics");
-    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128] [--overflow trap|wrap]");
+    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Compile or evaluate and execute a `.qme` entrypoint");
-    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap]");
+    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Build a Grade-0-erased native ELF or wasm32 binary (alias for `compile`)");
     println!("  {bin_name} test [<dir>]             Run `.qme` examples & adversarial soundness suite (alias for `suite`)");
     println!("  {bin_name} viz <file.qme> [-o|--out <out.html>]");
@@ -139,10 +139,14 @@ fn print_debug_zoom(report: &CheckReport) {
         );
     }
     if !report.verified_edges.is_empty() || !report.verified_chains.is_empty() {
-        println!("\n--- Opt-In Explicit Verified Semantic Zoom (Prop_0) ---");
+        println!(
+            "\n--- Opt-In Explicit Semantic Zoom Contracts (Prop_0 — {}) ---",
+            qme_core::zoom::ZOOM_CONTRACT_CAVEAT
+        );
         for ve in &report.verified_edges {
             println!(
-                "  [VERIFIED {}] {} ({} <= {})",
+                "  [{} {}] {} ({} <= {})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 ve.badge(),
                 ve.edge().name,
                 ve.edge().source_layer,
@@ -151,7 +155,8 @@ fn print_debug_zoom(report: &CheckReport) {
         }
         for vc in &report.verified_chains {
             println!(
-                "  [VERIFIED CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                "  [{} CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 vc.composite_badge(),
                 vc.edges().len(),
                 vc.used_ts_lift_under_live()
@@ -477,6 +482,10 @@ fn compile_rust_binary_quiet(
     int_width: IntWidth,
     bin_out: &Path,
 ) -> Result<(), String> {
+    qme_harness::playground::reject_unlinked_externs(
+        source,
+        CLI_MOCK_EXTERNS.load(Ordering::Relaxed),
+    )?;
     let entry_fn = select_entry_fn(program, entry)?;
     let has_qme_main = program
         .items
@@ -637,6 +646,9 @@ fn run_qme_file_cli(
 /// Set once from `--overflow wrap` before dispatch; default is trapping arithmetic.
 static CLI_OVERFLOW_WRAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set once from `--mock-externs` before dispatch.
+static CLI_MOCK_EXTERNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn cli_overflow() -> OverflowMode {
     if CLI_OVERFLOW_WRAP.load(Ordering::Relaxed) {
         OverflowMode::Wrap
@@ -670,6 +682,10 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--mock-externs") {
+        CLI_MOCK_EXTERNS.store(true, Ordering::Relaxed);
+        args.remove(pos);
     }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help(bin_name);
@@ -796,7 +812,11 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             let mut backend = "rust".to_string();
             let mut opt_level = "speed".to_string();
             let mut emit_obj: Option<PathBuf> = None;
-            let mut opts = CompileOptions { overflow: cli_overflow(), ..CompileOptions::default() };
+            let mut opts = CompileOptions {
+                overflow: cli_overflow(),
+                mock_externs: CLI_MOCK_EXTERNS.load(Ordering::Relaxed),
+                ..CompileOptions::default()
+            };
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {

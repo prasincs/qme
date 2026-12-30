@@ -1,0 +1,13 @@
+// Adversarial #41: a structurally valid `zoom` contract is not a refinement proof (ADR-030).
+//
+// `not_sort` is `n + 1`; it does not refine `SortedSpec`. The edge still passes `qme check`
+// because the checker validates contract STRUCTURE only (layers resolve, the invariant and
+// witness are pure `Prop_0` over real bindings, the badge composes). Nothing here proves
+// `not_sort ⊑ SortedSpec`, so tooling must label the edge `CONTRACT-CHECKED`, never `VERIFIED`.
+// Expected: checks clean; every surface prints `CONTRACT-CHECKED TS` plus the caveat.
+
+spec SortedSpec { op sort(xs: Seq<Int>) -> Seq<Int>; }
+
+fn not_sort(n: Int) -> Int { n + 1 }
+
+zoom Lie: not_sort <=[TS] SortedSpec { invariant n == n; witness w := n; }

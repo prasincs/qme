@@ -15,7 +15,8 @@ use std::fmt;
 pub enum AutoBadge {
     /// Straight-line code or every loop carries a `decreases` termination measure (heuristic, unproven).
     AutoTs,
-    /// Contains at least one unbounded `loop` or `while` without a `decreases` measure.
+    /// Contains an unbounded `loop`/`while`, or sits on a recursive call cycle, without a
+    /// `decreases` measure.
     AutoTiUnproven,
 }
 
@@ -23,7 +24,7 @@ impl fmt::Display for AutoBadge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AutoTs => write!(f, "AUTO [TS — debug projection, unproven]"),
-            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop, unproven]"),
+            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop or recursion, unproven]"),
         }
     }
 }
@@ -46,6 +47,38 @@ pub struct InferredDebugZoom {
     pub surviving_public_effects: Vec<String>,
     pub collapsed_internal_summary: Vec<String>,
     pub caller_obligations: Vec<String>,
+    /// Names called from the body (call-graph edges for recursion detection).
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// Whether the function body carries a top-level `proof { decreases ...; }` measure.
+    #[serde(default)]
+    pub has_decreases: bool,
+}
+
+/// Downgrades every function on a call cycle without a `decreases` measure to
+/// [`AutoBadge::AutoTiUnproven`]: `fn spin(n) { spin(n) }` has no loop but does not terminate.
+pub fn downgrade_recursive_cycles(zooms: &mut [InferredDebugZoom]) {
+    let graph: std::collections::BTreeMap<&str, &[String]> =
+        zooms.iter().map(|z| (z.fn_name.as_str(), z.calls.as_slice())).collect();
+    let on_cycle = |start: &str| {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<&str> = graph.get(start).into_iter().flat_map(|c| c.iter()).map(String::as_str).collect();
+        while let Some(f) = stack.pop() {
+            if f == start {
+                return true;
+            }
+            if seen.insert(f) {
+                stack.extend(graph.get(f).into_iter().flat_map(|c| c.iter()).map(String::as_str));
+            }
+        }
+        false
+    };
+    let cyclic: Vec<bool> = zooms.iter().map(|z| !z.has_decreases && on_cycle(&z.fn_name)).collect();
+    for (z, c) in zooms.iter_mut().zip(cyclic) {
+        if c {
+            z.auto_badge = AutoBadge::AutoTiUnproven;
+        }
+    }
 }
 
 /// Infers a 3-level `Obs_0` Debug Zoom projection directly from a `.qme` [`FnDecl`].
@@ -70,7 +103,9 @@ pub fn infer_debug_zoom(f: &FnDecl) -> InferredDebugZoom {
 
     collector.walk_block(&f.body);
 
-    let auto_badge = if collector.unbounded_loops > 0 {
+    let has_decreases = has_proof_decreases(&f.body);
+    let self_recursive = collector.calls.contains(&f.name) && !has_decreases;
+    let auto_badge = if collector.unbounded_loops > 0 || self_recursive {
         AutoBadge::AutoTiUnproven
     } else {
         AutoBadge::AutoTs
@@ -124,6 +159,8 @@ pub fn infer_debug_zoom(f: &FnDecl) -> InferredDebugZoom {
         surviving_public_effects: f.effects.clone(),
         collapsed_internal_summary: collapsed,
         caller_obligations,
+        calls: collector.calls.into_iter().collect(),
+        has_decreases,
     }
 }
 
@@ -132,6 +169,7 @@ struct DebugZoomCollector {
     stmts: usize,
     loops: usize,
     unbounded_loops: usize,
+    calls: BTreeSet<String>,
     obs_probes: usize,
     unique_set: BTreeSet<String>,
     internal_unique: BTreeSet<String>,
@@ -277,7 +315,13 @@ impl DebugZoomCollector {
             Expr::Unary { operand, .. } => {
                 self.walk_expr(operand);
             }
-            Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
+            Expr::Call { callee, args, .. } => {
+                self.calls.insert(callee.clone());
+                for a in args {
+                    self.walk_expr(a);
+                }
+            }
+            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
                 for a in args {
                     self.walk_expr(a);
                 }

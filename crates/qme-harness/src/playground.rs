@@ -43,6 +43,35 @@ pub struct CompileOptions {
     pub target_wasm32: bool,
     /// Integer overflow behaviour of compiled code (`--overflow trap|wrap`, default `trap`).
     pub overflow: qme_core::codegen_rust::OverflowMode,
+    /// Allow compiling `extern fn` declarations to recording test doubles (`--mock-externs`).
+    pub mock_externs: bool,
+}
+
+/// `extern fn` has no real linkage yet: the Rust backend lowers it to a recording test double
+/// whose `Bool` result is guessed from the function's *name* (so `verify_signature` answers
+/// `true`). Compiling that into a user-facing binary must be an explicit choice.
+pub fn reject_unlinked_externs(source: &str, mock_externs: bool) -> Result<(), String> {
+    if mock_externs {
+        return Ok(());
+    }
+    let Ok(program) = qme_core::lang::parse_program(source) else {
+        return Ok(()); // parse errors are reported by the normal check path
+    };
+    let names: Vec<&str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            qme_core::lang::ast::Item::ExternFn(ef) => Some(ef.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "E-Extern-Unlinked: `extern fn` {} has no host implementation; the compiled backend would substitute a test double that returns a default value (`Bool` results default to `true` unless the name contains `fail`/`err`/`cancel`/`abort`). Pass `--mock-externs` to compile with test doubles anyway",
+        names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 impl Default for CompileOptions {
@@ -55,6 +84,7 @@ impl Default for CompileOptions {
             no_std: false,
             target_wasm32: false,
             overflow: qme_core::codegen_rust::OverflowMode::Trap,
+            mock_externs: false,
         }
     }
 }
@@ -174,10 +204,14 @@ fn print_debug_zoom(report: &CheckReport) {
         );
     }
     if !report.verified_edges.is_empty() || !report.verified_chains.is_empty() {
-        println!("\n--- Opt-In Explicit Verified Semantic Zoom (Prop_0) ---");
+        println!(
+            "\n--- Opt-In Explicit Semantic Zoom Contracts (Prop_0 — {}) ---",
+            qme_core::zoom::ZOOM_CONTRACT_CAVEAT
+        );
         for ve in &report.verified_edges {
             println!(
-                "  [VERIFIED {}] {} ({} <= {})",
+                "  [{} {}] {} ({} <= {})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 ve.badge(),
                 ve.edge().name,
                 ve.edge().source_layer,
@@ -186,7 +220,8 @@ fn print_debug_zoom(report: &CheckReport) {
         }
         for vc in &report.verified_chains {
             println!(
-                "  [VERIFIED CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                "  [{} CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 vc.composite_badge(),
                 vc.edges().len(),
                 vc.used_ts_lift_under_live()
@@ -408,6 +443,7 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
     let source = fs::read_to_string(path)
         .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let title = path.display().to_string();
+    reject_unlinked_externs(&source, opts.mock_externs)?;
     let codegen_opts = RustCodegenOptions {
         int_width: opts.int_width,
         fold_comptime: true,

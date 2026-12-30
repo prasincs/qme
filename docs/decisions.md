@@ -453,3 +453,18 @@ Status legend:
   3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
 - **Backtrack / Migration Path:**
   - Elision is an optimization layered on trapping: clearing `proven_no_overflow` restores check-everything behaviour without touching soundness. `OverflowMode` and `--overflow` are additive.
+
+---
+
+## ADR-030: Labels Claim Only What Was Checked (`CONTRACT-CHECKED` Zoom, Recursion-Aware `AUTO` Badge, No Silent `extern fn` Mocks)
+- **Decision ID & Status:** `ADR-030` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Three surfaces overstated what the toolchain had established:
+  1. **`zoom` edges printed `[VERIFIED TS]`** for any structurally valid contract. `examples/adversarial/41_zoom_contract_is_not_a_refinement_proof.qme` (`not_sort` is `n + 1`, with `invariant n == n`) passed and was labelled verified. The checker validates layer resolution, `Prop_0` purity and scoping of `invariant`/`witness`, badge composition, `once` discharge, and context-local handlers; it does not prove refinement, and `proofs/SemanticZoom/` is hand-written rather than derived from `.qme` source. CLI and HTML now print `CONTRACT-CHECKED <badge>` with the caveat "structure checked; refinement proof is not machine-linked to this source" (`qme_core::zoom::ZOOM_CONTRACT_STATUS`). This narrows `ADR-012`'s "upgraded to `VERIFIED`" wording to edges that are actually tied to a kernel-checked theorem, which no tool does yet.
+  2. **`AUTO [TS]` ignored recursion.** `fn spin(n) { spin(n) }` has no loop and was badged terminating. Functions on a call cycle (self or mutual) without a top-level `proof { decreases ...; }` now get `AUTO [TI — WARNING: unbounded loop or recursion, unproven]`.
+  3. **`extern fn` compiled to a name-guessing stub.** The Rust backend lowers `extern fn` to a recording test double whose `Bool` result defaults to `true` unless the name contains `fail`/`err`/`cancel`/`abort`, so `extern fn verify_signature(..) -> Bool` answered `true` in a compiled binary while `eval` rejected the program. `qme run`/`qme build` now fail with `E-Extern-Unlinked` unless `--mock-externs` is passed. Library callers (`emit_rust_binary_source`, used by oracle tests and Gate 3 with explicit `__qme_extern_*` controls) are unchanged.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to restore a `VERIFIED` label: a `zoom` edge names a Lean theorem in `proofs/` whose statement is generated from, or checked against, the `.qme` layers and Gate 2 accepts it.
+  2. Structural recursion over ADTs is now flagged `TI` until annotated; if that proves too noisy, add a structural-descent check rather than reverting to `TS`.
+  3. `--mock-externs` goes away for a target once `extern fn` has real linkage there (Wasm host imports first).
+- **Backtrack / Migration Path:**
+  - All three are presentation or CLI-policy changes outside frozen `specs/`; the `CheckReport` fields `verified_edges`/`verified_chains` keep their names for API stability.
