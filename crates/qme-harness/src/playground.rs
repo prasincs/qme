@@ -8,6 +8,7 @@
 
 use qme_core::codegen_rust::{
     IntWidth, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+    emit_rust_no_std_from_source, emit_wasm_no_std_crate,
 };
 use qme_core::lang::{
     CheckReport, FnDecl, Item, TypeKind, build_fn_tables, check_program, check_source,
@@ -31,13 +32,15 @@ pub struct CheckOptions {
     pub viz_html: Option<PathBuf>,
 }
 
-/// Options for `qme-harness compile`.
+/// Options for `qme-harness compile` / `qme build`.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub emit_rust: Option<PathBuf>,
     pub out_bin: Option<PathBuf>,
     pub int_width: IntWidth,
     pub entry: Option<String>,
+    pub no_std: bool,
+    pub target_wasm32: bool,
 }
 
 impl Default for CompileOptions {
@@ -47,6 +50,8 @@ impl Default for CompileOptions {
             out_bin: None,
             int_width: IntWidth::I64,
             entry: None,
+            no_std: false,
+            target_wasm32: false,
         }
     }
 }
@@ -415,18 +420,24 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
     let mut printed_telemetry = false;
 
     if let Some(rust_out) = &opts.emit_rust {
-        let emitted = emit_rust_from_source(&source, &codegen_opts)?;
+        let emitted = if opts.no_std {
+            emit_rust_no_std_from_source(&source, &codegen_opts)?
+        } else {
+            emit_rust_from_source(&source, &codegen_opts)?
+        };
         ensure_parent_dir(rust_out)?;
         fs::write(rust_out, &emitted.rust_source)
             .map_err(|e| format!("failed to write `{}`: {e}", rust_out.display()))?;
         println!(
-            "[RUST] Wrote Grade-0-erased Rust ({} bytes) to {}",
+            "[RUST] Wrote Grade-0-erased{} Rust ({} bytes) to {}",
+            if opts.no_std { " #![no_std]" } else { "" },
             emitted.rust_source.len(),
             rust_out.display()
         );
         println!(
-            "  int_width={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+            "  int_width={} | no_std={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
             width_label,
+            opts.no_std,
             emitted.erased_obs_stmts,
             emitted.folded_comptime_calls,
             emitted.sha256_hex
@@ -438,11 +449,115 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
         let parsed = parse_program(&source)
             .map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
         let entry = select_entry_fn(&parsed, opts.entry.as_deref(), path)?;
+        let ret_is_unit = matches!(entry.ret_ty.kind, TypeKind::Unit);
+
+        if opts.target_wasm32 {
+            let emitted = if opts.no_std {
+                emit_rust_no_std_from_source(&source, &codegen_opts)?
+            } else {
+                emit_rust_from_source(&source, &codegen_opts)?
+            };
+            if !printed_telemetry {
+                println!(
+                    "  target=wasm32 | int_width={} | no_std={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+                    width_label,
+                    opts.no_std,
+                    emitted.erased_obs_stmts,
+                    emitted.folded_comptime_calls,
+                    emitted.sha256_hex
+                );
+            }
+            let entry_call = match &entry.ret_ty.kind {
+                TypeKind::Unit => format!("__qme_mod::{}();\n    0_i64", entry.name),
+                TypeKind::Bool => format!("if __qme_mod::{}() {{ 1_i64 }} else {{ 0_i64 }}", entry.name),
+                TypeKind::Float => format!("__qme_mod::{}().to_bits() as i64", entry.name),
+                TypeKind::Int
+                | TypeKind::Nat
+                | TypeKind::I64
+                | TypeKind::U64
+                | TypeKind::U32
+                | TypeKind::U8
+                | TypeKind::Usize => format!("__qme_mod::{}() as i64", entry.name),
+                _ => format!("let _ = core::hint::black_box(__qme_mod::{}());\n    0_i64", entry.name),
+            };
+            let entry_wrapper = format!(
+                "#[unsafe(no_mangle)]\npub extern \"C\" fn qme_entry() -> i64 {{\n    {entry_call}\n}}\n"
+            );
+            let crate_src = if opts.no_std {
+                emit_wasm_no_std_crate(&[("__qme_mod", emitted.rust_source.as_str())], &entry_wrapper)
+            } else {
+                let mut s = String::from(
+                    "#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, non_camel_case_types, clippy::all)]\n#[forbid(unsafe_code)]\npub mod __qme_mod {\n",
+                );
+                for line in emitted.rust_source.lines() {
+                    let t = line.trim();
+                    if t == "#![forbid(unsafe_code)]" || t.starts_with("#![allow(") {
+                        continue;
+                    }
+                    s.push_str("    ");
+                    s.push_str(line);
+                    s.push('\n');
+                }
+                s.push_str("}\n\n");
+                s.push_str(&entry_wrapper);
+                s
+            };
+
+            ensure_parent_dir(bin_out)?;
+            let seq = COMPILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("qme_wasm");
+            let tmp_rs = std::env::temp_dir().join(format!("qme_wasm_compile_{stem}_{pid}_{seq}.rs"));
+            fs::write(&tmp_rs, &crate_src)
+                .map_err(|e| format!("failed to write temp Wasm Rust `{}`: {e}", tmp_rs.display()))?;
+            let output = Command::new("rustc")
+                .args([
+                    "--target=wasm32-unknown-unknown",
+                    "--crate-type=cdylib",
+                    "-C",
+                    "opt-level=z",
+                    "-C",
+                    "lto=fat",
+                    "-C",
+                    "panic=abort",
+                    "-C",
+                    "strip=symbols",
+                    "--edition=2024",
+                ])
+                .arg("-o")
+                .arg(bin_out)
+                .arg(&tmp_rs)
+                .output();
+            let _ = fs::remove_file(&tmp_rs);
+            let output = output.map_err(|e| format!("failed to spawn `rustc` for wasm32: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "rustc wasm32 failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let wasm_len = fs::metadata(bin_out).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "[WASM] Compiled {} `wasm32-unknown-unknown` cdylib to {} ({wasm_len} bytes, export=qme_entry -> {}())",
+                if opts.no_std { "#![no_std]" } else { "std" },
+                bin_out.display(),
+                entry.name
+            );
+            return Ok(true);
+        }
+
+        if opts.no_std {
+            return Err(
+                "`--no-std` binary output requires `--target wasm32` (or use `--emit-rust <out.rs>` for a portable `#![no_std]` Rust module)".to_string(),
+            );
+        }
+
         let has_qme_main = parsed
             .items
             .iter()
             .any(|item| matches!(item, Item::Fn(f) if !f.ret_ty.is_view() && f.name == "main"));
-        let ret_is_unit = matches!(entry.ret_ty.kind, TypeKind::Unit);
 
         let bin_emitted = if !has_qme_main {
             let main_body = if ret_is_unit {
@@ -518,14 +633,20 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
     }
 
     if !printed_telemetry {
-        let emitted = emit_rust_from_source(&source, &codegen_opts)?;
+        let emitted = if opts.no_std {
+            emit_rust_no_std_from_source(&source, &codegen_opts)?
+        } else {
+            emit_rust_from_source(&source, &codegen_opts)?
+        };
         println!(
-            "[OK]   Checked & lowered Grade-0-erased Rust ({} bytes; pass `--emit-rust <out.rs>` or `--out <bin>` to write artifacts)",
+            "[OK]   Checked & lowered Grade-0-erased{} Rust ({} bytes; pass `--emit-rust <out.rs>` or `--out <bin>` to write artifacts)",
+            if opts.no_std { " #![no_std]" } else { "" },
             emitted.rust_source.len()
         );
         println!(
-            "  int_width={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
+            "  int_width={} | no_std={} | erased_obs_stmts={} | folded_comptime_calls={} | sha256_hex={}",
             width_label,
+            opts.no_std,
             emitted.erased_obs_stmts,
             emitted.folded_comptime_calls,
             emitted.sha256_hex
@@ -697,6 +818,7 @@ mod tests {
             out_bin: Some(bin_out.clone()),
             int_width: IntWidth::I64,
             entry: None,
+            ..CompileOptions::default()
         };
         let ok = run_compile_file(&qme_path, &opts).expect("compile clbg_fannkuch.qme");
         assert!(ok);

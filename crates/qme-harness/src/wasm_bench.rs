@@ -25,6 +25,7 @@
 
 use qme_core::codegen_rust::{
     IntWidth, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+    emit_rust_no_std_from_source, emit_wasm_no_std_crate,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,20 @@ use std::time::Instant;
 const WASM_RUSTC_FLAGS: &[&str] = &[
     "--target=wasm32-unknown-unknown",
     "--crate-type=bin",
+    "-C",
+    "opt-level=z",
+    "-C",
+    "lto=fat",
+    "-C",
+    "panic=abort",
+    "-C",
+    "strip=symbols",
+    "--edition=2024",
+];
+
+const WASM_NO_STD_RUSTC_FLAGS: &[&str] = &[
+    "--target=wasm32-unknown-unknown",
+    "--crate-type=cdylib",
     "-C",
     "opt-level=z",
     "-C",
@@ -83,6 +98,23 @@ pub struct WasmWorkloadComparison {
     pub code_ratio: f64,
 }
 
+/// Paired `.wasm` size comparison for optional `#![no_std]` Core-QME codegen against both
+/// default `std` Rust and equivalent `#![no_std]` Rust (sharing the same allocator shim).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NoStdWasmComparison {
+    pub name: String,
+    pub qme_no_std: WasmArtifactSize,
+    pub rust_no_std: WasmArtifactSize,
+    pub rust_std_raw_bytes: u64,
+    pub rust_std_gzip_bytes: u64,
+    /// `qme_no_std.gzip_bytes / rust_std_gzip_bytes` (< 1.0 means smaller than default Rust `std`).
+    pub gzip_ratio_vs_rust_std: f64,
+    /// `rust_std_gzip_bytes / qme_no_std.gzip_bytes` (> 1.0 means `N×` smaller than default Rust `std`).
+    pub gzip_smaller_vs_rust_std: f64,
+    /// `qme_no_std.gzip_bytes / rust_no_std.gzip_bytes` (apples-to-apples `#![no_std]` parity).
+    pub gzip_ratio_vs_rust_no_std: f64,
+}
+
 /// Provable `0 B` Grade-0 erasure verification on a real `.wasm` binary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Grade0WasmVerification {
@@ -107,6 +139,10 @@ pub struct WasmBenchReport {
     pub workloads: Vec<WasmWorkloadComparison>,
     pub combined_6_workloads: WasmWorkloadComparison,
     pub grade0_verifications: Vec<Grade0WasmVerification>,
+    pub no_std_empty_wasm_baseline: WasmArtifactSize,
+    pub no_std_workloads: Vec<NoStdWasmComparison>,
+    pub no_std_combined_6_workloads: NoStdWasmComparison,
+    pub no_std_grade0_fe25519: Grade0WasmVerification,
     pub all_passed: bool,
     pub failures: Vec<String>,
     pub elapsed_secs: f64,
@@ -483,6 +519,136 @@ std::hint::black_box(acc);
     check_grade0_result(&g0_fe, &mut failures);
     grade0_verifications.push(g0_fe);
 
+    // 3. Optional `#![no_std]` Wasm32 Profile (`--crate-type=cdylib` + isolated `__qme_runtime_tcb`
+    //    allocator/panic shim; all user `.qme` modules strictly `#[forbid(unsafe_code)]`).
+    let no_std_empty_src = emit_wasm_no_std_crate(
+        &[],
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn qme_noop() -> i64 { 0 }\n",
+    );
+    let no_std_empty_wasm_baseline = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        "nostd_empty_baseline",
+        &no_std_empty_src,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
+
+    let mut no_std_workloads = Vec::with_capacity(specs.len());
+    let mut no_std_qme_mods: Vec<(&str, String)> = Vec::with_capacity(specs.len());
+    let mut no_std_rust_mods: Vec<(&str, String)> = Vec::with_capacity(specs.len());
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let qme_src = fs::read_to_string(repo_root.join(spec.qme_rel_path))
+            .map_err(|e| format!("failed to read `{}`: {e}", spec.qme_rel_path))?;
+        let opts = RustCodegenOptions {
+            int_width: spec.int_width,
+            fold_comptime: true,
+            emit_forbid_unsafe: true,
+        };
+        let emitted = emit_rust_no_std_from_source(&qme_src, &opts)
+            .map_err(|e| format!("Core-QME no_std codegen failed for `{}`: {e}", spec.qme_rel_path))?;
+
+        let rust_no_std_mod = format!("use alloc::{{vec, vec::Vec}};\n{}", spec.rust_baseline);
+        let single_entry = build_single_no_std_cdylib_entry(spec);
+
+        let qme_single_rs =
+            emit_wasm_no_std_crate(&[(spec.mod_name, emitted.rust_source.as_str())], &single_entry);
+        let rust_single_rs =
+            emit_wasm_no_std_crate(&[(spec.mod_name, rust_no_std_mod.as_str())], &single_entry);
+
+        let qme_art = compile_wasm32_with_flags_and_measure(
+            tmp_dir,
+            &format!("nostd_single_qme_{}", spec.name),
+            &qme_single_rs,
+            WASM_NO_STD_RUSTC_FLAGS,
+        )?;
+        let rust_art = compile_wasm32_with_flags_and_measure(
+            tmp_dir,
+            &format!("nostd_single_rust_{}", spec.name),
+            &rust_single_rs,
+            WASM_NO_STD_RUSTC_FLAGS,
+        )?;
+
+        if qme_art.code_section_bytes <= no_std_empty_wasm_baseline.code_section_bytes {
+            failures.push(format!(
+                "no_std workload `{}` Wasm Code section ({} B) did not exceed no_std empty floor ({} B)",
+                spec.name, qme_art.code_section_bytes, no_std_empty_wasm_baseline.code_section_bytes
+            ));
+        }
+
+        let rust_std_ref = &workloads[idx].rust_baseline;
+        no_std_workloads.push(make_no_std_comparison(
+            spec.name,
+            qme_art,
+            rust_art,
+            rust_std_ref,
+        ));
+        no_std_qme_mods.push((spec.mod_name, emitted.rust_source));
+        no_std_rust_mods.push((spec.mod_name, rust_no_std_mod));
+    }
+
+    let combined_no_std_entry = build_combined_no_std_cdylib_entry(&specs);
+    let qme_mod_refs: Vec<(&str, &str)> = no_std_qme_mods
+        .iter()
+        .map(|(n, s)| (*n, s.as_str()))
+        .collect();
+    let rust_mod_refs: Vec<(&str, &str)> = no_std_rust_mods
+        .iter()
+        .map(|(n, s)| (*n, s.as_str()))
+        .collect();
+    let qme_combined_nostd_rs = emit_wasm_no_std_crate(&qme_mod_refs, &combined_no_std_entry);
+    let rust_combined_nostd_rs = emit_wasm_no_std_crate(&rust_mod_refs, &combined_no_std_entry);
+
+    let qme_combined_nostd_art = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        "nostd_combined_6_qme",
+        &qme_combined_nostd_rs,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
+    let rust_combined_nostd_art = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        "nostd_combined_6_rust",
+        &rust_combined_nostd_rs,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
+    if qme_combined_nostd_art.code_section_bytes <= no_std_empty_wasm_baseline.code_section_bytes {
+        failures.push(format!(
+            "no_std combined 6-workload QME Wasm Code section ({} B) did not exceed no_std empty floor ({} B)",
+            qme_combined_nostd_art.code_section_bytes, no_std_empty_wasm_baseline.code_section_bytes
+        ));
+    }
+    let no_std_combined_6_workloads = make_no_std_comparison(
+        "combined_6_workloads",
+        qme_combined_nostd_art,
+        rust_combined_nostd_art,
+        &combined_6_workloads.rust_baseline,
+    );
+
+    let fe_nostd_entry = r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn run_fe25519_nostd() -> i64 {
+    let (ok51, ok2625, ok42) = w_fe::demo_multiarch_fe25519();
+    let r51 = core::hint::black_box(w_fe::radix_x86_64_u64());
+    let a = core::hint::black_box(vec![9_i128, 1234567, 7654321, 99999, 42]);
+    let b = core::hint::black_box(vec![17_i128, 888888, 333333, 55555, 19]);
+    let prod = w_fe::fe25519_reduce_canonical(&r51, w_fe::fe25519_mul(&r51, &a, &b));
+    let mut acc: i64 = (prod[0] ^ prod[4]) as i64;
+    if ok51 && ok2625 && ok42 {
+        acc ^= 1;
+    }
+    acc
+}
+"#;
+    let no_std_grade0_fe25519 = verify_grade0_zero_byte_no_std_wasm(
+        tmp_dir,
+        "fe25519_mul (no_std)",
+        "examples/fe25519_mul.qme",
+        &fe_src,
+        "w_fe",
+        fe_nostd_entry,
+        IntWidth::I128,
+    )?;
+    check_grade0_result(&no_std_grade0_fe25519, &mut failures);
+
     let all_passed = failures.is_empty();
     let elapsed_secs = round_f64(total_start.elapsed().as_secs_f64(), 3);
 
@@ -493,6 +659,10 @@ std::hint::black_box(acc);
         workloads,
         combined_6_workloads,
         grade0_verifications,
+        no_std_empty_wasm_baseline,
+        no_std_workloads,
+        no_std_combined_6_workloads,
+        no_std_grade0_fe25519,
         all_passed,
         failures,
         elapsed_secs,
@@ -609,6 +779,68 @@ fn verify_grade0_zero_byte_wasm(
     })
 }
 
+fn verify_grade0_zero_byte_no_std_wasm(
+    tmp_dir: &Path,
+    workload: &str,
+    qme_file: &str,
+    src_with_obs: &str,
+    mod_name: &str,
+    entry_body: &str,
+    int_width: IntWidth,
+) -> Result<Grade0WasmVerification, String> {
+    let src_without_obs = strip_obs_lines(src_with_obs);
+    let opts = RustCodegenOptions {
+        int_width,
+        fold_comptime: true,
+        emit_forbid_unsafe: true,
+    };
+    let emitted_with = emit_rust_no_std_from_source(src_with_obs, &opts)
+        .map_err(|e| format!("emit no_std with obs `{qme_file}`: {e}"))?;
+    let emitted_without = emit_rust_no_std_from_source(&src_without_obs, &opts)
+        .map_err(|e| format!("emit no_std without obs `{qme_file}`: {e}"))?;
+
+    let rust_sha256_identical = emitted_with.sha256_hex == emitted_without.sha256_hex
+        && emitted_with.rust_source == emitted_without.rust_source;
+
+    let crate_with = emit_wasm_no_std_crate(&[(mod_name, emitted_with.rust_source.as_str())], entry_body);
+    let crate_without =
+        emit_wasm_no_std_crate(&[(mod_name, emitted_without.rust_source.as_str())], entry_body);
+
+    let slug = sanitize_tag(workload);
+    let with_obs = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        &format!("g0_nostd_{slug}_with_obs"),
+        &crate_with,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
+    let without_obs = compile_wasm32_with_flags_and_measure(
+        tmp_dir,
+        &format!("g0_nostd_{slug}_without_obs"),
+        &crate_without,
+        WASM_NO_STD_RUSTC_FLAGS,
+    )?;
+
+    let raw_diff_bytes = with_obs.raw_bytes.abs_diff(without_obs.raw_bytes);
+    let gzip_diff_bytes = with_obs.gzip_bytes.abs_diff(without_obs.gzip_bytes);
+    let code_diff_bytes = with_obs
+        .code_section_bytes
+        .abs_diff(without_obs.code_section_bytes);
+    let wasm_sha256_identical = with_obs.sha256_hex == without_obs.sha256_hex;
+
+    Ok(Grade0WasmVerification {
+        workload: workload.to_string(),
+        qme_file: qme_file.to_string(),
+        erased_obs_stmts: emitted_with.erased_obs_stmts,
+        with_obs,
+        without_obs,
+        raw_diff_bytes,
+        gzip_diff_bytes,
+        code_diff_bytes,
+        rust_sha256_identical,
+        wasm_sha256_identical,
+    })
+}
+
 /// Prints a concise, verbatim table report for `qme-harness wasm-bench`.
 pub fn print_wasm_bench_report(report: &WasmBenchReport) {
     println!("==============================================================================================================");
@@ -622,8 +854,14 @@ pub fn print_wasm_bench_report(report: &WasmBenchReport) {
         report.empty_wasm_baseline.gzip_bytes,
         report.empty_wasm_baseline.code_section_bytes
     );
+    println!(
+        "Empty no_std floor: raw={} B | gzip-9={} B | code_sec={} B (optional `#![no_std]` cdylib)",
+        report.no_std_empty_wasm_baseline.raw_bytes,
+        report.no_std_empty_wasm_baseline.gzip_bytes,
+        report.no_std_empty_wasm_baseline.code_section_bytes
+    );
     println!();
-    println!("1. Core-QME vs. Hand-Written Safe Rust (`wasm32-unknown-unknown`, `-C opt-level=z -C lto=fat -C panic=abort`)");
+    println!("1. Core-QME (`std`) vs. Hand-Written Safe Rust (`std`) (`-C opt-level=z -C lto=fat -C panic=abort`)");
     println!(
         "{:<24} | {:>10} | {:>10} | {:>7} | {:>10} | {:>10} | {:>7} | {:>12}",
         "Workload",
@@ -666,7 +904,45 @@ pub fn print_wasm_bench_report(report: &WasmBenchReport) {
     );
 
     println!();
-    println!("2. Provable `0 B` Grade-0 (`obs {{ #probe(...); }}`) Overhead in `.wasm`");
+    println!("2. Optional `#![no_std]` Core-QME Wasm Profile vs. Default Rust `std` AND Rust `#![no_std]`");
+    println!(
+        "{:<24} | {:>10} | {:>9} | {:>9} | {:>9} | {:>10} | {:>11}",
+        "Workload",
+        "QME raw B",
+        "QME gz B",
+        "RustStdgz",
+        "vsStd (x)",
+        "RustNS gz",
+        "vsNoStd (x)"
+    );
+    println!("{}", "-".repeat(110));
+    for w in &report.no_std_workloads {
+        println!(
+            "{:<24} | {:>10} | {:>9} | {:>9} | {:>6.2}x sm | {:>9} | {:>10.3}x",
+            w.name,
+            w.qme_no_std.raw_bytes,
+            w.qme_no_std.gzip_bytes,
+            w.rust_std_gzip_bytes,
+            w.gzip_smaller_vs_rust_std,
+            w.rust_no_std.gzip_bytes,
+            w.gzip_ratio_vs_rust_no_std
+        );
+    }
+    println!("{}", "-".repeat(110));
+    let nc = &report.no_std_combined_6_workloads;
+    println!(
+        "{:<24} | {:>10} | {:>9} | {:>9} | {:>6.2}x sm | {:>9} | {:>10.3}x",
+        nc.name,
+        nc.qme_no_std.raw_bytes,
+        nc.qme_no_std.gzip_bytes,
+        nc.rust_std_gzip_bytes,
+        nc.gzip_smaller_vs_rust_std,
+        nc.rust_no_std.gzip_bytes,
+        nc.gzip_ratio_vs_rust_no_std
+    );
+
+    println!();
+    println!("3. Provable `0 B` Grade-0 (`obs {{ #probe(...); }}`) Overhead in `.wasm` (`std` + `#![no_std]`)");
     println!(
         "{:<24} | {:>7} | {:>10} | {:>10} | {:>8} | {:>8} | {:>10} | {:>16}",
         "Workload",
@@ -679,7 +955,11 @@ pub fn print_wasm_bench_report(report: &WasmBenchReport) {
         ".wasm SHA256[..16]"
     );
     println!("{}", "-".repeat(110));
-    for g in &report.grade0_verifications {
+    for g in report
+        .grade0_verifications
+        .iter()
+        .chain(core::iter::once(&report.no_std_grade0_fe25519))
+    {
         let short_sha: String = g.with_obs.sha256_hex.chars().take(16).collect();
         println!(
             "{:<24} | {:>7} | {:>10} | {:>10} | {:>6} B | {:>6} B | {:>10} | {:>16}",
@@ -701,11 +981,13 @@ pub fn print_wasm_bench_report(report: &WasmBenchReport) {
     println!("==============================================================================================================");
     if report.all_passed {
         println!(
-            "WASM BENCH: PASS — combined 6-workload raw={} B ({:.3}x Rust), gzip={} B ({:.3}x Rust), Grade-0 .wasm diff=0 B ({:.2}s)",
-            c.qme.raw_bytes,
-            c.raw_ratio,
+            "WASM BENCH: PASS — std combined={} B gz ({:.3}x Rust) | no_std combined={} B raw / {} B gz ({:.2}x smaller than Rust std, {:.3}x Rust no_std) | Grade-0 diff=0 B ({:.2}s)",
             c.qme.gzip_bytes,
             c.gzip_ratio,
+            nc.qme_no_std.raw_bytes,
+            nc.qme_no_std.gzip_bytes,
+            nc.gzip_smaller_vs_rust_std,
+            nc.gzip_ratio_vs_rust_no_std,
             report.elapsed_secs
         );
     } else {
@@ -744,6 +1026,15 @@ fn compile_wasm32_and_measure(
     case_tag: &str,
     rust_source: &str,
 ) -> Result<WasmArtifactSize, String> {
+    compile_wasm32_with_flags_and_measure(parent_dir, case_tag, rust_source, WASM_RUSTC_FLAGS)
+}
+
+fn compile_wasm32_with_flags_and_measure(
+    parent_dir: &Path,
+    case_tag: &str,
+    rust_source: &str,
+    flags: &[&str],
+) -> Result<WasmArtifactSize, String> {
     // Isolate each case in its own directory and pass the fixed relative filename `module.rs`
     // plus `--remap-path-prefix` so temp paths never perturb panic strings or `.wasm` hashes.
     let case_dir = parent_dir.join(case_tag);
@@ -757,7 +1048,7 @@ fn compile_wasm32_and_measure(
     let remap = format!("{}=/qme-wasm", case_dir.display());
     let out = Command::new("rustc")
         .current_dir(&case_dir)
-        .args(WASM_RUSTC_FLAGS)
+        .args(flags)
         .arg("--remap-path-prefix")
         .arg(&remap)
         .args(["-o", "module.wasm", "module.rs"])
@@ -946,6 +1237,60 @@ fn make_comparison(
         gzip_ratio,
         code_ratio,
     }
+}
+
+fn make_no_std_comparison(
+    name: &str,
+    qme_no_std: WasmArtifactSize,
+    rust_no_std: WasmArtifactSize,
+    rust_std: &WasmArtifactSize,
+) -> NoStdWasmComparison {
+    let gzip_ratio_vs_rust_std = round_f64(
+        qme_no_std.gzip_bytes as f64 / rust_std.gzip_bytes.max(1) as f64,
+        4,
+    );
+    let gzip_smaller_vs_rust_std = round_f64(
+        rust_std.gzip_bytes as f64 / qme_no_std.gzip_bytes.max(1) as f64,
+        4,
+    );
+    let gzip_ratio_vs_rust_no_std = round_f64(
+        qme_no_std.gzip_bytes as f64 / rust_no_std.gzip_bytes.max(1) as f64,
+        4,
+    );
+    NoStdWasmComparison {
+        name: name.to_string(),
+        qme_no_std,
+        rust_no_std,
+        rust_std_raw_bytes: rust_std.raw_bytes,
+        rust_std_gzip_bytes: rust_std.gzip_bytes,
+        gzip_ratio_vs_rust_std,
+        gzip_smaller_vs_rust_std,
+        gzip_ratio_vs_rust_no_std,
+    }
+}
+
+fn build_single_no_std_cdylib_entry(spec: &WasmWorkloadSpec) -> String {
+    let body = spec
+        .driver_snippet
+        .replace("std::hint::black_box", "core::hint::black_box");
+    format!(
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn run_bench() -> i64 {{\n    let mut digest: i64 = 0;\n{body}\n    digest\n}}\n"
+    )
+}
+
+fn build_combined_no_std_cdylib_entry(specs: &[WasmWorkloadSpec]) -> String {
+    let mut out = String::from(
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn run_all() -> i64 {\n    let mut digest: i64 = 0;\n",
+    );
+    for spec in specs {
+        let body = spec
+            .driver_snippet
+            .replace("std::hint::black_box", "core::hint::black_box");
+        out.push_str(&body);
+        out.push('\n');
+    }
+    out.push_str("    digest\n}\n");
+    out
 }
 
 // ============================================================================

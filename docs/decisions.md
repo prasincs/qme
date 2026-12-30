@@ -417,3 +417,22 @@ Status legend:
   1. Remaining systems-completeness work is tracked transparently in GitHub Milestone 2 (`v0.2 Systems Completeness`, Issues `#7–#11`): Cranelift structs/enums/strings/handlers/DWARF (`#7`), multi-file codegen linker & stdlib (`#8`), Tree-sitter + optional CodeMirror 6 (`#9`), Stage C Lean 4 manifest freeze via `/plan` (`#10`), and colorless-async ergonomics (`using`/`defer`, `! ρ` inference, `epoll`/`io_uring` reactor, `#11`).
 - **Backtrack / Migration Path:**
   - `crates/qme-web` is an additive CSR crate; removing or replacing the UI shell never touches `qme-core`, `qme-salsa`, `qme-smt`, or `proofs/`. `qme-harness` keeps `default-run = "qme-harness"` so all existing scripts/CI commands continue working unchanged.
+
+---
+
+## ADR-028: Optional `#![no_std]` Rust/Wasm32 Codegen Profile (`--no-std`, `2.08×` Smaller Wasm than Rust `std`)
+- **Decision ID & Status:** `ADR-028` — **Accepted (Implemented, Live-Executed Zero-Leak Verified, `0` Clippy Warnings)**
+- **Context & Tradeoff:** Default `--backend rust` keeps `std` enabled so `! IO` (`read_file`, `write_file`, `print_*`) and `extern fn` programs compile seamlessly. However, on `wasm32-unknown-unknown`, Rust `libstd`'s empty `fn main() {}` floor alone costs `15,236 B` raw / `6,222 B` gzip-9 (`13,344 B` Code section) in panic/formatting/allocator glue, capping `std` Core-QME Wasm at `1.008×` Rust `std` (`16,646 B` gz combined 6-workload). Because Core-QME statically separates pure compute from `! IO` effects, `std` can be **strictly optional**:
+  1. **Isolated Audited Wasm Allocator TCB (`crates/qme-core/src/runtime_tcb/wasm_alloc.rs`):** Added `WASM_NO_STD_RUNTIME_SHIM` (~150 lines) providing a `core::arch::wasm32::unreachable()` `#[panic_handler]` and a 21-bucket segregated power-of-2 free-list (`16 B .. 16 MiB`) `GlobalAlloc` over `wasm32::memory_grow`. `qme-core` itself remains `#![forbid(unsafe_code)]`, and all emitted user `.qme` modules remain strictly wrapped in `#[forbid(unsafe_code)]`.
+  2. **Optional `#![no_std]` Codegen (`emit_rust_no_std_from_source`, `emit_wasm_no_std_crate`, `qme build --target wasm32 --no-std`):** Uses `core::cell::RefCell` + `alloc::{Box, Vec, String, vec, format}` and pure-`core` `sqrt_f64`/`abs_f64`, while failing closed with a clear error if `! IO` host builtins or `extern fn` are used.
+  3. **Measured Real `wasm32-unknown-unknown` Impact (`qme-harness wasm-bench`):**
+     - Empty floor: `15,236 B` raw / `6,222 B` gz (`std`) → **`55 B` raw / `75 B` gz (`no_std`, `6 B` Code section)**.
+     - Combined 6-workload `.wasm`: `43,108 B` raw / `16,646 B` gz (`std`) → **`20,057 B` raw / `7,957 B` gz (`no_std`)** = **`2.08×` smaller than default Rust `std` (`16,513 B` gz)** AND **`0.964×` smaller than hand-written Rust `#![no_std]` (`8,252 B` gz)** (single workloads up to `10.29×` smaller: `sieve` = `1,208 B` raw / `693 B` gz).
+     - Provable `0 B` Grade-0 erasure holds identically (`fe25519_mul (no_std)`: `6,788 B == 6,788 B`, `0 B` diff, identical SHA-256 `4a0d57204b964a69`).
+     - Live WebAssembly execution verified bit-for-bit across 51 repeated invocations of `sieve` (`777 B` cdylib), `clbg_nbody` (`2,678 B`), and `fe25519_mul` (`5,923 B`) with **`0 B` linear-memory growth** after warmup.
+- **Assumptions / Backtrack Triggers:**
+  1. `WASM_NO_STD_RUNTIME_SHIM` assumes single-threaded `wasm32-unknown-unknown` (no Wasm shared-memory threads); multi-threaded Wasm would require atomic locking in `QmeWasmAlloc`.
+  2. Always report both `Core-QME no_std vs. Rust std` and `Core-QME no_std vs. Rust no_std` side-by-side in `wasm-bench` for full benchmark transparency.
+- **Backtrack / Migration Path:**
+  - Strictly additive & opt-in (`--no-std`); default `std` codegen and all existing `emit_rust_from_source` callers remain 100% unchanged.
+

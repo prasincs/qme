@@ -83,6 +83,26 @@ pub struct EmittedRust {
 /// Parses, statically checks (fail-closed), erases Grade-0 constructs, optionally folds
 /// `comptime fn` calls, and emits safe native Rust source from `.qme` source text.
 pub fn emit_rust_from_source(src: &str, opts: &RustCodegenOptions) -> Result<EmittedRust, String> {
+    emit_rust_from_source_mode(src, opts, false)
+}
+
+/// Optional `#![no_std]` (`core` + `alloc`) variant of [`emit_rust_from_source`].
+///
+/// Fails closed if the program uses `! IO` host builtins (`print_*`, `read_file`, `write_file`)
+/// or `extern fn` hooks that require `std`. Emits a module that compiles cleanly inside a
+/// `#![no_std]` + `extern crate alloc;` crate (e.g., via [`emit_wasm_no_std_crate`]).
+pub fn emit_rust_no_std_from_source(
+    src: &str,
+    opts: &RustCodegenOptions,
+) -> Result<EmittedRust, String> {
+    emit_rust_from_source_mode(src, opts, true)
+}
+
+fn emit_rust_from_source_mode(
+    src: &str,
+    opts: &RustCodegenOptions,
+    no_std: bool,
+) -> Result<EmittedRust, String> {
     let program = parse_program(src).map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
     let report = check_program(&program);
     if !report.is_ok() {
@@ -93,12 +113,28 @@ pub fn emit_rust_from_source(src: &str, opts: &RustCodegenOptions) -> Result<Emi
             diag_lines.join("\n")
         ));
     }
-    emit_rust_program(&program, opts)
+    emit_rust_program_mode(&program, opts, no_std)
 }
 
 /// Erases Grade-0 constructs, optionally folds `comptime fn` calls, and emits safe native
 /// Rust source from an already-parsed (and checked) [`Program`].
 pub fn emit_rust_program(program: &Program, opts: &RustCodegenOptions) -> Result<EmittedRust, String> {
+    emit_rust_program_mode(program, opts, false)
+}
+
+/// Optional `#![no_std]` (`core` + `alloc`) variant of [`emit_rust_program`].
+pub fn emit_rust_no_std_program(
+    program: &Program,
+    opts: &RustCodegenOptions,
+) -> Result<EmittedRust, String> {
+    emit_rust_program_mode(program, opts, true)
+}
+
+fn emit_rust_program_mode(
+    program: &Program,
+    opts: &RustCodegenOptions,
+    no_std: bool,
+) -> Result<EmittedRust, String> {
     // Step 1: Count Grade-0 / Obs_0 constructs before erasure.
     let erased_obs_stmts = count_grade0_in_program(program);
 
@@ -149,7 +185,7 @@ pub fn emit_rust_program(program: &Program, opts: &RustCodegenOptions) -> Result
     };
 
     // Step 4: Emit deterministic, zero-overhead Rust source.
-    let emitter = RustEmitter::new(&final_program, opts);
+    let emitter = RustEmitter::new(&final_program, opts, no_std);
     let rust_source = emitter.emit_module()?;
     let sha256_hex = sha256_hex(rust_source.as_bytes());
 
@@ -159,6 +195,43 @@ pub fn emit_rust_program(program: &Program, opts: &RustCodegenOptions) -> Result
         folded_comptime_calls,
         sha256_hex,
     })
+}
+
+/// Assembles one or more `#![no_std]` emitted Core-QME modules into a complete standalone
+/// `wasm32-unknown-unknown` `#![no_std]` + `extern crate alloc;` crate source.
+///
+/// The audited `WASM_NO_STD_RUNTIME_SHIM` allocator + `unreachable()` panic handler is
+/// isolated inside `mod __qme_runtime_tcb`, while every generated user `.qme` module
+/// remains strictly wrapped in `#[forbid(unsafe_code)]`.
+pub fn emit_wasm_no_std_crate(modules: &[(&str, &str)], entry_body_rust: &str) -> String {
+    let mut out = String::new();
+    out.push_str("#![no_std]\n");
+    out.push_str("#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, non_camel_case_types, clippy::all)]\n");
+    out.push_str("extern crate alloc;\n");
+    out.push_str("use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};\n");
+    out.push_str(crate::runtime_tcb::wasm_alloc::WASM_NO_STD_RUNTIME_SHIM);
+    out.push('\n');
+
+    for (mod_name, body) in modules {
+        out.push_str("#[forbid(unsafe_code)]\n");
+        let _ = writeln!(out, "pub mod {mod_name} {{");
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#![forbid(unsafe_code)]" || trimmed.starts_with("#![allow(") {
+                continue;
+            }
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("}\n\n");
+    }
+
+    out.push_str(entry_body_rust);
+    if !entry_body_rust.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Emits a complete standalone Rust binary source file by appending a `fn main()` harness
@@ -900,6 +973,7 @@ enum CodegenResume {
 struct RustEmitter<'a> {
     program: &'a Program,
     opts: &'a RustCodegenOptions,
+    no_std: bool,
     structs: BTreeMap<String, &'a StructDecl>,
     enums: BTreeMap<String, &'a EnumDecl>,
     effects: BTreeMap<String, &'a EffectDecl>,
@@ -922,7 +996,7 @@ struct RustEmitter<'a> {
 }
 
 impl<'a> RustEmitter<'a> {
-    fn new(program: &'a Program, opts: &'a RustCodegenOptions) -> Self {
+    fn new(program: &'a Program, opts: &'a RustCodegenOptions, no_std: bool) -> Self {
         let mut structs = BTreeMap::new();
         let mut enums = BTreeMap::new();
         let mut effects = BTreeMap::new();
@@ -963,6 +1037,7 @@ impl<'a> RustEmitter<'a> {
         Self {
             program,
             opts,
+            no_std,
             structs,
             enums,
             effects,
@@ -1219,6 +1294,9 @@ impl<'a> RustEmitter<'a> {
             out.push_str("#![forbid(unsafe_code)]\n");
         }
         out.push_str("#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, non_camel_case_types, clippy::all)]\n\n");
+        if self.no_std {
+            out.push_str("use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};\n\n");
+        }
 
         if self.has_abortive_effect {
             let it = self.int_ty();
@@ -1229,8 +1307,13 @@ impl<'a> RustEmitter<'a> {
         }
 
         if self.has_extern_fns {
+            if self.no_std {
+                return Err(
+                    "extern fn hooks require `std::thread_local!`; omit `--no-std` to compile programs with `extern fn`".to_string(),
+                );
+            }
             out.push_str(
-                "std::thread_local! {\n    static __QME_EXTERN_LOG: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };\n    static __QME_EXTERN_BOOL_OVERRIDE: std::cell::RefCell<std::collections::BTreeMap<&'static str, bool>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };\n}\n\npub fn __qme_extern_take_log() -> Vec<&'static str> {\n    __QME_EXTERN_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))\n}\n\npub fn __qme_extern_clear_log() {\n    __QME_EXTERN_LOG.with(|log| log.borrow_mut().clear());\n}\n\npub fn __qme_extern_set_bool(name: &'static str, val: bool) {\n    __QME_EXTERN_BOOL_OVERRIDE.with(|m| {\n        m.borrow_mut().insert(name, val);\n    });\n}\n\npub fn __qme_extern_reset_overrides() {\n    __QME_EXTERN_BOOL_OVERRIDE.with(|m| m.borrow_mut().clear());\n}\n\n",
+                "std::thread_local! {\n    static __QME_EXTERN_LOG: core::cell::RefCell<Vec<&'static str>> = const { core::cell::RefCell::new(Vec::new()) };\n    static __QME_EXTERN_BOOL_OVERRIDE: core::cell::RefCell<std::collections::BTreeMap<&'static str, bool>> = const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };\n}\n\npub fn __qme_extern_take_log() -> Vec<&'static str> {\n    __QME_EXTERN_LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))\n}\n\npub fn __qme_extern_clear_log() {\n    __QME_EXTERN_LOG.with(|log| log.borrow_mut().clear());\n}\n\npub fn __qme_extern_set_bool(name: &'static str, val: bool) {\n    __QME_EXTERN_BOOL_OVERRIDE.with(|m| {\n        m.borrow_mut().insert(name, val);\n    });\n}\n\npub fn __qme_extern_reset_overrides() {\n    __QME_EXTERN_BOOL_OVERRIDE.with(|m| m.borrow_mut().clear());\n}\n\n",
             );
         }
 
@@ -1252,7 +1335,7 @@ impl<'a> RustEmitter<'a> {
 
         if self.uses_many_lazy {
             out.push_str(
-                "pub struct QmeManyLazy<T, F> {\n    cell: std::cell::RefCell<(Option<F>, Option<T>)>,\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeManyLazy<T, F> {\n    #[inline(always)]\n    pub fn new(f: F) -> Self {\n        Self { cell: std::cell::RefCell::new((Some(f), None)) }\n    }\n    #[inline(always)]\n    pub fn qme_force(&self) -> T {\n        {\n            let g = self.cell.borrow();\n            if let Some(ref v) = g.1 {\n                return v.clone();\n            }\n        }\n        let f = self.cell.borrow_mut().0.take().expect(\"QmeManyLazy re-entrant force\");\n        let v = f();\n        self.cell.borrow_mut().1 = Some(v.clone());\n        v\n    }\n}\n\npub trait QmeLazyForce<T> {\n    fn qme_force(&self) -> T;\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeLazyForce<T> for QmeManyLazy<T, F> {\n    #[inline(always)]\n    fn qme_force(&self) -> T {\n        QmeManyLazy::qme_force(self)\n    }\n}\n\n",
+                "pub struct QmeManyLazy<T, F> {\n    cell: core::cell::RefCell<(Option<F>, Option<T>)>,\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeManyLazy<T, F> {\n    #[inline(always)]\n    pub fn new(f: F) -> Self {\n        Self { cell: core::cell::RefCell::new((Some(f), None)) }\n    }\n    #[inline(always)]\n    pub fn qme_force(&self) -> T {\n        {\n            let g = self.cell.borrow();\n            if let Some(ref v) = g.1 {\n                return v.clone();\n            }\n        }\n        let f = self.cell.borrow_mut().0.take().expect(\"QmeManyLazy re-entrant force\");\n        let v = f();\n        self.cell.borrow_mut().1 = Some(v.clone());\n        v\n    }\n}\n\npub trait QmeLazyForce<T> {\n    fn qme_force(&self) -> T;\n}\n\nimpl<T: Clone, F: FnOnce() -> T> QmeLazyForce<T> for QmeManyLazy<T, F> {\n    #[inline(always)]\n    fn qme_force(&self) -> T {\n        QmeManyLazy::qme_force(self)\n    }\n}\n\n",
             );
         }
 
@@ -2273,13 +2356,13 @@ impl<'a> RustEmitter<'a> {
                     let rhs_s = self.emit_expr_owned(value, env, &live_after_rhs, tmp_counter)?;
                     let rhs_s = self.coerce_int_str(rhs_s, &val_ty, &inferred_ty);
                     let ty_ann = if !inferred_ty.has_unknown() {
-                        format!(": std::cell::RefCell<{}>", inferred_ty.to_owned_rust(it))
+                        format!(": core::cell::RefCell<{}>", inferred_ty.to_owned_rust(it))
                     } else {
                         String::new()
                     };
                     let _ = writeln!(
                         out,
-                        "{pad}let {ident}{ty_ann} = std::cell::RefCell::new({rhs_s});"
+                        "{pad}let {ident}{ty_ann} = core::cell::RefCell::new({rhs_s});"
                     );
                     env.insert(
                         name.clone(),
@@ -3457,7 +3540,7 @@ impl<'a> RustEmitter<'a> {
                 shared_cells.push((v.clone(), cell_name.clone(), info.ty.clone()));
                 struct_fields.push((
                     v.clone(),
-                    format!("{ident}: &'__qme_h std::cell::RefCell<{rust_ty}>"),
+                    format!("{ident}: &'__qme_h core::cell::RefCell<{rust_ty}>"),
                     format!("{ident}: &{cell_name}"),
                     CaptureKind::SelfCell,
                     info.ty.clone(),
@@ -3505,7 +3588,7 @@ impl<'a> RustEmitter<'a> {
             let init_v = self.emit_var_owned(v, env, &LiveSet::new());
             let _ = writeln!(
                 buf,
-                "        let {cell_name} = std::cell::RefCell::new({init_v});"
+                "        let {cell_name} = core::cell::RefCell::new({init_v});"
             );
         }
         let _ = writeln!(buf, "        struct {h_struct}{lt_decl} {{");
@@ -4193,10 +4276,20 @@ impl<'a> RustEmitter<'a> {
         // Zero-cost builtins
         if callee == "sqrt_f64" && args.len() == 1 {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            if self.no_std {
+                return Ok(format!(
+                    "{{ let __qx: f64 = ({arg_s}); if __qx <= 0.0_f64 || !__qx.is_finite() {{ if __qx == 0.0_f64 {{ __qx }} else if __qx.is_infinite() && __qx > 0.0_f64 {{ __qx }} else {{ f64::NAN }} }} else {{ let mut __qy = f64::from_bits((__qx.to_bits() >> 1) + 0x1ff8_0000_0000_0000_u64); let mut __qi = 0_u32; while __qi < 7 {{ __qy = 0.5_f64 * (__qy + __qx / __qy); __qi += 1; }} __qy }} }}"
+                ));
+            }
             return Ok(format!("({arg_s}).sqrt()"));
         }
         if callee == "abs_f64" && args.len() == 1 {
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
+            if self.no_std {
+                return Ok(format!(
+                    "f64::from_bits(({arg_s}).to_bits() & 0x7fff_ffff_ffff_ffff_u64)"
+                ));
+            }
             return Ok(format!("({arg_s}).abs()"));
         }
         if callee == "int_to_float" && args.len() == 1 {
@@ -4236,16 +4329,31 @@ impl<'a> RustEmitter<'a> {
             return self.emit_expr_owned(&args[0], env, live_after, tmp_counter);
         }
         if matches!(callee, "print_str" | "print_int" | "print_float") && args.len() == 1 {
+            if self.no_std {
+                return Err(format!(
+                    "host `! IO` builtin `{callee}` requires `std`; omit `--no-std` to compile with std"
+                ));
+            }
             let arg_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
             return Ok(format!("println!(\"{{}}\", {arg_s})"));
         }
         if callee == "read_file" && args.len() == 1 {
+            if self.no_std {
+                return Err(
+                    "host `! IO` builtin `read_file` requires `std::fs`; omit `--no-std` to compile with std".to_string(),
+                );
+            }
             let path_s = self.emit_expr(&args[0], env, live_after, tmp_counter)?;
             return Ok(format!(
                 "std::fs::read_to_string(&*({path_s})).unwrap_or_default()"
             ));
         }
         if callee == "write_file" && args.len() == 2 {
+            if self.no_std {
+                return Err(
+                    "host `! IO` builtin `write_file` requires `std::fs`; omit `--no-std` to compile with std".to_string(),
+                );
+            }
             let mut live_after_p = live_after.clone();
             add_expr_reads(&args[1], &mut live_after_p);
             let path_s = self.emit_expr(&args[0], env, &live_after_p, tmp_counter)?;

@@ -16,4 +16,5 @@ pub mod effects;
 pub mod lang;
 pub mod modes;
 pub mod qtt;
+pub mod runtime_tcb;
 pub mod zoom;

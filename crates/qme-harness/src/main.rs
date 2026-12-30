@@ -846,6 +846,27 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         opts.entry = Some(fn_name.clone());
                         i += 2;
                     }
+                    "--no-std" => {
+                        opts.no_std = true;
+                        i += 1;
+                    }
+                    "--target" => {
+                        let Some(target) = args.get(i + 1) else {
+                            eprintln!("{bin_name} error: `--target` requires `native` or `wasm32`");
+                            return ExitCode::FAILURE;
+                        };
+                        match target.as_str() {
+                            "native" => opts.target_wasm32 = false,
+                            "wasm32" | "wasm32-unknown-unknown" => opts.target_wasm32 = true,
+                            other => {
+                                eprintln!(
+                                    "{bin_name} error: unsupported `--target` value `{other}` (expected `native` or `wasm32`)"
+                                );
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                        i += 2;
+                    }
                     other if other.starts_with('-') => {
                         eprintln!("{bin_name} error: unknown flag `{other}` for `{subcmd}`");
                         return ExitCode::FAILURE;
@@ -867,9 +888,9 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 return ExitCode::FAILURE;
             };
             if backend == "cranelift" {
-                if opts.emit_rust.is_some() {
+                if opts.emit_rust.is_some() || opts.no_std || opts.target_wasm32 {
                     eprintln!(
-                        "{bin_name} error: `--emit-rust` is only valid with `--backend rust`"
+                        "{bin_name} error: `--emit-rust`, `--no-std`, and `--target wasm32` are only valid with `--backend rust`"
                     );
                     return ExitCode::FAILURE;
                 }
