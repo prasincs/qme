@@ -51,12 +51,20 @@ pub struct CompileOptions {
 /// whose `Bool` result is guessed from the function's *name* (so `verify_signature` answers
 /// `true`). Compiling that into a user-facing binary must be an explicit choice.
 pub fn reject_unlinked_externs(source: &str, mock_externs: bool) -> Result<(), String> {
+    match qme_core::lang::parse_program(source) {
+        Ok(program) => reject_unlinked_externs_in(&program, mock_externs),
+        Err(_) => Ok(()), // parse errors are reported by the normal check path
+    }
+}
+
+/// [`reject_unlinked_externs`] for an already-parsed program.
+pub fn reject_unlinked_externs_in(
+    program: &qme_core::lang::ast::Program,
+    mock_externs: bool,
+) -> Result<(), String> {
     if mock_externs {
         return Ok(());
     }
-    let Ok(program) = qme_core::lang::parse_program(source) else {
-        return Ok(()); // parse errors are reported by the normal check path
-    };
     let names: Vec<&str> = program
         .items
         .iter()

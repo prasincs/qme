@@ -15,8 +15,8 @@ use std::fmt;
 pub enum AutoBadge {
     /// Straight-line code or every loop carries a `decreases` termination measure (heuristic, unproven).
     AutoTs,
-    /// Contains an unbounded `loop`/`while`, or sits on a recursive call cycle, without a
-    /// `decreases` measure.
+    /// Contains an unbounded `loop`/`while`, sits on a recursive call cycle, or calls a
+    /// function that does.
     AutoTiUnproven,
 }
 
@@ -24,7 +24,7 @@ impl fmt::Display for AutoBadge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AutoTs => write!(f, "AUTO [TS — debug projection, unproven]"),
-            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop or recursion, unproven]"),
+            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop or recursion (here or in a callee), unproven]"),
         }
     }
 }
@@ -51,33 +51,54 @@ pub struct InferredDebugZoom {
     #[serde(default)]
     pub calls: Vec<String>,
     /// Whether the function body carries a top-level `proof { decreases ...; }` measure.
+    /// Syntactic presence only: it is not verified and does not lift a recursive `TI` badge.
     #[serde(default)]
     pub has_decreases: bool,
 }
 
-/// Downgrades every function on a call cycle without a `decreases` measure to
-/// [`AutoBadge::AutoTiUnproven`]: `fn spin(n) { spin(n) }` has no loop but does not terminate.
-pub fn downgrade_recursive_cycles(zooms: &mut [InferredDebugZoom]) {
-    let graph: std::collections::BTreeMap<&str, &[String]> =
-        zooms.iter().map(|z| (z.fn_name.as_str(), z.calls.as_slice())).collect();
+/// Propagates [`AutoBadge::AutoTiUnproven`] across the call graph to a fixed point.
+///
+/// 1. Every function on a call cycle (self or mutual) is `TI`: `fn spin(n) { spin(n) }` has no
+///    loop but does not terminate. A `proof { decreases ...; }` does NOT lift this, because
+///    recursive descent is not yet checked (`has_decreases` is syntactic presence only).
+/// 2. Every function that calls a `TI` function is `TI`: it cannot be promised to terminate
+///    if its callee cannot.
+pub fn propagate_auto_ti(zooms: &mut [InferredDebugZoom]) {
+    use std::collections::BTreeMap;
+    let graph: BTreeMap<String, Vec<String>> =
+        zooms.iter().map(|z| (z.fn_name.clone(), z.calls.clone())).collect();
+    let callees = |f: &str| graph.get(f).into_iter().flatten().map(String::as_str);
     let on_cycle = |start: &str| {
         let mut seen = BTreeSet::new();
-        let mut stack: Vec<&str> = graph.get(start).into_iter().flat_map(|c| c.iter()).map(String::as_str).collect();
+        let mut stack: Vec<&str> = callees(start).collect();
         while let Some(f) = stack.pop() {
             if f == start {
                 return true;
             }
             if seen.insert(f) {
-                stack.extend(graph.get(f).into_iter().flat_map(|c| c.iter()).map(String::as_str));
+                stack.extend(callees(f));
             }
         }
         false
     };
-    let cyclic: Vec<bool> = zooms.iter().map(|z| !z.has_decreases && on_cycle(&z.fn_name)).collect();
-    for (z, c) in zooms.iter_mut().zip(cyclic) {
-        if c {
-            z.auto_badge = AutoBadge::AutoTiUnproven;
+    let mut ti: BTreeSet<String> = zooms
+        .iter()
+        .filter(|z| z.auto_badge == AutoBadge::AutoTiUnproven || on_cycle(&z.fn_name))
+        .map(|z| z.fn_name.clone())
+        .collect();
+    loop {
+        let grown: Vec<String> = graph
+            .keys()
+            .filter(|f| !ti.contains(*f) && callees(f).any(|c| ti.contains(c)))
+            .cloned()
+            .collect();
+        if grown.is_empty() {
+            break;
         }
+        ti.extend(grown);
+    }
+    for z in zooms.iter_mut().filter(|z| ti.contains(&z.fn_name)) {
+        z.auto_badge = AutoBadge::AutoTiUnproven;
     }
 }
 
@@ -104,7 +125,8 @@ pub fn infer_debug_zoom(f: &FnDecl) -> InferredDebugZoom {
     collector.walk_block(&f.body);
 
     let has_decreases = has_proof_decreases(&f.body);
-    let self_recursive = collector.calls.contains(&f.name) && !has_decreases;
+    // Recursive descent is not SMT-checked yet, so a `decreases` clause cannot earn `TS` here.
+    let self_recursive = collector.calls.contains(&f.name);
     let auto_badge = if collector.unbounded_loops > 0 || self_recursive {
         AutoBadge::AutoTiUnproven
     } else {

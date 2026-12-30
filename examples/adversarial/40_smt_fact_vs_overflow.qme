@@ -1,6 +1,6 @@
-// Adversarial #40: SMT-discharged fact vs. machine integer overflow (ADR-029).
+// Adversarial #40: SMT-discharged fact vs. machine integer overflow (ADR-030).
 //
-// `qme-smt` proves `y > x` over mathematical integers. Before ADR-029 the compiled backends
+// `qme-smt` proves `y > x` over mathematical integers. Before ADR-030 the compiled backends
 // wrapped at `i64::MAX`, so `bump(9223372036854775807)` returned 0 and silently contradicted a
 // kernel-checked `assert`. Compiled code must now TRAP (`qme runtime error: integer overflow`)
 // under the default `--overflow trap` profile instead of ever observing `y <= x`.

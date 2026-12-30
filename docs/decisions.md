@@ -436,14 +436,33 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Strictly additive & opt-in (`--no-std`); default `std` codegen and all existing `emit_rust_from_source` callers remain 100% unchanged.
 
+---
+
+## ADR-029: Abstraction-Driven Safe Rust Codegen (`Array<T, n>` Reslicing, `unique` `&mut [T]`, Perceus Local-Slab Reuse, `Nat` Shift Reduction, & POD `Copy` Structs)
+- **Decision ID & Status:** `ADR-029` — **Accepted (Implemented, Soundness-Tested, Paired ABBA Benchmarked vs. `blood-benchmarks` C)**
+- **Context & Tradeoff:** Post-public head-to-head benchmarking against `anomalyco/blood-benchmarks` C (`-O3 -march=native`) revealed two fixable codegen gaps where `crates/qme-core/src/codegen_rust.rs` discarded static facts already proved by QME's type/mode/SMT checker:
+  1. **`Array<T, n>` Dependent-Length Safe Reslicing + Direct `usize` Loop Indexing:** Preserves immutable integer length parameters `n` on borrowed/`&mut [T]` array parameters via entry reslicing (`let __qme_len_n = n.max(0) as usize; let u = &u[..__qme_len_n];`) paired with direct `usize` loop induction variables (`u[__qme_u_1]`), enabling LLVM to elide inner-loop bounds checks and auto-unroll under `#![forbid(unsafe_code)]`.
+  2. **`unique` Pass-Through In-Place Lowering (`compute_inplace_array_fns`):** Greatest fixed-point pass lowering non-resizing pass-through `fn f(..., a: unique Array<T, _>) -> unique Array<T, _>` to `#[inline] fn __qme_inplace_f(..., a: &mut [T])` + ABI-preserving `pub fn` wrapper, eliminating 24-byte `Vec` moves across hot recursive and iterative loops.
+  3. **Perceus Local-Slab Reuse Hoisting (`compute_reuse_slab_fns`):** Detects non-recursive callees with strictly local, non-escaping `unique Array::fill` buffers of `Copy` elements invoked in a caller loop or `>= 2` times, hoists a single reusable `Vec<T>` slab into the caller, and **always re-initializes `&mut slab[..len].fill(init)`** for unconditional semantic soundness (verified by adversarial stale-read execution test).
+  4. **`Nat` Non-Negative Refinement Strength Reduction & POD `Copy` Struct Derivation (`compute_copy_structs`):** Lowers proven non-negative `/ 2^k` and `% 2^k` to exact shifts/masks (never touching signed `Int`), and derives `Copy` on non-generic all-`Copy` structs (`struct TreeNode { left: U32, right: U32 }`), eliminating `.clone()` on indexed loads and matching `c_arena.c`'s 8-byte `Node` layout.
+  5. **Measured Paired 3-Round ABBA Impact (`Intel Xeon @ 2.30GHz`, `rustc 1.100.0`, `gcc 13.3.0`):**
+     - `spectral-norm (N=2,500)`: `471.75 ms` (`1.171×` C) → **`419.72 ms` (`1.034×` C)** (`C = 406.00 ms`, exact `1.274224153`; 0 bounds checks, `sar $1` in 4× unrolled loop).
+     - `binary-trees-arena (N=16)`: `145.89 ms` (`2.724×` C) → **`92.00 ms`** (`1.837×` C, `0.633×` safe Rust) with zero source edits → **`73.65 ms` (`1.417×` C)** (`C = 51.98 ms`, exact `14985902`, `1.98×` speedup) with 8-byte `TreeNode` + `Nat` depth refinement.
+     - Full case-study writeup archived in `docs/case_studies_abstractions.md`.
+- **Assumptions / Backtrack Triggers:**
+  1. `Array<T, n>` reslicing relies on QME's static length contract `arr.len() >= n` (checked by `checker.rs`); `Nat` shift reduction relies on `checker.rs`/`qme-smt` non-negativity guarantees.
+  2. Perceus local-slab hoisting is strictly suppressed inside closures, `lazy` thunks, `provide` handler clauses, and recursive callees so `&mut Vec<T>` slabs never alias or cross closure capture boundaries.
+- **Backtrack / Migration Path:**
+  - Every `pub fn` wrapper preserves the exact original Rust ABI; disabling any pass in `RustEmitter::new` reverts cleanly to owned `Vec<T>` emission with zero AST, checker, or frozen-spec changes.
+
 
 ---
 
-## ADR-029: Integer Overflow Traps by Default, With Kernel-Proven Trap Elision
-- **Decision ID & Status:** `ADR-029` — **Accepted (Reversible)**
+## ADR-030: Integer Overflow Traps by Default, With Kernel-Proven Trap Elision
+- **Decision ID & Status:** `ADR-030` — **Accepted (Reversible)**
 - **Context & Tradeoff:** `qme-smt` discharges `proof { assert ...; }`, refinement, and bounds obligations over mathematical integers, and `eval.rs` aborts on overflow, but both compiled backends emitted wrapping machine arithmetic. A kernel-discharged fact could therefore be false in a compiled binary (`examples/adversarial/40_smt_fact_vs_overflow.qme`: `let y = x + 1; proof { assert y > x; }` returned `y <= x` at `x = i64::MAX`), and `fe25519_mul.qme` silently computed garbage at the default 64-bit width. Resolution:
   1. **Trap by default.** `Exec` integer `+`/`-`/`*`/unary `-` abort with `qme runtime error: integer overflow` in the Rust backend (a checked-arithmetic prelude in the emitted source, independent of `rustc` flags) and the Cranelift backend (`*_overflow` + exit `101`). A compiled program either agrees with the solver or stops.
-  2. **Proofs buy the speed back.** For each such operation the checker asks `qme-smt` to kernel-verify `-2^62 <= result <= 2^62` from the facts valid at that point (`CheckReport::proven_no_overflow`); backends drop the trap for exactly those nodes. No proofs are recorded for code evaluated later or repeatedly relative to the facts in scope (closure, `lazy`, handler-clause, and `defer` cleanup bodies; `while` guards).
+  2. **Proofs buy the speed back.** For each such operation the checker asks `qme-smt` to kernel-verify `-2^62 <= result <= 2^62` from the facts valid at that point (`CheckReport::proven_no_overflow`); backends drop the trap for exactly those nodes. No proofs are recorded for code evaluated later or repeatedly relative to the facts in scope (closure, `lazy`, `thunk`, handler-clause, and `defer` cleanup bodies; `while` guards).
   3. **No gate runs unchecked.** Gate 3, the Wasm benchmarks, and the browser showcase all build in the trapping profile. `sieve_of_eratosthenes.qme` earns its ratio with an `n <= 2^30` refinement and a `p < n` guard that make the hot-loop add provable. `--overflow wrap` remains as an explicit, warned opt-out that no gate or test baseline uses.
   - Measured cost without a proof: `1.24x` (Rust itself with `-C overflow-checks=on`) to `1.29x` on the sieve; with the proof: parity with wrapping Rust.
   - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
@@ -456,15 +475,15 @@ Status legend:
 
 ---
 
-## ADR-030: Labels Claim Only What Was Checked (`CONTRACT-CHECKED` Zoom, Recursion-Aware `AUTO` Badge, No Silent `extern fn` Mocks)
-- **Decision ID & Status:** `ADR-030` — **Accepted (Reversible)**
+## ADR-031: Labels Claim Only What Was Checked (`CONTRACT-CHECKED` Zoom, Recursion-Aware `AUTO` Badge, No Silent `extern fn` Mocks)
+- **Decision ID & Status:** `ADR-031` — **Accepted (Reversible)**
 - **Context & Tradeoff:** Three surfaces overstated what the toolchain had established:
   1. **`zoom` edges printed `[VERIFIED TS]`** for any structurally valid contract. `examples/adversarial/41_zoom_contract_is_not_a_refinement_proof.qme` (`not_sort` is `n + 1`, with `invariant n == n`) passed and was labelled verified. The checker validates layer resolution, `Prop_0` purity and scoping of `invariant`/`witness`, badge composition, `once` discharge, and context-local handlers; it does not prove refinement, and `proofs/SemanticZoom/` is hand-written rather than derived from `.qme` source. CLI and HTML now print `CONTRACT-CHECKED <badge>` with the caveat "structure checked; refinement proof is not machine-linked to this source" (`qme_core::zoom::ZOOM_CONTRACT_STATUS`). This narrows `ADR-012`'s "upgraded to `VERIFIED`" wording to edges that are actually tied to a kernel-checked theorem, which no tool does yet.
-  2. **`AUTO [TS]` ignored recursion.** `fn spin(n) { spin(n) }` has no loop and was badged terminating. Functions on a call cycle (self or mutual) without a top-level `proof { decreases ...; }` now get `AUTO [TI — WARNING: unbounded loop or recursion, unproven]`.
-  3. **`extern fn` compiled to a name-guessing stub.** The Rust backend lowers `extern fn` to a recording test double whose `Bool` result defaults to `true` unless the name contains `fail`/`err`/`cancel`/`abort`, so `extern fn verify_signature(..) -> Bool` answered `true` in a compiled binary while `eval` rejected the program. `qme run`/`qme build` now fail with `E-Extern-Unlinked` unless `--mock-externs` is passed. Library callers (`emit_rust_binary_source`, used by oracle tests and Gate 3 with explicit `__qme_extern_*` controls) are unchanged.
+  2. **`AUTO [TS]` ignored recursion.** `fn spin(n) { spin(n) }` has no loop and was badged terminating. `AUTO [TI — WARNING: unbounded loop or recursion (here or in a callee), unproven]` now applies to every function on a call cycle (self or mutual) and, propagated across the call graph to a fixed point, to every function that calls a `TI` function. A `proof { decreases ...; }` clause does **not** lift a recursive `TI`: the checker does not yet verify recursive descent, so `fn spin(n: Nat) { proof { decreases n; } spin(n) }` would otherwise earn `TS`. (`decreases` on `while`/`loop` is likewise syntactic, and still accepted there as before.)
+  3. **`extern fn` compiled to a name-guessing stub.** The Rust backend lowers `extern fn` to a recording test double whose `Bool` result defaults to `true` unless the name contains `fail`/`err`/`cancel`/`abort`, so `extern fn verify_signature(..) -> Bool` answered `true` in a compiled binary while `eval` rejected the program. `qme run`/`qme build` now fail with `E-Extern-Unlinked` unless `--mock-externs` is passed. `--mock-externs` and `--overflow` are parsed by the `run`/`build`/`compile` subcommands only; other subcommands reject them, and repeating `--overflow` is an error. Library callers (`emit_rust_binary_source`, used by oracle tests and Gate 3 with explicit `__qme_extern_*` controls) are unchanged.
 - **Assumptions / Backtrack Triggers:**
   1. Trigger to restore a `VERIFIED` label: a `zoom` edge names a Lean theorem in `proofs/` whose statement is generated from, or checked against, the `.qme` layers and Gate 2 accepts it.
-  2. Structural recursion over ADTs is now flagged `TI` until annotated; if that proves too noisy, add a structural-descent check rather than reverting to `TS`.
+  2. All recursion is flagged `TI`, including structural recursion over ADTs and recursion with a `decreases` clause. Trigger to restore `TS`: the checker SMT-verifies the measure decreases at every recursive call (or a structural-descent check lands).
   3. `--mock-externs` goes away for a target once `extern fn` has real linkage there (Wasm host imports first).
 - **Backtrack / Migration Path:**
   - All three are presentation or CLI-policy changes outside frozen `specs/`; the `CheckReport` fields `verified_edges`/`verified_chains` keep their names for API stability.

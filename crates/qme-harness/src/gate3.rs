@@ -1144,7 +1144,7 @@ println!("{:?}|{}|l1_ok|l2_ok", demo, sent_sum);
         fold_comptime: true,
         emit_forbid_unsafe: true,
         // Gated in the default trapping profile: the frozen ratio is earned with overflow
-        // traps on, except where the checker proved an operation in range (ADR-029).
+        // traps on, except where the checker proved an operation in range (ADR-030).
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted_with = emit_rust_binary_source(channel_src, channel_main, &opts)?;

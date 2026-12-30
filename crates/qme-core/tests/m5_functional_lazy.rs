@@ -441,7 +441,7 @@ fn paired_abba_o3_bench_fused_lazy_pipeline_vs_rust_loop() {
     let bench_main = r#"
 #[inline(never)]
 fn rust_handwritten_loop(n: i64) -> i64 {
-    // Same semantics as the QME pipeline (ADR-029): overflow aborts instead of wrapping, so
+    // Same semantics as the QME pipeline (ADR-030): overflow aborts instead of wrapping, so
     // the ratio measures fusion overhead only, not checked-vs-unchecked arithmetic.
     let ovf = || -> ! { panic!("integer overflow") };
     let mut acc: i64 = 0;

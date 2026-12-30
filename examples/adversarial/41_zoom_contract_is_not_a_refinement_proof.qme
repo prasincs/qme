@@ -1,4 +1,4 @@
-// Adversarial #41: a structurally valid `zoom` contract is not a refinement proof (ADR-030).
+// Adversarial #41: a structurally valid `zoom` contract is not a refinement proof (ADR-031).
 //
 // `not_sort` is `n + 1`; it does not refine `SortedSpec`. The edge still passes `qme check`
 // because the checker validates contract STRUCTURE only (layers resolve, the invariant and

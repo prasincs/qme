@@ -181,6 +181,16 @@ fn commit_checked(
 
 ---
 
+## Why All This Type Theory? Watch Verified Semantic Zoom (`382 LOC → 13 LOC`)
+
+Why combine QTT linearity, 3-axis OxCaml modes, lexical modal effects, Event-B witnesses, and proof-carrying SMT in one language? **So you can write zero-allocation, native-speed systems code — and zoom out to a tiny, machine-checked mathematical spec (`29.38×` smaller) with `0 B` runtime overhead.**
+
+Watch the live-verified 4-layer bounded channel ([`examples/async_channel_l3.qme`](examples/async_channel_l3.qme)) collapse step-by-step from a 382-line Perceus ring buffer (`L0`) into an unrolled sequence (`L1`), a colorless-async fiber session (`L2`), and a 13-line pure FIFO contract (`L3`) — or **[try the interactive Semantic Zoom slider live in your browser](https://prasincs.github.io/qme/zoom)**:
+
+![QME Verified Semantic Zoom L0 to L3 Walkthrough](docs/assets/semantic_zoom_demo.gif)
+
+---
+
 ## Core Design Goals: Expressive High-Performance Code
 
 QME is built around two practical goals that mainstream systems languages rarely achieve simultaneously: **making high-performance systems code dramatically more expressive without sacrificing native speed**, and **separating mathematical algorithms from target-specific representation and optimization**.
@@ -349,7 +359,7 @@ All measurements are taken in `--release` on real compiled `.qme` programs again
 | **Compiled Effect Handlers** | User-defined stateful `Yield` (`effect_handler_bench.qme`, 10M resumes) | **`1.24–1.27 ns/resume`** | `<= 15 ns` (`1.241 ns` direct = `0.974×` Rust, `1.269 ns` cap-passed = `1.011×` Rust, 50/50 x86-64 insns) |
 | **Cranelift Direct ELF** | `--backend cranelift` compile+link (`x86_64`, zero `rustc` middleman) | **`25.2–49.2 ms`** · **`13.2 KB`** bin | **`4.3×–9.9×` faster** than `rustc`; `13.2 KB` binary vs. `4.53 MB` Rust debug; `0 B` Grade-0 `.o` diff; `0` leaks |
 | **Incremental Salsa (`1M` LOC)** | 500 modules × 2,000 LOC (`100,000` fns), 2-tier signature/body cutoff | **`16.2–18.5 ms`** · **`0` downstream** | Persistent in-memory `QmeSalsaDb` (`<= 250 ms`, `0` spurious reloads; warm no-op `0.169 ms`) |
-| **WebAssembly `std` (`wasm32`)** | `combined_6_workloads` (`--crate-type=bin -Oz -C lto=fat -C panic=abort`) | **`1.008×` gzip** · **`0 B` Grade-0** | `16,646 B` gz vs. `16,513 B` Rust `std`; `async_channel_l3` live L0+L1+L2 `27,500 B == 27,500 B` (identical SHA-256) |
+| **WebAssembly `std` (`wasm32`)** | `combined_6_workloads` (`--crate-type=bin -Oz -C lto=fat -C panic=abort`) | **`1.083×` gzip** · **`0 B` Grade-0** | `17,873 B` gz vs. `16,510 B` Rust `std`; `async_channel_l3` live L0+L1+L2 `27,500 B == 27,500 B` (identical SHA-256) |
 | **WebAssembly `#![no_std]` (`ADR-028`)** | `combined_6_workloads --no-std` (`--crate-type=cdylib` vs. identical-flag Rust `cdylib`) | **`20,567 B` raw · `8,171 B` gz** | **`1.93×` smaller** than Rust `std` `cdylib` (`15,759 B` gz), **`0.978×`** Rust `no_std` `cdylib` (`8,355 B` gz); `0 B` Grade-0 diff (`fe25519_mul` `7,210 B == 7,210 B`) |
 | **Semantic Zoom (`L0/L3`)** | `examples/async_channel_l3.qme` (`382` L0 LOC / `13` L3 LOC) | **`29.38×`** · **`LIVE`** | `>= 10.0×` compression, `100%` badge coverage (`TS -> LIVE`), `51` `qme-smt` discharges |
 
@@ -377,7 +387,7 @@ flowchart TB
     direction LR
     M1["29.38× Compression<br/>382 L0 / 13 L3 LOC (≥ 10×)<br/>4 distinct Lean 4 models · WET"]:::proved
     M2["51 Tier-1 SMT Discharges<br/>Farkas/LRAT proof kernel<br/>bounds · Nat · ring math"]:::smt
-    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>27,500 B == 27,500 B SHA-256"]:::obs
+    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>28,034 B == 28,034 B SHA-256"]:::obs
     M4["Badge Lattice: TI ≺ TS ≺ LIVE<br/>Meet κ₁ ⊓ κ₂ · 100% coverage<br/>TI warning never laundered"]:::warn
   end
 
@@ -559,7 +569,8 @@ QME enforces strict anti-cheat boundaries, but **it is pre-alpha research softwa
 ## Further Reading
 
 - **Milestone Verification Walkthrough & Receipts:** [`walkthrough.md`](walkthrough.md)
-- **Architecture Decision & Tradeoff Log (`ADR-001`–`ADR-028`):** [`docs/decisions.md`](docs/decisions.md)
+- **Abstractions-in-Action Case Studies (`spectral-norm` & `binary-trees-arena`):** [`docs/case_studies_abstractions.md`](docs/case_studies_abstractions.md)
+- **Architecture Decision & Tradeoff Log (`ADR-001`–`ADR-029`):** [`docs/decisions.md`](docs/decisions.md)
 - **Core-QME Kernel Calculus Grammar & Judgments (Frozen):** [`specs/core_qme_calculus.md`](specs/core_qme_calculus.md)
 - **Verified Semantic Zoom Contract (Frozen):** [`specs/semantic_zoom_contract.md`](specs/semantic_zoom_contract.md)
 - **Research Baseline & Literature Synthesis (Immutable):** [`docs/research_baseline.md`](docs/research_baseline.md)

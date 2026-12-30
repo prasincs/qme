@@ -474,7 +474,7 @@ fn qme_cli_accepts_flags_before_and_after_file_path() {
 
 
 // ============================================================================
-// ADR-029 / ADR-030: safe-by-default CLI behaviour
+// ADR-030 / ADR-031: safe-by-default CLI behaviour
 // ============================================================================
 
 fn write_tmp_qme(label: &str, src: &str) -> PathBuf {
@@ -522,6 +522,16 @@ fn overflow_traps_by_default_and_wrap_is_a_warned_opt_out() {
     assert!(String::from_utf8_lossy(&wrap.stderr).contains("NOT guaranteed"));
     let bad = qme(&["run", "--overflow", "saturate"], &file);
     assert!(!bad.status.success());
+    let twice = qme(&["run", "--overflow", "wrap", "--overflow", "trap"], &file);
+    assert!(!twice.status.success());
+    assert!(String::from_utf8_lossy(&twice.stderr).contains("more than once"));
+    // The flags belong to `run`/`build`/`compile` only; other subcommands reject them.
+    for sub in ["check", "viz"] {
+        let out = qme(&[sub, "--overflow", "wrap"], &file);
+        assert!(!out.status.success(), "`{sub}` must not silently accept `--overflow`");
+        let out = qme(&[sub, "--mock-externs"], &file);
+        assert!(!out.status.success(), "`{sub}` must not silently accept `--mock-externs`");
+    }
     let _ = std::fs::remove_file(&file);
 }
 

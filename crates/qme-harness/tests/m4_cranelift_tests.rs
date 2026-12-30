@@ -985,10 +985,10 @@ fn cli_compile_and_run_subcommands_end_to_end() {
     );
 }
 
-/// ADR-029: `+`/`-`/`*`/unary `-` overflow must exit 101 instead of wrapping, so a
+/// ADR-030: `+`/`-`/`*`/unary `-` overflow must exit 101 instead of wrapping, so a
 /// `qme-smt`-discharged `assert y > x` is never observed false in Cranelift-compiled code.
 #[test]
-fn cranelift_adr029_integer_overflow_traps_instead_of_wrapping() {
+fn cranelift_adr030_integer_overflow_traps_instead_of_wrapping() {
     let cases = [
         ("demo_add", "bump(9223372036854775807)"),
         ("demo_sub", "let x: Int = -9223372036854775807;\n  x - 2"),

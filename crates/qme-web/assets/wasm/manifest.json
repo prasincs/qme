@@ -1,7 +1,7 @@
 {
   "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "rustc_flags": "--edition=2021 --target=wasm32-unknown-unknown --crate-type=cdylib -C opt-level=z -C lto=fat -C panic=abort -C strip=symbols",
-  "combined_gzip_vs_rust_ratio": "1.008x std · 1.93x smaller (#![no_std])",
+  "combined_gzip_vs_rust_ratio": "1.083x std · 1.72x smaller (#![no_std])",
   "modules": [
     {
       "id": "sieve_of_eratosthenes",
@@ -34,10 +34,10 @@
       "erased_obs_stmts": 1,
       "folded_comptime_calls": 3,
       "raw_bytes": 23319,
-      "gzip_bytes": 9789,
+      "gzip_bytes": 9791,
       "code_section_bytes": 21127,
       "rust_gzip_ref_bytes": 9056,
-      "sha256_hex": "f322a2fda14695faf5b401e188191e670701cfdd33841534ce55f248e26c130d"
+      "sha256_hex": "cff2df862212aa5b54b437ef541733e7ae2767d64e8f39aadc0cdf9934115fe4"
     },
     {
       "id": "aes256_consttime",
@@ -55,7 +55,7 @@
       "gzip_bytes": 10013,
       "code_section_bytes": 22502,
       "rust_gzip_ref_bytes": 10090,
-      "sha256_hex": "291d3baa569218dd905739ecbc2cad3faceebcd5c982d0134c9700d200f8a6c2"
+      "sha256_hex": "26a65c4e97ce0acb8b608ef9983426698940396edf69357ee43d8df9416fb963"
     },
     {
       "id": "async_channel_l3",
@@ -127,6 +127,6 @@
     "with_obs_sha256": "21da7339a76030344df15624893e4f8aab8719156931c2294d149cd0b1256a85",
     "without_obs_sha256": "21da7339a76030344df15624893e4f8aab8719156931c2294d149cd0b1256a85",
     "sha256_identical": true,
-    "wasm_bench_full_l0_l1_l2_bytes": 27500
+    "wasm_bench_full_l0_l1_l2_bytes": 28034
   }
 }

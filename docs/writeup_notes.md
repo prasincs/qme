@@ -76,3 +76,16 @@ Key material for a **"What Our 71 Lean 4 Theorems Actually Prove (and What They 
 Key material for a **"Zero-JS Language Playground & WebMCP Browser Verification"** post (Issue `#3`):
 - Exact `prasincs/akshar` pure-Rust web wrapper (`Leptos 0.8` CSR + `Trunk` + `[profile.wasm-release]` + GitHub Pages + Netlify PR previews) running real `.qme` → `.wasm` showcase modules AND the full `qme-core` + `qme-smt` + `qme-viz` workbench locally in the browser.
 - Built-in **WebMCP (`navigator.modelContext` + `window.__qmeWebMcp`)** in pure Rust (`wasm-bindgen`, `#![forbid(unsafe_code)]`) enabling deterministic AI-agent browser verification and recorded usage videos for every web feature.
+
+---
+
+## 7. Post-Public Head-to-Head vs. `anomalyco/blood-benchmarks@510e46f` & Abstraction Case Studies (Issue `#12`, `ADR-029`)
+
+Measured on `Intel(R) Xeon(R) CPU @ 2.30GHz` (`rustc 1.100.0`, `gcc 13.3.0`, 3 paired ABBA rounds after warmup) — see full writeup in [`docs/case_studies_abstractions.md`](case_studies_abstractions.md):
+- **`nbody` (`N = 5,000,000`):** QME `429.65 ms` vs. verbatim `blood-benchmarks` C `-O3 -march=native` `521.20 ms` (**`0.824×`**, `1.21×` faster, `EXACT` 9-decimal parity `-0.169083134`).
+- **`fannkuch-redux` (`N = 10`):** QME `339.68 ms` vs. C `-O3` `355.65 ms` (**`0.955×`**, `1.05×` faster, `EXACT` `Pfannkuchen(10) = 38`).
+- **`spectral-norm` (`N = 2,500`):** Improved from v0.1 `471.75 ms` (`1.171×` C) → **`419.72 ms` (`1.034×` C)** vs. C `406.00 ms` (`EXACT` `1.274224153`) via `Array<Float, n>` safe entry reslicing (`&u[..__qme_len_n]`), `unique` `&mut [f64]` pass-through lowering, direct `usize` loop indexing, and `Nat` `/ 2` → `>> 1` strength reduction (disassembly confirms 0 bounds checks and 4× unrolling; remaining 3.4% is GCC FMA contraction vs. strict IEEE-754).
+- **`binary-trees-arena` (`N = 16`):** Improved from v0.1 `145.89 ms` (`2.724×` C) → **`92.00 ms`** (`1.837×` C, **`0.633×` safe Rust**) with zero `.qme` edits via automatic Perceus local-slab hoisting + `unique` `&mut [T]` pass-through lowering → **`73.65 ms` (`1.417×` C)** vs. `c_arena.c` `51.98 ms` (`1.98×` speedup, `EXACT` `14985902`) after matching `c_arena.c`'s 8-byte `Node { u32 left, u32 right }` layout via POD `Copy` struct derivation + `Nat` depth refinement (note: `c_arena.c` actually does 1 `malloc`+`free` per tree with uninitialized 8-byte nodes and no bounds checks; QME's remaining ~21 ms is safe Rust bounds checks across ~15M recursive node visits).
+- **Full v0.1 Launch Receipts:** `Gate 3 PASS [KEEP]` (`bench/results.jsonl`), `1M LOC` Salsa `18.83–20.92 ms` (`0.170 ms` warm no-op, `0` downstream), Cranelift `27.76–49.79 ms` (`4.45×–10.73×` faster than `rustc`), `#![no_std]` Wasm `20,567 B` raw / `8,171 B` gz (`1.93×` smaller than Rust `std` `cdylib`).
+
+

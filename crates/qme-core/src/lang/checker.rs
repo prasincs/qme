@@ -67,7 +67,7 @@ pub struct CheckReport {
     pub smt_discharged: usize,
     /// Keys ([`no_overflow_key`]) of `Exec` integer `+`/`-`/`*` operations whose mathematical
     /// result `qme-smt` kernel-proved to lie in `[-2^62, 2^62]`. Backends may omit the runtime
-    /// overflow trap for exactly these operations (ADR-029).
+    /// overflow trap for exactly these operations (ADR-030).
     #[serde(default)]
     pub proven_no_overflow: BTreeSet<String>,
 }
@@ -229,7 +229,7 @@ pub fn check_program(program: &Program) -> CheckReport {
         verified_chains: checker.verified_chains,
         debug_zooms: {
             let mut zooms = checker.debug_zooms;
-            crate::lang::debug_zoom::downgrade_recursive_cycles(&mut zooms);
+            crate::lang::debug_zoom::propagate_auto_ti(&mut zooms);
             zooms
         },
         smt_discharged: checker.smt_discharged,
@@ -2154,7 +2154,10 @@ impl Checker {
         fn_meta: &mut FnZoomMeta,
         smt_facts: &mut SmtFactEnv,
     ) -> ExprInfo {
-        let deferred = matches!(expr, Expr::Closure { .. } | Expr::Lazy { .. });
+        let deferred = matches!(
+            expr,
+            Expr::Closure { .. } | Expr::Lazy { .. } | Expr::Thunk { .. }
+        );
         self.no_overflow_proof_blocked += usize::from(deferred);
         let info = self.check_expr_inner(
             expr,

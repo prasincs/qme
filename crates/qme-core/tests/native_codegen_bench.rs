@@ -838,7 +838,7 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
         "Workload", "QME (ms)", "Rust (ms)", "Ratio", "vs unchecked", ".text (B)", "Asm Insns(Q/R)", "Checksum"
     );
     println!(
-        "  Ratio = QME vs Rust built with `-C overflow-checks=on` (same overflow semantics, ADR-029; this is the guard)."
+        "  Ratio = QME vs Rust built with `-C overflow-checks=on` (same overflow semantics, ADR-030; this is the guard)."
     );
     println!("  vs unchecked = QME vs release-mode wrapping Rust (informational: the price of trapping without a range proof).");
     println!("{}", "-".repeat(137));
@@ -879,7 +879,7 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
         fs::write(&rust_lib_rs, &w.rust_baseline_lib).expect("write rust lib");
         fs::write(&rust_bin_rs, &rust_bin_src).expect("write rust bin");
 
-        // QME traps on integer overflow (ADR-029), so the guard baseline does too. The
+        // QME traps on integer overflow (ADR-030), so the guard baseline does too. The
         // wrapping build is timed separately and reported, never used to pass or fail.
         compile_rust_binary_with(&rust_bin_rs, &rust_bin, true, &["-C", "overflow-checks=on"]);
         let rust_bin_unchecked = dir.join(format!("w{idx}_rust_bin_unchecked"));

@@ -14,7 +14,7 @@ spec SieveSpec {
     ensures res.len() == n && forall i: Nat. (i < n) => (res[i] == is_prime(i));
 }
 
-// Overflow (ADR-029): compiled `+`/`-`/`*` trap unless the checker proves the result fits.
+// Overflow (ADR-030): compiled `+`/`-`/`*` trap unless the checker proves the result fits.
 // The `n <= 2^30` refinement plus the `p < n` guard let `qme-smt` prove `m + p < 2^31`, so the
 // hot inner-loop add compiles to a bare `add` — no trap, no wrap.
 fn sieve_inplace(n: { n: Nat | n <= 1073741824 }) -> unique Array<Bool, n> {

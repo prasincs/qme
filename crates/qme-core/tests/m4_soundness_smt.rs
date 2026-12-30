@@ -816,7 +816,7 @@ fn verifier_71_mutual_recursion_even_odd_nat_eq_negation_passes() {
 
 
 // ============================================================================
-// 5. SMT-Discharged Facts vs. Machine Integer Overflow (ADR-029)
+// 5. SMT-Discharged Facts vs. Machine Integer Overflow (ADR-030)
 // ============================================================================
 
 mod overflow_trap {
@@ -991,5 +991,19 @@ fn unbounded(a: Int) -> Int {
         );
         assert!(!out.status.success() && out.stdout.is_empty(), "guard overflow must trap");
         assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"));
+    }
+
+    /// CBPV `thunk(..)` bodies are deferred relative to in-scope facts, like closures and `lazy`.
+    #[test]
+    fn no_elision_inside_thunk_bodies() {
+        let direct = "fn f(k: { k: Int | 0 <= k && k <= 10 }) -> Int {\n  k + 1\n}\n";
+        let thunked = "fn f(k: { k: Int | 0 <= k && k <= 10 }) -> Int {\n  let t: Int = thunk(k + 1);\n  t\n}\n";
+        let proven = |src: &str| {
+            let rep = check_source(src);
+            assert!(rep.diagnostics.is_empty(), "{:?}", rep.diagnostics);
+            rep.proven_no_overflow.iter().any(|k| k.ends_with("(k + 1)"))
+        };
+        assert!(proven(direct), "control: the same expression is provable outside a thunk");
+        assert!(!proven(thunked), "range proofs must not be recorded inside `thunk(..)`");
     }
 }
