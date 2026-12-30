@@ -27,7 +27,7 @@ use crate::lang::ast::{
     BinOp, Block, EffectDecl, EnumDecl, Expr, ExternFnDecl, FnDecl, HandlerOpClause, Item,
     MatchArm, Pattern, Program, Stmt, StructDecl, TypeExpr, TypeKind, UnOp,
 };
-use crate::lang::checker::check_program;
+use crate::lang::checker::{check_program, no_overflow_key};
 use crate::lang::comptime::fold_comptime_program;
 use crate::lang::eval::erase_fn_grade0;
 use crate::lang::parser::parse_program;
@@ -53,12 +53,39 @@ impl IntWidth {
     }
 }
 
+/// What compiled integer `+`/`-`/`*`/unary `-` do when the result does not fit the machine type.
+///
+/// `qme-smt` discharges `proof { assert ...; }` obligations over mathematical integers and
+/// `eval.rs` aborts on overflow, so only [`OverflowMode::Trap`] keeps discharged facts true in
+/// compiled code. [`OverflowMode::Wrap`] is an explicit opt-out for benchmarks and hand-audited
+/// kernels: it is as fast as release-mode Rust and exactly as unchecked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowMode {
+    /// Abort with `qme runtime error: integer overflow` (default; agrees with SMT and `eval.rs`).
+    #[default]
+    Trap,
+    /// Two's-complement wrap-around; SMT-discharged facts are NOT guaranteed to hold.
+    Wrap,
+}
+
+impl OverflowMode {
+    /// Parses a `--overflow trap|wrap` CLI value.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "trap" => Ok(Self::Trap),
+            "wrap" => Ok(Self::Wrap),
+            other => Err(format!("unsupported `--overflow` value `{other}` (expected `trap` or `wrap`)")),
+        }
+    }
+}
+
 /// Configuration options for the Core-QME native Rust backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustCodegenOptions {
     pub int_width: IntWidth,
     pub fold_comptime: bool,
     pub emit_forbid_unsafe: bool,
+    pub overflow: OverflowMode,
 }
 
 impl Default for RustCodegenOptions {
@@ -67,6 +94,7 @@ impl Default for RustCodegenOptions {
             int_width: IntWidth::I64,
             fold_comptime: true,
             emit_forbid_unsafe: true,
+            overflow: OverflowMode::Trap,
         }
     }
 }
@@ -113,7 +141,7 @@ fn emit_rust_from_source_mode(
             diag_lines.join("\n")
         ));
     }
-    emit_rust_program_mode(&program, opts, no_std)
+    emit_rust_checked_program(&program, opts, no_std, report.proven_no_overflow)
 }
 
 /// Erases Grade-0 constructs, optionally folds `comptime fn` calls, and emits safe native
@@ -134,6 +162,22 @@ fn emit_rust_program_mode(
     program: &Program,
     opts: &RustCodegenOptions,
     no_std: bool,
+) -> Result<EmittedRust, String> {
+    // Range proofs come from the checker; callers handing over an already-checked `Program`
+    // get it re-checked here so trap elision never rests on anything but a kernel proof.
+    let proven = if opts.overflow == OverflowMode::Trap {
+        check_program(program).proven_no_overflow
+    } else {
+        BTreeSet::new()
+    };
+    emit_rust_checked_program(program, opts, no_std, proven)
+}
+
+fn emit_rust_checked_program(
+    program: &Program,
+    opts: &RustCodegenOptions,
+    no_std: bool,
+    proven_no_overflow: BTreeSet<String>,
 ) -> Result<EmittedRust, String> {
     // Step 1: Count Grade-0 / Obs_0 constructs before erasure.
     let erased_obs_stmts = count_grade0_in_program(program);
@@ -185,7 +229,8 @@ fn emit_rust_program_mode(
     };
 
     // Step 4: Emit deterministic, zero-overhead Rust source.
-    let emitter = RustEmitter::new(&final_program, opts, no_std);
+    let mut emitter = RustEmitter::new(&final_program, opts, no_std);
+    emitter.proven_no_overflow = proven_no_overflow;
     let rust_source = emitter.emit_module()?;
     let sha256_hex = sha256_hex(rust_source.as_bytes());
 
@@ -971,6 +1016,8 @@ enum CodegenResume {
 }
 
 struct RustEmitter<'a> {
+    /// Checker-proven in-range arithmetic nodes (see `CheckReport::proven_no_overflow`).
+    proven_no_overflow: BTreeSet<String>,
     program: &'a Program,
     opts: &'a RustCodegenOptions,
     no_std: bool,
@@ -996,6 +1043,10 @@ struct RustEmitter<'a> {
 }
 
 impl<'a> RustEmitter<'a> {
+    fn trap(&self) -> bool {
+        self.opts.overflow == OverflowMode::Trap
+    }
+
     fn new(program: &'a Program, opts: &'a RustCodegenOptions, no_std: bool) -> Self {
         let mut structs = BTreeMap::new();
         let mut enums = BTreeMap::new();
@@ -1035,6 +1086,7 @@ impl<'a> RustEmitter<'a> {
             scan_builtin_helpers(&fns);
 
         Self {
+            proven_no_overflow: BTreeSet::new(),
             program,
             opts,
             no_std,
@@ -1296,6 +1348,10 @@ impl<'a> RustEmitter<'a> {
         out.push_str("#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, non_camel_case_types, clippy::all)]\n\n");
         if self.no_std {
             out.push_str("use alloc::{boxed::Box, format, string::{String, ToString}, vec, vec::Vec};\n\n");
+        }
+
+        if self.trap() {
+            out.push_str(CHECKED_ARITH_PRELUDE);
         }
 
         if self.has_abortive_effect {
@@ -3167,11 +3223,11 @@ impl<'a> RustEmitter<'a> {
             }
             Expr::Unary { op, operand, .. } => {
                 let inner = self.emit_expr(operand, env, live_after, tmp_counter)?;
-                let sym = match op {
-                    UnOp::Not => "!",
-                    UnOp::Neg => "-",
-                };
-                Ok(format!("({sym}({inner}))"))
+                match op {
+                    UnOp::Not => Ok(format!("(!({inner}))")),
+                    UnOp::Neg if self.trap() => Ok(format!("__qme_neg({inner})")),
+                    UnOp::Neg => Ok(format!("(-({inner}))")),
+                }
             }
             Expr::Binary { op, lhs, rhs, .. } => {
                 let mut live_after_lhs = live_after.clone();
@@ -3202,6 +3258,18 @@ impl<'a> RustEmitter<'a> {
                             l = format!("&({l})");
                         }
                         Ok(format!("(({l}) {sym} ({r}))"))
+                    }
+                    // Trap unless the checker kernel-proved this exact node stays in range.
+                    BinOp::Add | BinOp::Sub | BinOp::Mul
+                        if self.trap()
+                            && !self.proven_no_overflow.contains(&no_overflow_key(expr)) =>
+                    {
+                        let f = match op {
+                            BinOp::Add => "__qme_add",
+                            BinOp::Sub => "__qme_sub",
+                            _ => "__qme_mul",
+                        };
+                        Ok(format!("{f}({l}, {r})"))
                     }
                     _ => Ok(format!("(({l}) {op} ({r}))")),
                 }
@@ -4686,6 +4754,11 @@ impl<'a> RustEmitter<'a> {
                 LoweredTy::Float => "f64",
                 _ => it,
             };
+            if self.trap() {
+                return Ok(format!(
+                    "({stream_s}).fold(0 as {sum_ty}, |__a, __b| __qme_add(__a, __b))"
+                ));
+            }
             return Ok(format!("({stream_s}).sum::<{sum_ty}>()"));
         }
 
@@ -5015,7 +5088,11 @@ impl<'a> RustEmitter<'a> {
             };
             (
                 format!("let mut {acc_var} = {zero};"),
-                format!("{acc_var} += {cur_var};"),
+                if self.trap() {
+                    format!("{acc_var} = __qme_add({acc_var}, {cur_var});")
+                } else {
+                    format!("{acc_var} += {cur_var};")
+                },
             )
         };
 
@@ -8043,6 +8120,98 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     hex
 }
+
+/// Checked-arithmetic prelude emitted at the top of every generated module.
+///
+/// `qme-smt` discharges `proof { assert ...; }` obligations over mathematical integers, and
+/// `eval.rs` aborts on overflow. Emitted `+`/`-`/`*`/unary `-` therefore trap instead of
+/// wrapping, so a compiled program either agrees with the solver or aborts — independent of
+/// the `rustc` flags the emitted source is later built with. Impl shapes mirror `core::ops`
+/// (`T op T`, `T op &T`, `&T op T`, `&T op &T`) so type inference behaves like the operators.
+pub const CHECKED_ARITH_PRELUDE: &str = r#"#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn __qme_overflow() -> ! {
+    panic!("qme runtime error: integer overflow")
+}
+// On wasm32 a bare `unreachable` trap aborts the instance without linking panic formatting.
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn __qme_overflow() -> ! {
+    core::arch::wasm32::unreachable()
+}
+pub trait __QmeArith<Rhs = Self> {
+    type Output;
+    fn __qadd(self, r: Rhs) -> Self::Output;
+    fn __qsub(self, r: Rhs) -> Self::Output;
+    fn __qmul(self, r: Rhs) -> Self::Output;
+}
+pub trait __QmeNeg {
+    type Output;
+    fn __qneg(self) -> Self::Output;
+}
+macro_rules! __qme_arith_refs {
+    ($($t:ty)*) => {$(
+        impl __QmeArith<&$t> for $t {
+            type Output = $t;
+            #[inline(always)] fn __qadd(self, r: &$t) -> $t { self.__qadd(*r) }
+            #[inline(always)] fn __qsub(self, r: &$t) -> $t { self.__qsub(*r) }
+            #[inline(always)] fn __qmul(self, r: &$t) -> $t { self.__qmul(*r) }
+        }
+        impl __QmeArith<$t> for &$t {
+            type Output = $t;
+            #[inline(always)] fn __qadd(self, r: $t) -> $t { (*self).__qadd(r) }
+            #[inline(always)] fn __qsub(self, r: $t) -> $t { (*self).__qsub(r) }
+            #[inline(always)] fn __qmul(self, r: $t) -> $t { (*self).__qmul(r) }
+        }
+        impl __QmeArith<&$t> for &$t {
+            type Output = $t;
+            #[inline(always)] fn __qadd(self, r: &$t) -> $t { (*self).__qadd(*r) }
+            #[inline(always)] fn __qsub(self, r: &$t) -> $t { (*self).__qsub(*r) }
+            #[inline(always)] fn __qmul(self, r: &$t) -> $t { (*self).__qmul(*r) }
+        }
+        impl __QmeNeg for &$t {
+            type Output = $t;
+            #[inline(always)] fn __qneg(self) -> $t { (*self).__qneg() }
+        }
+    )*};
+}
+macro_rules! __qme_arith_int {
+    ($($t:ty)*) => {$(
+        impl __QmeArith for $t {
+            type Output = $t;
+            #[inline(always)] fn __qadd(self, r: $t) -> $t { match self.checked_add(r) { Some(v) => v, None => __qme_overflow() } }
+            #[inline(always)] fn __qsub(self, r: $t) -> $t { match self.checked_sub(r) { Some(v) => v, None => __qme_overflow() } }
+            #[inline(always)] fn __qmul(self, r: $t) -> $t { match self.checked_mul(r) { Some(v) => v, None => __qme_overflow() } }
+        }
+        impl __QmeNeg for $t {
+            type Output = $t;
+            #[inline(always)] fn __qneg(self) -> $t { match self.checked_neg() { Some(v) => v, None => __qme_overflow() } }
+        }
+    )*};
+}
+__qme_arith_int!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
+__qme_arith_refs!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f64);
+impl __QmeArith for f64 {
+    type Output = f64;
+    #[inline(always)] fn __qadd(self, r: f64) -> f64 { self + r }
+    #[inline(always)] fn __qsub(self, r: f64) -> f64 { self - r }
+    #[inline(always)] fn __qmul(self, r: f64) -> f64 { self * r }
+}
+impl __QmeNeg for f64 {
+    type Output = f64;
+    #[inline(always)] fn __qneg(self) -> f64 { -self }
+}
+#[inline(always)]
+fn __qme_add<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qadd(b) }
+#[inline(always)]
+fn __qme_sub<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qsub(b) }
+#[inline(always)]
+fn __qme_mul<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qmul(b) }
+#[inline(always)]
+fn __qme_neg<A: __QmeNeg>(a: A) -> A::Output { a.__qneg() }
+"#;
 
 #[cfg(test)]
 mod tests {

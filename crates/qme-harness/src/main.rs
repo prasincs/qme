@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 use qme_core::codegen_rust::{
-    IntWidth, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+    IntWidth, OverflowMode, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
 };
 use qme_core::lang::{
     CheckReport, Item, Program, TypeKind, build_fn_tables, check_program, check_source,
@@ -71,9 +71,9 @@ fn print_help(bin_name: &str) {
     println!("Usage:");
     println!("  {bin_name} check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & type/mode/QTT/SMT check with caret diagnostics");
-    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128]");
+    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128] [--overflow trap|wrap]");
     println!("                                      Compile or evaluate and execute a `.qme` entrypoint");
-    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128]");
+    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap]");
     println!("                                      Build a Grade-0-erased native ELF or wasm32 binary (alias for `compile`)");
     println!("  {bin_name} test [<dir>]             Run `.qme` examples & adversarial soundness suite (alias for `suite`)");
     println!("  {bin_name} viz <file.qme> [-o|--out <out.html>]");
@@ -363,6 +363,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: false,
             opt_level: opt_level.clone(),
+            overflow_trap: cli_overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -391,6 +392,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: true,
             opt_level: opt_level.clone(),
+            overflow_trap: cli_overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let art = compile_to_native_binary(&source, &opts, bin_path)?;
@@ -418,6 +420,7 @@ fn run_compile_cranelift_cli(
             entry,
             emit_main: false,
             opt_level: opt_level.clone(),
+            overflow_trap: cli_overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -484,6 +487,7 @@ fn compile_rust_binary_quiet(
         int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: cli_overflow(),
     };
 
     let bin_emitted = if !has_qme_main {
@@ -583,7 +587,8 @@ fn run_qme_file_cli(
             let opts = CraneliftOptions {
                 entry,
                 opt_level,
-                ..CraneliftOptions::default()
+                overflow_trap: cli_overflow() == OverflowMode::Trap,
+            ..CraneliftOptions::default()
             };
             let res = compile_and_run_cranelift_with_opts(&source, &opts, &[])?;
             if !res.stdout.is_empty() {
@@ -629,9 +634,43 @@ fn run_qme_file_cli(
     }
 }
 
+/// Set once from `--overflow wrap` before dispatch; default is trapping arithmetic.
+static CLI_OVERFLOW_WRAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cli_overflow() -> OverflowMode {
+    if CLI_OVERFLOW_WRAP.load(Ordering::Relaxed) {
+        OverflowMode::Wrap
+    } else {
+        OverflowMode::Trap
+    }
+}
+
 /// Shared CLI dispatch entrypoint invoked by both `qme` and `qme-harness`.
 pub fn run_cli(bin_name: &str) -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    // `--overflow trap|wrap` applies to every compiling subcommand (`run`, `build`, `compile`).
+    if let Some(pos) = args.iter().position(|a| a == "--overflow") {
+        let parsed = args.get(pos + 1).map(|v| OverflowMode::parse(v));
+        match parsed {
+            Some(Ok(mode)) => {
+                if mode == OverflowMode::Wrap {
+                    eprintln!(
+                        "{bin_name} warning: `--overflow wrap` disables integer overflow traps; SMT-discharged `proof`/refinement facts are NOT guaranteed to hold in this binary (ADR-029)"
+                    );
+                }
+                CLI_OVERFLOW_WRAP.store(mode == OverflowMode::Wrap, Ordering::Relaxed);
+                args.drain(pos..=pos + 1);
+            }
+            Some(Err(err)) => {
+                eprintln!("{bin_name} error: {err}");
+                return ExitCode::FAILURE;
+            }
+            None => {
+                eprintln!("{bin_name} error: `--overflow` requires `trap` or `wrap`");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help(bin_name);
         return ExitCode::SUCCESS;
@@ -757,7 +796,7 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             let mut backend = "rust".to_string();
             let mut opt_level = "speed".to_string();
             let mut emit_obj: Option<PathBuf> = None;
-            let mut opts = CompileOptions::default();
+            let mut opts = CompileOptions { overflow: cli_overflow(), ..CompileOptions::default() };
             let mut i = 1usize;
             while i < args.len() {
                 match args[i].as_str() {

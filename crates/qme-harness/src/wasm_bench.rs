@@ -305,6 +305,7 @@ fn verify_six_workload_native_parity_in_dir(
             int_width: spec.int_width,
             fold_comptime: true,
             emit_forbid_unsafe: true,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
         };
         let emitted = emit_rust_from_source(&qme_src, &opts)
             .map_err(|e| format!("Core-QME codegen failed for `{}`: {e}", spec.qme_rel_path))?;
@@ -367,6 +368,7 @@ fn run_wasm_bench_in_dir(
             int_width: spec.int_width,
             fold_comptime: true,
             emit_forbid_unsafe: true,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
         };
         let emitted = emit_rust_from_source(&qme_src, &opts)
             .map_err(|e| format!("Core-QME codegen failed for `{}`: {e}", spec.qme_rel_path))?;
@@ -546,6 +548,7 @@ std::hint::black_box(acc);
             int_width: spec.int_width,
             fold_comptime: true,
             emit_forbid_unsafe: true,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
         };
         let emitted = emit_rust_no_std_from_source(&qme_src, &opts)
             .map_err(|e| format!("Core-QME no_std codegen failed for `{}`: {e}", spec.qme_rel_path))?;
@@ -760,6 +763,7 @@ fn verify_grade0_zero_byte_wasm(
         int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted_with = emit_rust_binary_source(src_with_obs, main_body, &opts)
         .map_err(|e| format!("emit with obs `{qme_file}`: {e}"))?;
@@ -816,6 +820,7 @@ fn verify_grade0_zero_byte_no_std_wasm(
         int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted_with = emit_rust_no_std_from_source(src_with_obs, &opts)
         .map_err(|e| format!("emit no_std with obs `{qme_file}`: {e}"))?;

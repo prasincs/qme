@@ -215,6 +215,7 @@ fn functional_lazy_demo_eval_erased_and_compiled_o3_parity() {
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted = emit_rust_from_source(&src, &opts).expect("emit rust");
     assert!(
@@ -433,16 +434,21 @@ fn paired_abba_o3_bench_fused_lazy_pipeline_vs_rust_loop() {
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted = emit_rust_from_source(&src, &opts).expect("emit rust");
 
     let bench_main = r#"
 #[inline(never)]
 fn rust_handwritten_loop(n: i64) -> i64 {
+    // Same semantics as the QME pipeline (ADR-029): overflow aborts instead of wrapping, so
+    // the ratio measures fusion overhead only, not checked-vs-unchecked arithmetic.
+    let ovf = || -> ! { panic!("integer overflow") };
     let mut acc: i64 = 0;
     for x in 0..n {
         if x % 2 == 0 {
-            acc += x * 3 + 1;
+            let t = x.checked_mul(3).and_then(|v| v.checked_add(1)).unwrap_or_else(|| ovf());
+            acc = acc.checked_add(t).unwrap_or_else(|| ovf());
         }
     }
     acc
@@ -803,6 +809,7 @@ fn test_returned_lazy() -> Int {
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted = emit_rust_from_source(codegen_regressions_src, &opts).expect("emit rust");
     let full_src = format!(

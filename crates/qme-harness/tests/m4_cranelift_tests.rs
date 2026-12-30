@@ -665,6 +665,7 @@ fn compile_rustc_binary(
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let main_body = format!("println!(\"{{:?}}\", {entry_name}());");
     let emitted =
@@ -982,4 +983,40 @@ fn cli_compile_and_run_subcommands_end_to_end() {
         &expected_nbody,
         &String::from_utf8_lossy(&nbody_out.stdout),
     );
+}
+
+/// ADR-029: `+`/`-`/`*`/unary `-` overflow must exit 101 instead of wrapping, so a
+/// `qme-smt`-discharged `assert y > x` is never observed false in Cranelift-compiled code.
+#[test]
+fn cranelift_adr029_integer_overflow_traps_instead_of_wrapping() {
+    let cases = [
+        ("demo_add", "bump(9223372036854775807)"),
+        ("demo_sub", "let x: Int = -9223372036854775807;\n  x - 2"),
+        ("demo_mul", "let x: Int = 3037000500;\n  x * x"),
+        ("demo_neg", "let x: Int = -9223372036854775807 - 1;\n  -x"),
+        ("demo_u8", "let x: U8 = 255;\n  let y: U8 = x + 1;\n  if y == 0 { 1 } else { 0 }"),
+    ];
+    for (name, body) in cases {
+        let src = format!(
+            "fn bump(x: Int) -> Int {{\n  let y: Int = x + 1;\n  proof {{ assert y > x; }}\n  if y > x {{ 1 }} else {{ 0 }}\n}}\nfn {name}() -> Int {{\n  {body}\n}}\n"
+        );
+        let trap = compile_and_run_cranelift(&src, Some(name)).expect("compile trap");
+        assert_eq!(trap.signal, None, "{name}: stderr={}", trap.stderr);
+        assert_eq!(trap.exit_code, 101, "{name}: stdout={} stderr={}", trap.stdout, trap.stderr);
+        assert!(trap.stderr.contains("qme runtime error: integer overflow"), "{name}: {}", trap.stderr);
+        assert!(trap.stdout.trim().is_empty(), "{name}: no value may be observed: {}", trap.stdout);
+
+        let opts = CraneliftOptions {
+            entry: Some(name.to_string()),
+            overflow_trap: false,
+            ..CraneliftOptions::default()
+        };
+        let wrap = compile_and_run_cranelift_with_opts(&src, &opts, &[]).expect("compile wrap");
+        assert_eq!(wrap.exit_code, 0, "{name}: explicit wrap opt-out still runs: {}", wrap.stderr);
+    }
+
+    let ok = "fn demo_ok() -> Int {\n  let x: Int = 9223372036854775806;\n  let m: Int = 3037000499;\n  (x + 1) - (m * m)\n}\n";
+    let run = compile_and_run_cranelift(ok, Some("demo_ok")).expect("compile ok");
+    assert_eq!(run.exit_code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), (i64::MAX - 3_037_000_499_i64 * 3_037_000_499).to_string());
 }

@@ -2062,6 +2062,7 @@ impl QmeSalsaDb {
                 verified_chains: Vec::new(),
                 debug_zooms: Vec::new(),
                 smt_discharged: 0,
+                proven_no_overflow: Default::default(),
             }
         } else {
             let mut diagnostics = parsed.duplicate_diagnostics.clone();
@@ -2109,6 +2110,9 @@ impl QmeSalsaDb {
                 verified_chains,
                 debug_zooms,
                 smt_discharged,
+                // Range proofs are not memoized per definition; consumers that elide traps
+                // re-run `check_program`, so an empty set here is the safe default.
+                proven_no_overflow: Default::default(),
             }
         };
 

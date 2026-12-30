@@ -814,3 +814,182 @@ fn verifier_71_mutual_recursion_even_odd_nat_eq_negation_passes() {
     );
 }
 
+
+// ============================================================================
+// 5. SMT-Discharged Facts vs. Machine Integer Overflow (ADR-029)
+// ============================================================================
+
+mod overflow_trap {
+    use super::repo_root;
+    use qme_core::codegen_rust::{
+        OverflowMode, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+    };
+    use qme_core::lang::check_source;
+    use std::fs;
+    use std::process::{Command, Output};
+
+    fn adversarial_40() -> String {
+        fs::read_to_string(repo_root().join("examples/adversarial/40_smt_fact_vs_overflow.qme"))
+            .expect("read adversarial #40")
+    }
+
+    /// Compiles with plain `-C opt-level=3` (NO `-C overflow-checks`): trapping must come from
+    /// the emitted source itself, not from whichever flags a downstream build happens to use.
+    fn compile_and_run(tag: &str, main_body: &str, overflow: OverflowMode) -> Output {
+        compile_and_run_src(&adversarial_40(), tag, main_body, overflow)
+    }
+
+    fn compile_and_run_src(src: &str, tag: &str, main_body: &str, overflow: OverflowMode) -> Output {
+        let opts = RustCodegenOptions { overflow, ..RustCodegenOptions::default() };
+        let emitted = emit_rust_binary_source(src, main_body, &opts).expect("emit");
+        let dir = std::env::temp_dir().join(format!("qme_ovf_{tag}_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let (rs, bin) = (dir.join("m.rs"), dir.join("m"));
+        fs::write(&rs, &emitted.rust_source).expect("write rs");
+        let rustc = Command::new("rustc")
+            .args(["-C", "opt-level=3", "--edition=2024", "-o"])
+            .arg(&bin)
+            .arg(&rs)
+            .output()
+            .expect("spawn rustc");
+        assert!(rustc.status.success(), "rustc: {}", String::from_utf8_lossy(&rustc.stderr));
+        let out = Command::new(&bin).output().expect("run");
+        let _ = fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn assert_traps(tag: &str, main_body: &str) {
+        let out = compile_and_run(tag, main_body, OverflowMode::Trap);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "`{main_body}` must abort, stdout: {:?}", out.stdout);
+        assert!(stderr.contains("qme runtime error: integer overflow"), "stderr: {stderr}");
+        assert!(out.stdout.is_empty(), "no value may be observed after overflow");
+    }
+
+    #[test]
+    fn discharged_assert_is_never_observed_false_in_compiled_code() {
+        let rep = check_source(&adversarial_40());
+        assert!(rep.diagnostics.is_empty(), "{:?}", rep.diagnostics);
+        assert!(rep.smt_discharged >= 1, "`assert y > x` must be kernel-discharged");
+
+        assert_traps("add", "println!(\"{}\", bump(std::hint::black_box(i64::MAX)));");
+        assert_traps("sub", "println!(\"{}\", negate(std::hint::black_box(i64::MAX - 1) + 2));");
+        assert_traps("neg", "println!(\"{}\", negate(std::hint::black_box(i64::MIN)));");
+        assert_traps("mul", "println!(\"{}\", square(std::hint::black_box(3_037_000_500)));");
+    }
+
+    #[test]
+    fn in_range_arithmetic_is_unchanged_by_trap_mode() {
+        let body = "println!(\"{} {} {}\", bump(i64::MAX - 1), negate(i64::MAX), square(3_037_000_499));";
+        let trap = compile_and_run("ok_trap", body, OverflowMode::Trap);
+        let wrap = compile_and_run("ok_wrap", body, OverflowMode::Wrap);
+        assert!(trap.status.success(), "{}", String::from_utf8_lossy(&trap.stderr));
+        assert_eq!(trap.stdout, wrap.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&trap.stdout).trim(),
+            format!("1 {} {}", i64::MIN, 3_037_000_499_i64 * 3_037_000_499)
+        );
+    }
+
+    /// Documents exactly what `--overflow wrap` gives up: the discharged fact is violated.
+    #[test]
+    fn wrap_mode_is_an_explicit_opt_out_that_violates_the_fact() {
+        let out = compile_and_run(
+            "wrap",
+            "println!(\"{}\", bump(std::hint::black_box(i64::MAX)));",
+            OverflowMode::Wrap,
+        );
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+    }
+
+    #[test]
+    fn trap_is_the_default_and_wrap_emits_no_prelude() {
+        assert_eq!(RustCodegenOptions::default().overflow, OverflowMode::Trap);
+        let src = adversarial_40();
+        let trap = emit_rust_from_source(&src, &RustCodegenOptions::default()).expect("emit");
+        assert!(trap.rust_source.contains("__qme_add(") && trap.rust_source.contains("checked_add"));
+        let wrap_opts = RustCodegenOptions { overflow: OverflowMode::Wrap, ..Default::default() };
+        let wrap = emit_rust_from_source(&src, &wrap_opts).expect("emit");
+        assert!(!wrap.rust_source.contains("__qme_"));
+        assert!(OverflowMode::parse("saturate").is_err());
+    }
+
+    /// `oxiz` panics on internal overflow for constants near `i64::MAX`; that must surface as a
+    /// fail-closed `E-SMT-Unproved` (or a kernel-verified discharge), never as a checker crash.
+    #[test]
+    fn solver_internal_overflow_fails_closed_instead_of_crashing_the_checker() {
+        let rep = check_source(
+            "fn f() -> Int {\n  let x: Int = 9223372036854775807;\n  let y: Int = x + 1;\n  proof { assert y > x; }\n  0\n}\n",
+        );
+        assert!(
+            rep.diagnostics.iter().all(|d| d.code == "E-SMT-Unproved"),
+            "{:?}",
+            rep.diagnostics
+        );
+    }
+
+    const ELISION_SRC: &str = r#"
+fn nested(a: { a: Int | 0 <= a && a <= 10 }, b: Int) -> Int {
+  a + 1 + b
+}
+fn guard_spin() -> Int {
+  let mut i: Int = 1;
+  while i + i > 0 {
+    i = i * 2;
+  }
+  i
+}
+fn in_closure(k: { k: Int | 0 <= k && k <= 10 }) -> Int {
+  let f = |x: Int| x + (k + 1);
+  f(3)
+}
+fn scaled(a: { a: Int | 0 <= a && a <= 1000 }) -> Int {
+  3 * a - 7
+}
+fn unbounded(a: Int) -> Int {
+  a + 1
+}
+"#;
+
+    /// A trap is dropped only for the exact node the kernel proved in range.
+    #[test]
+    fn trap_elision_is_per_node_and_only_with_a_kernel_proof() {
+        let rep = check_source(ELISION_SRC);
+        assert!(rep.diagnostics.is_empty(), "{:?}", rep.diagnostics);
+        let proven: Vec<&str> = rep
+            .proven_no_overflow
+            .iter()
+            .map(|k| k.splitn(3, ':').nth(2).expect("key text"))
+            .collect();
+        assert_eq!(proven, ["((3 * a) - 7)", "(3 * a)", "(a + 1)"], "{:?}", rep.proven_no_overflow);
+
+        let rs = emit_rust_from_source(ELISION_SRC, &RustCodegenOptions::default())
+            .expect("emit")
+            .rust_source;
+        // `a + 1` is proven; `(a + 1) + b` starts at the same position but is not.
+        assert!(rs.contains("__qme_add(((a) + (1_i64)), b)"), "{rs}");
+        assert!(rs.contains("((((3_i64) * (a))) - (7_i64))"), "{rs}");
+        assert!(rs.contains("pub fn unbounded(a: i64) -> i64 {\n    __qme_add(a, 1_i64)"), "{rs}");
+    }
+
+    /// Facts in scope where a `while` guard or closure body is *checked* need not hold when it
+    /// is *evaluated*, so nothing there may be elided (pre-loop `i == 1` would "prove" `i + i`).
+    #[test]
+    fn no_elision_in_while_guards_or_deferred_bodies() {
+        let rs = emit_rust_from_source(ELISION_SRC, &RustCodegenOptions::default())
+            .expect("emit")
+            .rust_source;
+        assert!(rs.contains("while ((__qme_add(i, i)) > (0_i64))"), "{rs}");
+        assert!(rs.contains("|x: i64| __qme_add(x, __qme_add(k, 1_i64))"), "{rs}");
+
+        let out = compile_and_run_src(
+            ELISION_SRC,
+            "guard",
+            "println!(\"{}\", guard_spin());",
+            OverflowMode::Trap,
+        );
+        assert!(!out.status.success() && out.stdout.is_empty(), "guard overflow must trap");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"));
+    }
+}

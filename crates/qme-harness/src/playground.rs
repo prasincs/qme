@@ -41,6 +41,8 @@ pub struct CompileOptions {
     pub entry: Option<String>,
     pub no_std: bool,
     pub target_wasm32: bool,
+    /// Integer overflow behaviour of compiled code (`--overflow trap|wrap`, default `trap`).
+    pub overflow: qme_core::codegen_rust::OverflowMode,
 }
 
 impl Default for CompileOptions {
@@ -52,6 +54,7 @@ impl Default for CompileOptions {
             entry: None,
             no_std: false,
             target_wasm32: false,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
         }
     }
 }
@@ -409,6 +412,7 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
         int_width: opts.int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: opts.overflow,
     };
     let width_label = match opts.int_width {
         IntWidth::I64 => "i64",

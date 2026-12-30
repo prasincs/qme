@@ -1143,6 +1143,9 @@ println!("{:?}|{}|l1_ok|l2_ok", demo, sent_sum);
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        // Gated in the default trapping profile: the frozen ratio is earned with overflow
+        // traps on, except where the checker proved an operation in range (ADR-029).
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted_with = emit_rust_binary_source(channel_src, channel_main, &opts)?;
     if !emitted_with.rust_source.contains("pub fn channel_l1_owned_step")
@@ -1384,7 +1387,7 @@ println!("{{}} {{}} {{}} {{}}", n, med_direct, med_passed, expected_chk.unwrap()
 
     Ok(SystemsMeasurements {
         runtime_benchmark_name: format!(
-            "sieve_of_eratosthenes::sieve_inplace({SIEVE_N})x{sieve_batch_iters}"
+            "sieve_of_eratosthenes::sieve_inplace({SIEVE_N})x{sieve_batch_iters} [overflow=trap]"
         ),
         runtime_qme_ms,
         runtime_rust_ms,

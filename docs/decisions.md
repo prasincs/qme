@@ -436,3 +436,20 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Strictly additive & opt-in (`--no-std`); default `std` codegen and all existing `emit_rust_from_source` callers remain 100% unchanged.
 
+
+---
+
+## ADR-029: Integer Overflow Traps by Default, With Kernel-Proven Trap Elision
+- **Decision ID & Status:** `ADR-029` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `qme-smt` discharges `proof { assert ...; }`, refinement, and bounds obligations over mathematical integers, and `eval.rs` aborts on overflow, but both compiled backends emitted wrapping machine arithmetic. A kernel-discharged fact could therefore be false in a compiled binary (`examples/adversarial/40_smt_fact_vs_overflow.qme`: `let y = x + 1; proof { assert y > x; }` returned `y <= x` at `x = i64::MAX`), and `fe25519_mul.qme` silently computed garbage at the default 64-bit width. Resolution:
+  1. **Trap by default.** `Exec` integer `+`/`-`/`*`/unary `-` abort with `qme runtime error: integer overflow` in the Rust backend (a checked-arithmetic prelude in the emitted source, independent of `rustc` flags) and the Cranelift backend (`*_overflow` + exit `101`). A compiled program either agrees with the solver or stops.
+  2. **Proofs buy the speed back.** For each such operation the checker asks `qme-smt` to kernel-verify `-2^62 <= result <= 2^62` from the facts valid at that point (`CheckReport::proven_no_overflow`); backends drop the trap for exactly those nodes. No proofs are recorded for code evaluated later or repeatedly relative to the facts in scope (closure, `lazy`, handler-clause, and `defer` cleanup bodies; `while` guards).
+  3. **No gate runs unchecked.** Gate 3, the Wasm benchmarks, and the browser showcase all build in the trapping profile. `sieve_of_eratosthenes.qme` earns its ratio with an `n <= 2^30` refinement and a `p < n` guard that make the hot-loop add provable. `--overflow wrap` remains as an explicit, warned opt-out that no gate or test baseline uses.
+  - Measured cost without a proof: `1.24x` (Rust itself with `-C overflow-checks=on`) to `1.29x` on the sieve; with the proof: parity with wrapping Rust.
+  - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
+- **Assumptions / Backtrack Triggers:**
+  1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller (test harness, Wasm host) that violates one can still drive a proven-in-range operation out of range. Exported entry points must validate their parameter refinements at the boundary (tracked with the Wasm host ABI work).
+  2. Not yet covered: `<<` shifting bits out, narrowing `as` coercions between fixed-width types, and streams' synthesized accumulators (always trapping, never elided).
+  3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
+- **Backtrack / Migration Path:**
+  - Elision is an optimization layered on trapping: clearing `proven_no_overflow` restores check-everything behaviour without touching soundness. `OverflowMode` and `--overflow` are additive.

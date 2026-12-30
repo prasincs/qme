@@ -508,6 +508,7 @@ println!("FULL_ASYNC_CHANNEL_L3_OK");
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let emitted_with_obs =
         emit_rust_binary_source(&full_src, main_body, &opts).expect("emit full async_channel_l3");
@@ -731,6 +732,7 @@ println!("IO_URING_DMA_CANCEL_OK");
             int_width: IntWidth::I128,
             fold_comptime: true,
             emit_forbid_unsafe: true,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
         },
     )
     .expect("emit mldsa_rej_sign");
@@ -802,6 +804,7 @@ fn compiled_effect_handler_bench_10m_resumes_and_zero_byte_erasure() {
         int_width: IntWidth::I64,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
     };
     let lib_with = emit_rust_from_source(&src_with_obs, &opts).expect("emit with obs");
     let lib_without = emit_rust_from_source(&src_no_obs, &opts).expect("emit without obs");
