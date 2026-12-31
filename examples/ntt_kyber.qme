@@ -191,7 +191,7 @@ fn bit_reverse(x: Nat, log_n: Nat) -> Nat {
 
 // Forward negacyclic NTT: twists input by psi^i, then runs radix-2 Cooley-Tukey butterflies.
 fn ntt_forward(
-  input: unique Array<Int, n>,
+  input: local Array<Int, n>,
   q: Int,
   psi: Int,
   log_n: Nat,
@@ -245,7 +245,7 @@ fn ntt_forward(
 
 // Inverse negacyclic NTT: runs inverse butterflies, scales by N^-1, untwists by psi^-i.
 fn ntt_inverse(
-  spec_in: unique Array<Int, n>,
+  spec_in: local Array<Int, n>,
   q: Int,
   psi: Int,
   log_n: Nat,
@@ -304,8 +304,8 @@ fn ntt_inverse(
 
 // Complete O(N log N) negacyclic polynomial multiplication in Z_q[X]/(X^N + 1).
 fn poly_mul_ntt(
-  a: unique Array<Int, n>,
-  b: unique Array<Int, n>,
+  a: local Array<Int, n>,
+  b: local Array<Int, n>,
   q: Int,
   psi: Int,
   log_n: Nat,

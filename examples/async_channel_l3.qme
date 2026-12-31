@@ -116,15 +116,15 @@ fn channel_l0_new(cap: Nat) -> unique ChannelL0 {
   };
 }
 
-fn channel_l0_is_full(ch: ChannelL0) -> Bool {
+fn channel_l0_is_full(ch: local ChannelL0) -> Bool {
   return ch.count >= ch.cap;
 }
 
-fn channel_l0_is_empty(ch: ChannelL0) -> Bool {
+fn channel_l0_is_empty(ch: local ChannelL0) -> Bool {
   return ch.count == 0;
 }
 
-fn channel_l0_available_space(ch: ChannelL0) -> Nat {
+fn channel_l0_available_space(ch: local ChannelL0) -> Nat {
   let count: Nat = ch.count;
   let cap: Nat = ch.cap;
   if count <= cap {
@@ -137,7 +137,7 @@ fn channel_l0_available_space(ch: ChannelL0) -> Nat {
   return 0;
 }
 
-fn channel_l0_stats(ch: ChannelL0) -> ChannelStats {
+fn channel_l0_stats(ch: local ChannelL0) -> ChannelStats {
   return ChannelStats {
     count: ch.count,
     cap: ch.cap,
@@ -149,7 +149,7 @@ fn channel_l0_stats(ch: ChannelL0) -> ChannelStats {
   };
 }
 
-fn channel_l0_peek_head(ch: ChannelL0) -> RecvResult {
+fn channel_l0_peek_head(ch: local ChannelL0) -> RecvResult {
   let count: Nat = ch.count;
   let cap: Nat = ch.cap;
   let head: Nat = ch.head;

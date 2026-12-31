@@ -646,6 +646,12 @@ struct VarInfo {
     capture: CaptureKind,
     usize_alias: Option<String>,
     is_nonneg: bool,
+    /// True if statically declared with a `Nat` (or unsigned) QME type (always >= 0 across mutations).
+    is_nat_typed: bool,
+    /// Sound closed interval guaranteed by the variable's declared QME type / refinement.
+    decl_bounds: Option<(i128, i128)>,
+    /// Current sound closed interval at this program point (narrowed by init/loops/guards, reset to `decl_bounds` on mutation).
+    bounds: Option<(i128, i128)>,
 }
 
 impl VarInfo {
@@ -659,11 +665,21 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg,
+            is_nat_typed: is_nonneg,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 
-    fn owned_nonneg(ty: LoweredTy, is_nonneg: bool) -> Self {
-        let nonneg = is_nonneg || ty.is_unsigned_int();
+    fn owned_with_bounds(
+        ty: LoweredTy,
+        is_nonneg: bool,
+        is_nat_typed: bool,
+        decl_bounds: Option<(i128, i128)>,
+        bounds: Option<(i128, i128)>,
+    ) -> Self {
+        let nat = is_nat_typed || ty.is_unsigned_int();
+        let nonneg = is_nonneg || nat || bounds.is_some_and(|(lo, _)| lo >= 0);
         Self {
             ty,
             is_borrowed: false,
@@ -672,10 +688,13 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg: nonneg,
+            is_nat_typed: nat,
+            decl_bounds,
+            bounds,
         }
     }
 
-    fn loop_index(ty: LoweredTy, usize_var: String) -> Self {
+    fn loop_index(ty: LoweredTy, usize_var: String, bounds: Option<(i128, i128)>) -> Self {
         Self {
             ty,
             is_borrowed: false,
@@ -684,6 +703,9 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: Some(usize_var),
             is_nonneg: true,
+            is_nat_typed: true,
+            decl_bounds: bounds,
+            bounds,
         }
     }
 
@@ -696,6 +718,9 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg: false,
+            is_nat_typed: false,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 
@@ -708,6 +733,9 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg: false,
+            is_nat_typed: false,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 
@@ -720,6 +748,9 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg: false,
+            is_nat_typed: false,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 
@@ -732,6 +763,9 @@ impl VarInfo {
             capture: CaptureKind::Local,
             usize_alias: None,
             is_nonneg: false,
+            is_nat_typed: false,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 
@@ -744,6 +778,9 @@ impl VarInfo {
             capture,
             usize_alias: None,
             is_nonneg: false,
+            is_nat_typed: false,
+            decl_bounds: None,
+            bounds: None,
         }
     }
 }
@@ -1910,38 +1947,41 @@ impl<'a> RustEmitter<'a> {
                 int_params.insert(pname.clone(), pty.clone());
             }
         }
-        if int_params.is_empty() {
-            return;
-        }
-        // Map each length parameter to the borrowed / mut-slice array parameters indexed by it.
+        // Map symbolic length params and constant dependent lengths to borrowed / mut-slice arrays.
         let mut by_len: BTreeMap<String, Vec<(String, LoweredTy, bool)>> = BTreeMap::new();
+        let mut const_reslices: Vec<(String, LoweredTy, bool, usize)> = Vec::new();
         for (i, (ast_p, (pname, pty, pass))) in func.params.iter().zip(sig.params.iter()).enumerate()
         {
             let LoweredTy::Array(elem_ty) = pty else {
                 continue;
             };
-            let Some(len_var) = extract_array_len_param(&ast_p.ty) else {
-                continue;
-            };
-            if !int_params.contains_key(&len_var) {
-                continue;
-            }
-            if let Some((ip_idx, body_var)) = inplace_param
+            let target: Option<(String, bool)> = if let Some((ip_idx, body_var)) = inplace_param
                 && i == ip_idx
             {
                 if env.get(body_var).is_some_and(|v| v.is_mut_slice) {
-                    by_len
-                        .entry(len_var)
-                        .or_default()
-                        .push((body_var.to_string(), (**elem_ty).clone(), true));
+                    Some((body_var.to_string(), true))
+                } else {
+                    None
                 }
             } else if matches!(pass, ParamPassMode::Borrowed)
                 && env.get(pname).is_some_and(|v| v.is_borrowed)
             {
-                by_len
-                    .entry(len_var)
-                    .or_default()
-                    .push((pname.clone(), (**elem_ty).clone(), false));
+                Some((pname.clone(), false))
+            } else {
+                None
+            };
+            let Some((arr_name, is_mut)) = target else {
+                continue;
+            };
+            if let Some(len_var) = extract_array_len_param(&ast_p.ty) {
+                if int_params.contains_key(&len_var) {
+                    by_len
+                        .entry(len_var)
+                        .or_default()
+                        .push((arr_name, (**elem_ty).clone(), is_mut));
+                }
+            } else if let Some(const_len) = extract_array_len_const(&ast_p.ty) {
+                const_reslices.push((arr_name, (**elem_ty).clone(), is_mut, const_len));
             }
         }
         let mut len_usizes = BTreeMap::new();
@@ -1975,6 +2015,21 @@ impl<'a> RustEmitter<'a> {
                 }
             }
             len_usizes.insert(len_var, len_tmp);
+        }
+        for (arr_name, elem_ty, is_mut, const_len) in const_reslices {
+            let aident = escape_ident(&arr_name);
+            let ers = elem_ty.to_owned_rust(it);
+            if is_mut {
+                let _ = writeln!(
+                    out,
+                    "    let {aident}: &mut [{ers}] = &mut {aident}[..{const_len}_usize];"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    let {aident}: &[{ers}] = &{aident}[..{const_len}_usize];"
+                );
+            }
         }
         *self.active_len_usizes.borrow_mut() = len_usizes;
     }
@@ -2032,9 +2087,11 @@ impl<'a> RustEmitter<'a> {
                     helper_params.push(format!("{ident}: {prs}"));
                     wrapper_params.push(format!("{ident}: {prs}"));
                     forward_args.push(ident);
+                    let tb = type_bounds(&ast_p.ty, self.opts.int_width);
+                    let nn = type_is_nonneg(&ast_p.ty);
                     env.insert(
                         pname.clone(),
-                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                        VarInfo::owned_with_bounds(pty.clone(), nn, nn, tb, tb),
                     );
                 }
                 ParamPassMode::Borrowed => {
@@ -2161,9 +2218,11 @@ impl<'a> RustEmitter<'a> {
                     helper_params.push(format!("{ident}: {prs}"));
                     wrapper_params.push(format!("{ident}: {prs}"));
                     forward_args.push(ident);
+                    let tb = type_bounds(&ast_p.ty, self.opts.int_width);
+                    let nn = type_is_nonneg(&ast_p.ty);
                     env.insert(
                         pname.clone(),
-                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                        VarInfo::owned_with_bounds(pty.clone(), nn, nn, tb, tb),
                     );
                 }
                 ParamPassMode::Borrowed => {
@@ -2403,9 +2462,11 @@ impl<'a> RustEmitter<'a> {
             match pass {
                 ParamPassMode::Copy => {
                     params_str.push(format!("{ident}: {}", pty.to_owned_rust(it)));
+                    let tb = type_bounds(&ast_p.ty, self.opts.int_width);
+                    let nn = type_is_nonneg(&ast_p.ty);
                     env.insert(
                         pname.clone(),
-                        VarInfo::owned_nonneg(pty.clone(), type_is_nonneg(&ast_p.ty)),
+                        VarInfo::owned_with_bounds(pty.clone(), nn, nn, tb, tb),
                     );
                 }
                 ParamPassMode::Borrowed => {
@@ -3078,9 +3139,33 @@ impl<'a> RustEmitter<'a> {
                         String::new()
                     };
                     let _ = writeln!(out, "{pad}let {mut_kw}{ident}{ty_ann} = {rhs_s};");
-                    let nonneg = !needs_mut
-                        && (ty.as_ref().is_some_and(type_is_nonneg) || expr_is_nonneg(value, env));
-                    env.insert(name.clone(), VarInfo::owned_nonneg(inferred_ty, nonneg));
+                    let is_nat_typed = ty.as_ref().is_some_and(type_is_nonneg);
+                    let decl_bounds = ty
+                        .as_ref()
+                        .and_then(|t| type_bounds(t, self.opts.int_width))
+                        .or_else(|| {
+                            lowered_int_range(&inferred_ty, self.opts.int_width)
+                                .map(|(lo, hi, _)| (lo, hi))
+                        });
+                    let live_bounds = if !needs_mut {
+                        let init_b = expr_bounds(value, env, self.opts.int_width);
+                        intersect_opt_bounds(decl_bounds, init_b)
+                    } else {
+                        decl_bounds
+                    };
+                    let nonneg = is_nat_typed
+                        || (!needs_mut && expr_is_nonneg(value, env))
+                        || live_bounds.is_some_and(|(lo, _)| lo >= 0);
+                    env.insert(
+                        name.clone(),
+                        VarInfo::owned_with_bounds(
+                            inferred_ty,
+                            nonneg,
+                            is_nat_typed,
+                            decl_bounds,
+                            live_bounds,
+                        ),
+                    );
                 }
                 Ok(())
             }
@@ -3218,7 +3303,8 @@ impl<'a> RustEmitter<'a> {
                 };
                 if let Some(info) = env.get_mut(name) {
                     info.usize_alias = None;
-                    info.is_nonneg = info.ty.is_unsigned_int();
+                    info.is_nonneg = info.is_nat_typed || info.ty.is_unsigned_int();
+                    info.bounds = info.decl_bounds;
                 }
                 let lhs = self.emit_var_lhs(name, env);
                 let is_cell = env.get(name).is_some_and(|i| {
@@ -3393,8 +3479,27 @@ impl<'a> RustEmitter<'a> {
                     format!("({end_s}).max(0_{it}) as usize")
                 };
                 let mut body_env = env.clone();
+                widen_mutated_in_block(body, &mut body_env);
+                let start_b = expr_bounds(start, env, self.opts.int_width);
+                let end_b = expr_bounds(end, env, self.opts.int_width);
+                let loop_var_bounds = match (start_b, end_b) {
+                    (Some((s_lo, _)), Some((_, e_hi))) => {
+                        let hi = if *inclusive { e_hi } else { e_hi.saturating_sub(1) };
+                        if s_lo <= hi { Some((s_lo, hi)) } else { None }
+                    }
+                    _ => None,
+                };
                 if var != "_" {
-                    body_env.insert(var.clone(), VarInfo::owned(LoweredTy::Int));
+                    body_env.insert(
+                        var.clone(),
+                        VarInfo::owned_with_bounds(
+                            LoweredTy::Int,
+                            loop_var_bounds.is_some_and(|(lo, _)| lo >= 0),
+                            false,
+                            loop_var_bounds,
+                            loop_var_bounds,
+                        ),
+                    );
                 }
 
                 // Slice-copy idiom recognition:
@@ -3442,9 +3547,13 @@ impl<'a> RustEmitter<'a> {
                         let inner_pad = "    ".repeat(indent + 1);
                         let vident = escape_ident(var);
                         let _ = writeln!(out, "{inner_pad}let {vident}: {it} = {idx_var} as {it};");
+                        let u_bounds = loop_var_bounds.or_else(|| {
+                            lowered_int_range(&LoweredTy::Int, self.opts.int_width)
+                                .map(|(_, hi, _)| (*s_val, hi))
+                        });
                         body_env.insert(
                             var.clone(),
-                            VarInfo::loop_index(LoweredTy::Int, idx_var),
+                            VarInfo::loop_index(LoweredTy::Int, idx_var, u_bounds),
                         );
                     }
                     self.emit_block_contents(
@@ -3479,9 +3588,11 @@ impl<'a> RustEmitter<'a> {
                     )?;
                     let _ = writeln!(out, "{pad}}}");
                 }
+                widen_mutated_in_block(body, env);
                 Ok(())
             }
             Stmt::While { cond, body, .. } => {
+                widen_mutated_in_block(body, env);
                 let mut head = live_after.clone();
                 add_expr_reads(cond, &mut head);
                 for _ in 0..4 {
@@ -3500,9 +3611,11 @@ impl<'a> RustEmitter<'a> {
                     let cond_s = self.emit_expr(cond, env, &head, tmp_counter)?;
                     let _ = writeln!(out, "{pad}while {cond_s} {{");
                 }
+                let mut body_env = env.clone();
+                narrow_env_from_cond(cond, true, &mut body_env);
                 self.emit_block_contents(
                     body,
-                    env,
+                    &mut body_env,
                     &head,
                     false,
                     false,
@@ -3511,9 +3624,11 @@ impl<'a> RustEmitter<'a> {
                     out,
                 )?;
                 let _ = writeln!(out, "{pad}}}");
+                widen_mutated_in_block(body, env);
                 Ok(())
             }
             Stmt::Loop { body, .. } => {
+                widen_mutated_in_block(body, env);
                 let mut body_in = LiveSet::new();
                 for _ in 0..4 {
                     let next = liveness_block(body, &body_in);
@@ -3523,9 +3638,10 @@ impl<'a> RustEmitter<'a> {
                     body_in = next;
                 }
                 let _ = writeln!(out, "{pad}loop {{");
+                let mut body_env = env.clone();
                 self.emit_block_contents(
                     body,
-                    env,
+                    &mut body_env,
                     &body_in,
                     false,
                     false,
@@ -3534,6 +3650,7 @@ impl<'a> RustEmitter<'a> {
                     out,
                 )?;
                 let _ = writeln!(out, "{pad}}}");
+                widen_mutated_in_block(body, env);
                 Ok(())
             }
             Stmt::If {
@@ -3550,9 +3667,11 @@ impl<'a> RustEmitter<'a> {
                 }
                 let cond_s = self.emit_expr(cond, env, &live_after_cond, tmp_counter)?;
                 let _ = writeln!(out, "{pad}if {cond_s} {{");
+                let mut then_env = env.clone();
+                narrow_env_from_cond(cond, true, &mut then_env);
                 self.emit_block_contents(
                     then_block,
-                    env,
+                    &mut then_env,
                     live_after,
                     false,
                     false,
@@ -3562,9 +3681,11 @@ impl<'a> RustEmitter<'a> {
                 )?;
                 if let Some(eb) = else_block {
                     let _ = writeln!(out, "{pad}}} else {{");
+                    let mut else_env = env.clone();
+                    narrow_env_from_cond(cond, false, &mut else_env);
                     self.emit_block_contents(
                         eb,
-                        env,
+                        &mut else_env,
                         live_after,
                         false,
                         false,
@@ -3572,6 +3693,14 @@ impl<'a> RustEmitter<'a> {
                         tmp_counter,
                         out,
                     )?;
+                    widen_mutated_in_block(then_block, env);
+                    widen_mutated_in_block(eb, env);
+                } else {
+                    if block_always_exits(then_block) {
+                        narrow_env_from_cond(cond, false, env);
+                    } else {
+                        widen_mutated_in_block(then_block, env);
+                    }
                 }
                 let _ = writeln!(out, "{pad}}}");
                 Ok(())
@@ -4036,6 +4165,44 @@ impl<'a> RustEmitter<'a> {
                         it.to_string()
                     };
                     return Ok(format!("(({l}) & {mask}_{mask_ty})"));
+                }
+                // Refinement & interval-proven overflow elision: when static QME refinements,
+                // `Nat`/unsigned bounds, loop ranges, and branch guards prove the exact mathematical
+                // result fits strictly inside `[T::MIN, T::MAX]`, emit `.wrapping_*` so overflow-trapping
+                // builds (`-C overflow-checks=yes` / `OverflowMode::Trap`) pay zero trap/unroll overhead.
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl)
+                    && l_ty.is_any_int()
+                    && r_ty.is_any_int()
+                {
+                    let res_ty = if matches!(op, BinOp::Shl)
+                        || l_ty.is_fixed_int()
+                        || !r_ty.is_fixed_int()
+                    {
+                        &l_ty
+                    } else {
+                        &r_ty
+                    };
+                    if let Some((tmin, tmax, bits)) = lowered_int_range(res_ty, self.opts.int_width)
+                        && let Some((lo, hi)) = expr_bounds(expr, env, self.opts.int_width)
+                        && lo >= tmin
+                        && hi <= tmax
+                    {
+                        match op {
+                            BinOp::Add => return Ok(format!("(({l}).wrapping_add({r}))")),
+                            BinOp::Sub => return Ok(format!("(({l}).wrapping_sub({r}))")),
+                            BinOp::Mul => return Ok(format!("(({l}).wrapping_mul({r}))")),
+                            BinOp::Shl => {
+                                if let Some((s_lo, s_hi)) =
+                                    expr_bounds(rhs, env, self.opts.int_width)
+                                    && s_lo >= 0
+                                    && s_hi < i128::from(bits)
+                                {
+                                    return Ok(format!("(({l}).wrapping_shl(({r}) as u32))"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 match op {
                     BinOp::Implies => Ok(format!("(!({l}) || ({r}))")),
@@ -7722,6 +7889,317 @@ fn extract_array_len_param(ty: &TypeExpr) -> Option<String> {
     }
 }
 
+fn extract_array_len_const(ty: &TypeExpr) -> Option<usize> {
+    match &ty.kind {
+        TypeKind::Refined { base, .. } => extract_array_len_const(base),
+        TypeKind::Named {
+            name,
+            value_indices,
+            ..
+        } if matches!(name.as_str(), "Array" | "Vec" | "Seq") => {
+            if value_indices.len() == 1
+                && let Expr::Int(k, _) = &value_indices[0]
+                && *k > 0
+            {
+                usize::try_from(*k).ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lowered_int_range(ty: &LoweredTy, int_width: IntWidth) -> Option<(i128, i128, u32)> {
+    match ty {
+        LoweredTy::Int => match int_width {
+            IntWidth::I64 => Some((i128::from(i64::MIN), i128::from(i64::MAX), 64)),
+            IntWidth::I128 => Some((i128::MIN, i128::MAX, 128)),
+        },
+        LoweredTy::I64 => Some((i128::from(i64::MIN), i128::from(i64::MAX), 64)),
+        LoweredTy::U8 => Some((0, i128::from(u8::MAX), 8)),
+        LoweredTy::U32 => Some((0, i128::from(u32::MAX), 32)),
+        LoweredTy::U64 => Some((0, i128::from(u64::MAX), 64)),
+        LoweredTy::Usize => Some((0, usize::MAX as i128, usize::BITS)),
+        _ => None,
+    }
+}
+
+fn intersect_bounds(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    let lo = a.0.max(b.0);
+    let hi = a.1.min(b.1);
+    if lo <= hi { Some((lo, hi)) } else { None }
+}
+
+fn intersect_opt_bounds(
+    a: Option<(i128, i128)>,
+    b: Option<(i128, i128)>,
+) -> Option<(i128, i128)> {
+    match (a, b) {
+        (Some(x), Some(y)) => intersect_bounds(x, y),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn eval_const_int(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Int(k, _) => Some(*k),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+            ..
+        } => eval_const_int(operand)?.checked_neg(),
+        _ => None,
+    }
+}
+
+fn apply_var_cmp_bound(
+    cur: (i128, i128),
+    op: BinOp,
+    k: i128,
+    truth: bool,
+) -> Option<(i128, i128)> {
+    let eff = if truth {
+        op
+    } else {
+        match op {
+            BinOp::Lt => BinOp::Ge,
+            BinOp::Le => BinOp::Gt,
+            BinOp::Gt => BinOp::Le,
+            BinOp::Ge => BinOp::Lt,
+            BinOp::Eq => BinOp::Ne,
+            BinOp::Ne => BinOp::Eq,
+            _ => return Some(cur),
+        }
+    };
+    let next = match eff {
+        BinOp::Lt => (cur.0, cur.1.min(k.saturating_sub(1))),
+        BinOp::Le => (cur.0, cur.1.min(k)),
+        BinOp::Gt => (cur.0.max(k.saturating_add(1)), cur.1),
+        BinOp::Ge => (cur.0.max(k), cur.1),
+        BinOp::Eq => (cur.0.max(k), cur.1.min(k)),
+        BinOp::Ne => {
+            if k == cur.0 {
+                (cur.0.saturating_add(1), cur.1)
+            } else if k == cur.1 {
+                (cur.0, cur.1.saturating_sub(1))
+            } else {
+                cur
+            }
+        }
+        _ => cur,
+    };
+    if next.0 <= next.1 { Some(next) } else { None }
+}
+
+fn flip_cmp(op: BinOp) -> Option<BinOp> {
+    match op {
+        BinOp::Lt => Some(BinOp::Gt),
+        BinOp::Le => Some(BinOp::Ge),
+        BinOp::Gt => Some(BinOp::Lt),
+        BinOp::Ge => Some(BinOp::Le),
+        BinOp::Eq => Some(BinOp::Eq),
+        BinOp::Ne => Some(BinOp::Ne),
+        _ => None,
+    }
+}
+
+fn refine_bound_from_pred(var: &str, pred: &Expr, cur: (i128, i128)) -> (i128, i128) {
+    match pred {
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let b1 = refine_bound_from_pred(var, lhs, cur);
+            refine_bound_from_pred(var, rhs, b1)
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if let Expr::Var(v, _) = lhs.as_ref()
+                && v == var
+                && let Some(k) = eval_const_int(rhs)
+            {
+                apply_var_cmp_bound(cur, *op, k, true).unwrap_or(cur)
+            } else if let Expr::Var(v, _) = rhs.as_ref()
+                && v == var
+                && let Some(k) = eval_const_int(lhs)
+                && let Some(fop) = flip_cmp(*op)
+            {
+                apply_var_cmp_bound(cur, fop, k, true).unwrap_or(cur)
+            } else {
+                cur
+            }
+        }
+        _ => cur,
+    }
+}
+
+/// Extracts sound closed `i128` interval bounds guaranteed by a verified QME `TypeExpr`.
+fn type_bounds(ty: &TypeExpr, int_width: IntWidth) -> Option<(i128, i128)> {
+    let base_max = match int_width {
+        IntWidth::I64 => i128::from(i64::MAX),
+        IntWidth::I128 => i128::MAX,
+    };
+    let base_min = match int_width {
+        IntWidth::I64 => i128::from(i64::MIN),
+        IntWidth::I128 => i128::MIN,
+    };
+    match &ty.kind {
+        TypeKind::Int => Some((base_min, base_max)),
+        TypeKind::Nat => Some((0, base_max)),
+        TypeKind::I64 => Some((i128::from(i64::MIN), i128::from(i64::MAX))),
+        TypeKind::U8 => Some((0, i128::from(u8::MAX))),
+        TypeKind::U32 => Some((0, i128::from(u32::MAX))),
+        TypeKind::U64 => Some((0, i128::from(u64::MAX))),
+        TypeKind::Usize => Some((0, usize::MAX as i128)),
+        TypeKind::Refined { var, base, pred } => {
+            let b = type_bounds(base, int_width)?;
+            Some(refine_bound_from_pred(var, pred, b))
+        }
+        _ => None,
+    }
+}
+
+/// Computes a sound closed mathematical `i128` interval for an integer expression using
+/// checked `i128` arithmetic (returns `None` on any uncertainty or `i128` overflow).
+fn expr_bounds(
+    expr: &Expr,
+    env: &BTreeMap<String, VarInfo>,
+    int_width: IntWidth,
+) -> Option<(i128, i128)> {
+    match expr {
+        Expr::Int(k, _) => Some((*k, *k)),
+        Expr::Unary {
+            op: UnOp::Neg,
+            operand,
+            ..
+        } => {
+            let (lo, hi) = expr_bounds(operand, env, int_width)?;
+            Some((hi.checked_neg()?, lo.checked_neg()?))
+        }
+        Expr::Var(name, _) => {
+            let info = env.get(name)?;
+            info.bounds.or_else(|| {
+                let (lo, hi, _) = lowered_int_range(&info.ty, int_width)?;
+                let lo = if info.is_nonneg { lo.max(0) } else { lo };
+                Some((lo, hi))
+            })
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (l_lo, l_hi) = expr_bounds(lhs, env, int_width)?;
+            let (r_lo, r_hi) = expr_bounds(rhs, env, int_width)?;
+            match op {
+                BinOp::Add => Some((l_lo.checked_add(r_lo)?, l_hi.checked_add(r_hi)?)),
+                BinOp::Sub => Some((l_lo.checked_sub(r_hi)?, l_hi.checked_sub(r_lo)?)),
+                BinOp::Mul => {
+                    let p1 = l_lo.checked_mul(r_lo)?;
+                    let p2 = l_lo.checked_mul(r_hi)?;
+                    let p3 = l_hi.checked_mul(r_lo)?;
+                    let p4 = l_hi.checked_mul(r_hi)?;
+                    Some((p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4)))
+                }
+                BinOp::Div if l_lo >= 0 && r_lo > 0 => Some((l_lo / r_hi, l_hi / r_lo)),
+                BinOp::Rem if l_lo >= 0 && r_lo > 0 => Some((0, r_hi - 1)),
+                BinOp::Shr if l_lo >= 0 && r_lo >= 0 && r_hi < 127 => {
+                    Some((l_lo >> (r_hi as u32), l_hi >> (r_lo as u32)))
+                }
+                BinOp::Shl if l_lo >= 0 && r_lo >= 0 && r_hi < 63 => {
+                    let lo = l_lo.checked_shl(r_lo as u32)?;
+                    let hi = l_hi.checked_shl(r_hi as u32)?;
+                    if hi >= lo { Some((lo, hi)) } else { None }
+                }
+                BinOp::BitAnd if l_lo >= 0 && r_lo >= 0 => Some((0, l_hi.min(r_hi))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn narrow_env_from_cond(cond: &Expr, truth: bool, env: &mut BTreeMap<String, VarInfo>) {
+    match cond {
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } if truth => {
+            narrow_env_from_cond(lhs, true, env);
+            narrow_env_from_cond(rhs, true, env);
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+            ..
+        } if !truth => {
+            narrow_env_from_cond(lhs, false, env);
+            narrow_env_from_cond(rhs, false, env);
+        }
+        Expr::Unary {
+            op: UnOp::Not,
+            operand,
+            ..
+        } => narrow_env_from_cond(operand, !truth, env),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            if let Expr::Var(v, _) = lhs.as_ref()
+                && let Some(k) = eval_const_int(rhs)
+                && let Some(info) = env.get_mut(v)
+                && let Some(cur) = info.bounds
+                && let Some(next) = apply_var_cmp_bound(cur, *op, k, truth)
+            {
+                info.bounds = Some(next);
+                if next.0 >= 0 {
+                    info.is_nonneg = true;
+                }
+            } else if let Expr::Var(v, _) = rhs.as_ref()
+                && let Some(k) = eval_const_int(lhs)
+                && let Some(fop) = flip_cmp(*op)
+                && let Some(info) = env.get_mut(v)
+                && let Some(cur) = info.bounds
+                && let Some(next) = apply_var_cmp_bound(cur, fop, k, truth)
+            {
+                info.bounds = Some(next);
+                if next.0 >= 0 {
+                    info.is_nonneg = true;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn widen_mutated_in_block(block: &Block, env: &mut BTreeMap<String, VarInfo>) {
+    let names: Vec<String> = env.keys().cloned().collect();
+    for name in names {
+        if block_mutates_var(block, &name)
+            && let Some(info) = env.get_mut(&name)
+        {
+            info.bounds = info.decl_bounds;
+            info.is_nonneg = info.is_nat_typed || info.ty.is_unsigned_int();
+        }
+    }
+}
+
+fn block_always_exits(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Return { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => return true,
+            Stmt::If {
+                then_block,
+                else_block: Some(eb),
+                ..
+            } if block_always_exits(then_block) && block_always_exits(eb) => return true,
+            Stmt::Defer { body, .. } if block_always_exits(body) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn type_is_nonneg(ty: &TypeExpr) -> bool {
     match &ty.kind {
         TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize => true,
@@ -10075,4 +10553,97 @@ mod tests {
             "Perceus slab reuse MUST reinitialize slice so 5 iterations sum to 5 (not stale 15)"
         );
     }
+
+    #[test]
+    fn smt_interval_overflow_elision_and_const_reslice_soundness() {
+        let src = r#"
+            fn refined_eval(i: { v: Nat | v < 1000000000 }, j: { v: Nat | v < 1000000000 }) -> Int {
+              let ij: Nat = i + j;
+              return (ij * (ij + 1)) / 2 + i + 1;
+            }
+            fn unrefined_mul(a: Int, b: Int) -> Int {
+              return a * b + a;
+            }
+            fn guarded_shift(d: { v: Nat | v <= 24 }) -> Int {
+              if d == 0 {
+                return 0;
+              }
+              let prev: Nat = d - 1;
+              return (1 << d) + prev;
+            }
+            fn unguarded_sub(d: Int) -> Int {
+              return d - 1;
+            }
+            fn nat_mut_mod(n: Nat) -> Int {
+              let mut c: Nat = 0;
+              for _i in 0..n {
+                c = c + 1;
+              }
+              return c % 2;
+            }
+            fn signed_mut_mod(x: Int) -> Int {
+              let mut c: Int = x;
+              c = c - 3;
+              return c % 2;
+            }
+            fn const_len_sum(a: Array<Float, 35>, b: unique Array<Float, 35>) -> unique Array<Float, 35> {
+              let mut out: unique Array<Float, 35> = b;
+              for i in 0..35 {
+                out[i] = a[i] + out[i];
+              }
+              return out;
+            }
+        "#;
+        let emitted = emit_rust_from_source(src, &RustCodegenOptions::default()).expect("emit");
+        let rs = &emitted.rust_source;
+
+        // 1. Refined `eval_a`-style nonlinear expression proves no i64 overflow -> wrapping_add / wrapping_mul!
+        let ref_fn = rs.split("pub fn refined_eval").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            ref_fn.contains(".wrapping_add(") && ref_fn.contains(".wrapping_mul(") && ref_fn.contains(">> 1_u32"),
+            "expected interval-proven wrapping_add/wrapping_mul & shift in refined_eval:\n{ref_fn}"
+        );
+
+        // 2. Unrefined `Int * Int + Int` MUST NOT elide overflow checks!
+        let unref_fn = rs.split("pub fn unrefined_mul").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            !unref_fn.contains("wrapping_"),
+            "unrefined_mul MUST NOT emit wrapping_*:\n{unref_fn}"
+        );
+
+        // 3. Early-return guard narrows `d` from [0, 24] to [1, 24] -> wrapping_sub & wrapping_shl!
+        let g_fn = rs.split("pub fn guarded_shift").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            g_fn.contains(".wrapping_sub(") && g_fn.contains(".wrapping_shl("),
+            "expected early-return narrowed wrapping_sub & wrapping_shl in guarded_shift:\n{g_fn}"
+        );
+
+        // 4. Unguarded signed `d - 1` MUST NOT elide overflow!
+        let ug_fn = rs.split("pub fn unguarded_sub").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            !ug_fn.contains("wrapping_"),
+            "unguarded_sub MUST NOT emit wrapping_*:\n{ug_fn}"
+        );
+
+        // 5. `Nat`-typed `mut` preserves non-negativity (`% 2` -> `& 1_i64`); signed `Int` does NOT!
+        let nat_fn = rs.split("pub fn nat_mut_mod").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            nat_fn.contains("& 1_i64"),
+            "expected Nat mut % 2 -> & 1_i64 in nat_mut_mod:\n{nat_fn}"
+        );
+        let sig_fn = rs.split("pub fn signed_mut_mod").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            !sig_fn.contains("& 1_i64"),
+            "signed_mut_mod MUST NOT strength-reduce % 2 to & 1:\n{sig_fn}"
+        );
+
+        // 6. Constant-length `Array<Float, 35>` reslices both `&[f64]` and `&mut [f64]` to `..35_usize`!
+        let cl_fn = rs.split("fn __qme_inplace_const_len_sum").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(
+            cl_fn.contains("let a: &[f64] = &a[..35_usize];")
+                && cl_fn.contains("let out: &mut [f64] = &mut out[..35_usize];"),
+            "expected constant-length ..35_usize reslicing:\n{cl_fn}"
+        );
+    }
 }
+

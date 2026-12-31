@@ -27,7 +27,7 @@ fn fannkuch_redux(n: Nat) -> (Int, Int) {
 
   let mut max_flips: Int = 0;
   let mut checksum: Int = 0;
-  let mut perm_count: Int = 0;
+  let mut perm_count: Nat = 0;
   let mut r: Int = n;
 
   while true {

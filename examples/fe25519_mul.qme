@@ -49,7 +49,7 @@ comptime fn radix_6x42() -> unique Array<Int, 6> {
   return w;
 }
 
-comptime fn radix_offsets(radix: unique Array<Int, k>) -> unique Array<Int, k> {
+comptime fn radix_offsets(radix: local Array<Int, k>) -> unique Array<Int, k> {
   let k: Nat = radix.len();
   let mut offs: unique Array<Int, k> = Array::fill(k, 0);
   let mut acc: Int = 0;
@@ -75,7 +75,7 @@ comptime fn pow2_factor(exp: Int) -> Int {
 // One semantic carry pass across all `k` limbs using `carry_split(x, radix[i]) -> (lo, carry)`.
 // Lowering decides whether `carry_split` compiles to bit-shifts, AVX-512 `vpmadd52`, or `adcx`/`adox`.
 fn fe25519_carry_pass(
-  radix: unique Array<Int, k>,
+  radix: local Array<Int, k>,
   raw: unique Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
@@ -105,9 +105,9 @@ fn fe25519_carry_pass(
 //   - odd*odd factor 2 & wrap 19/38 on alternating [26, 25, ...] (AVX2 / WASM32 / ARM32)
 //   - odd*odd factor 2 & wrap 19/38 on alternating [43, 42, ...] (6-limb generic)
 fn fe25519_mul(
-  radix: unique Array<Int, k>,
-  a: unique Array<Int, k>,
-  b: unique Array<Int, k>,
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  b: local Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
   let offsets: unique Array<Int, k> = radix_offsets(radix);
@@ -140,13 +140,13 @@ fn fe25519_mul(
 }
 
 // Radix-polymorphic squaring (same algebraic semantics, zero hardcoded limb counts).
-fn fe25519_sq(radix: unique Array<Int, k>, a: unique Array<Int, k>) -> unique Array<Int, k> {
-  return fe25519_mul(radix, a, Array::clone(a));
+fn fe25519_sq(radix: local Array<Int, k>, a: local Array<Int, k>) -> unique Array<Int, k> {
+  return fe25519_mul(radix, a, a);
 }
 
 // Radix-polymorphic canonical constant-time reduction into [0, 2^255 - 19).
 fn fe25519_reduce_canonical(
-  radix: unique Array<Int, k>,
+  radix: local Array<Int, k>,
   raw: unique Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
@@ -170,11 +170,11 @@ fn fe25519_reduce_canonical(
 }
 
 fn fe25519_pow2k(
-  radix: unique Array<Int, k>,
-  a: unique Array<Int, k>,
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
   steps: Nat,
 ) -> unique Array<Int, k> {
-  let mut r: unique Array<Int, k> = a;
+  let mut r: unique Array<Int, k> = Array::clone(a);
   for _i in 0..steps {
     r = fe25519_sq(radix, r);
   }
@@ -182,7 +182,7 @@ fn fe25519_pow2k(
 }
 
 // Radix-polymorphic Fermat inversion: z^(2^255 - 21) mod (2^255 - 19).
-fn fe25519_inv(radix: unique Array<Int, k>, z: unique Array<Int, k>) -> unique Array<Int, k> {
+fn fe25519_inv(radix: local Array<Int, k>, z: local Array<Int, k>) -> unique Array<Int, k> {
   let z2: unique Array<Int, k> = fe25519_sq(radix, z);
   let z9: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z2, 2), z);
   let z11: unique Array<Int, k> = fe25519_mul(radix, z9, z2);
@@ -199,7 +199,7 @@ fn fe25519_inv(radix: unique Array<Int, k>, z: unique Array<Int, k>) -> unique A
 }
 
 // Helper: checks canonical representation equals 1 for ANY radix.
-fn is_one(radix: unique Array<Int, k>, raw: unique Array<Int, k>) -> Bool {
+fn is_one(radix: local Array<Int, k>, raw: unique Array<Int, k>) -> Bool {
   let c: unique Array<Int, k> = fe25519_reduce_canonical(radix, raw);
   let k: Nat = radix.len();
   let mut ok: Bool = c[0] == 1;

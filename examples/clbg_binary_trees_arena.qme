@@ -29,7 +29,7 @@ struct TreeNode {
 fn make_tree_into(
   arena: unique Array<TreeNode, cap>,
   id: U32,
-  depth: Nat,
+  depth: { d: Nat | d <= 24 },
 ) -> unique Array<TreeNode, cap> {
   let mut a: unique Array<TreeNode, cap> = arena;
   let none: U32 = 4294967295;
@@ -41,7 +41,7 @@ fn make_tree_into(
   let left_id: U32 = id + one;
   let right_id: U32 = id + (one << depth);
   a[id] = TreeNode { left: left_id, right: right_id };
-  let next_depth: Nat = depth - 1;
+  let next_depth: { d: Nat | d <= 24 } = depth - 1;
   a = make_tree_into(a, left_id, next_depth);
   a = make_tree_into(a, right_id, next_depth);
   return a;
@@ -49,9 +49,9 @@ fn make_tree_into(
 
 // Read-only recursive tree checksum: counts total nodes reachable from `id`.
 // Never mutates `arena` -> native backend lowers `arena` to zero-copy `&[TreeNode]`!
-fn check_tree(arena: unique Array<TreeNode, cap>, id: U32) -> Int {
+fn check_tree(arena: local Array<TreeNode, cap>, id: U32) -> Int {
   let none: U32 = 4294967295;
-  let node: TreeNode = arena[id];
+  let node: local TreeNode = arena[id];
   if node.left == none {
     return 1;
   }
@@ -61,7 +61,7 @@ fn check_tree(arena: unique Array<TreeNode, cap>, id: U32) -> Int {
 // Allocates a local `unique` arena for one tree of `depth`, builds it, and checks it.
 // Because `arena` is `unique` and never escapes, QME's Perceus local-slab pass automatically
 // hoists a reusable `Vec<TreeNode>` slab into the caller loop (`0` per-tree `malloc`/`free`).
-fn build_and_check_tree(depth: Nat) -> Int {
+fn build_and_check_tree(depth: { d: Nat | d <= 24 }) -> Int {
   let none: U32 = 4294967295;
   let nodes: Int = (1 << (depth + 1)) - 1;
   let mut arena: unique Array<TreeNode, cap> = Array::fill(nodes, TreeNode { left: none, right: none });
@@ -74,14 +74,17 @@ fn build_and_check_tree(depth: Nat) -> Int {
 // 2. Build long-lived tree at `max_depth` (kept live across the depth sweep)
 // 3. Sweep `d = 4, 6, ..., max_depth` with `1 << (max_depth - d + 4)` trees each
 // 4. Check long-lived tree and return combined exact checksum
-fn stretch_and_check(max_depth: Nat) -> Int {
+fn stretch_and_check(max_depth: { d: Nat | d <= 23 }) -> Int {
   let min_depth: Nat = 4;
   let mut effective_max: Nat = max_depth;
   if effective_max < min_depth + 2 {
     effective_max = min_depth + 2;
   }
+  if effective_max > 23 {
+    return 0;
+  }
 
-  let stretch_depth: Nat = effective_max + 1;
+  let stretch_depth: { d: Nat | d <= 24 } = effective_max + 1;
   let stretch_check: Int = build_and_check_tree(stretch_depth);
 
   let none: U32 = 4294967295;

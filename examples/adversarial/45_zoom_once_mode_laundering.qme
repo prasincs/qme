@@ -1,0 +1,19 @@
+// expect-error: E-Zoom-OnceCollapse
+// Adversarial 45 (Verified Semantic Zoom Anti-Laundering): Declaring
+// `collapse mode tx: unique -> pure;` cannot launder a binding whose actual mode in
+// the source function is `1 once`.
+
+spec TxSpec {
+  op commit(v: Int) -> Int;
+}
+
+fn tx_impl(tx: 1 once Int) -> Int {
+  return tx + 1;
+}
+
+zoom BadOnceLaundering : tx_impl <=[TS] TxSpec {
+  sequential_bounded: true;
+  invariant tx >= 0;
+  witness out := tx + 1;
+  collapse mode tx: unique -> pure;
+}

@@ -14,7 +14,7 @@ spec BinarySearchSpec {
       && (res == -1 => forall k: Nat. (k < n) => (a[k] != target));
 }
 
-fn binary_search(arr: unique Array<Int, n>, n: Nat, target: Int) -> Int {
+fn binary_search(arr: local Array<Int, n>, n: Nat, target: Int) -> Int {
   let mut lo: Nat = 0;
   let mut hi: Nat = n;
 

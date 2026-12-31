@@ -16,16 +16,16 @@ spec SpectralNormSpec {
 }
 
 // Evaluates element A[i, j] = 1 / ((i + j) * (i + j + 1) / 2 + i + 1).
-// Matrix indices are `Nat` (>= 0), allowing QME's refinement-guided codegen to
-// strength-reduce `/ 2` to an exact shift `>> 1` with zero signed-division fixups.
-fn eval_a(i: Nat, j: Nat) -> Float {
+// Matrix indices are refined `{ v: Nat | v < 1000000000 }` (matching `blood-benchmarks` `MAX_N`),
+// allowing QME to statically prove both non-negativity (`/ 2` -> `>> 1`) and zero `i64` overflow!
+fn eval_a(i: { v: Nat | v < 1000000000 }, j: { v: Nat | v < 1000000000 }) -> Float {
   let ij: Nat = i + j;
   let denom: Nat = (ij * (ij + 1)) / 2 + i + 1;
   return 1.0 / int_to_float(denom);
 }
 
 // Computes `out = A * u` in-place using a `unique` destination array.
-fn eval_a_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+fn eval_a_times_u(n: { v: Nat | v < 1000000000 }, u: local Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
   let mut dst: unique Array<Float, n> = out;
   for i in 0..n {
     let mut sum: Float = 0.0;
@@ -38,7 +38,7 @@ fn eval_a_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> un
 }
 
 // Computes `out = A^T * u` in-place using a `unique` destination array.
-fn eval_at_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+fn eval_at_times_u(n: { v: Nat | v < 1000000000 }, u: local Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
   let mut dst: unique Array<Float, n> = out;
   for i in 0..n {
     let mut sum: Float = 0.0;
@@ -51,7 +51,7 @@ fn eval_at_times_u(n: Nat, u: Array<Float, n>, out: unique Array<Float, n>) -> u
 }
 
 // Standard CLBG 10-iteration power method returning `sqrt((u . v) / (v . v))`.
-fn spectral_norm(n: Nat) -> Float {
+fn spectral_norm(n: { v: Nat | v < 1000000000 }) -> Float {
   let mut u: unique Array<Float, n> = Array::fill(n, 1.0);
   let mut v: unique Array<Float, n> = Array::fill(n, 0.0);
   let mut tmp: unique Array<Float, n> = Array::fill(n, 0.0);

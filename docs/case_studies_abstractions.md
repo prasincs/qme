@@ -102,3 +102,21 @@ cargo test --release -p qme-core --lib codegen_rust
 cargo test --release -p qme-core --test m4_types_and_clbg paired_abba_clbg_f64_benchmarks_vs_rust -- --nocapture
 cargo test --release -p qme-core --test native_codegen_bench paired_abba_native_runtime_benchmark_and_profile -- --nocapture
 ```
+
+---
+
+## Case Study 3: Direct Same-Machine Head-to-Head vs. `blood 0.0.26` & SMT Interval Overflow Elision
+
+Direct same-machine comparison against the official `anomalyco/blood` `v0.0.26` (`#9278c48e`, pinned by `anomalyco/blood-benchmarks/.blood-version`) and `Ubuntu clang 18.1.3` C on `Intel(R) Xeon(R) CPU @ 2.30GHz` (`x86-64-v3`, 2 warmups + 7 paired ABBA interleaved rounds, exact output parity verified before timing):
+
+| Kernel (`N`) | Exact Parity | Blood `0.0.26` (`--release` / `--lto=thin`) | QME `-O3` (default) | QME `-O3` (`overflow-checks=yes`) | Clang `18.1` C `-O3` | QME `-O3` vs Blood-best | QME `ovf` vs Blood-best |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`nbody` (`5,000,000`)** | `-0.169083134` | `445.96` / **`383.14 ms`** | `404.51 ms` | `410.89 ms` | `294.85 ms` | `1.056×` | `1.072×` |
+| **`spectral-norm` (`2,500`)** | `1.274224153` | `425.25` / `479.51 ms` | **`425.05 ms`** | `432.79 ms` *(was `501.56 ms`)* | `433.24 ms` | **`1.000×`** | `1.018×` |
+| **`fannkuch-redux` (`10`)** | `73196 / 38` | **`316.75`** / `372.68 ms` | `366.50 ms` | `330.07 ms` | `343.07 ms` | `1.157×` | `1.042×` |
+| **`binary-trees-arena` (`16`)** | `14985902` | `118.85` / `116.88 ms` | **`74.95 ms`** | **`101.61 ms`** *(was `106.42 ms`)* | `79.68 ms` | **`0.641×`** | **`0.869×`** |
+| **4-Kernel Geomean** | **4/4 exact** | `1.000×` | **`0.941×`** vs Blood-best | **`0.997×`** vs Blood-best (`0.956×` vs `--release`) | `1.078×` QME / `1.143×` QME-ovf / `1.146×` Blood | **QME +6.3%** | **QME +0.3%** |
+
+### How Refinement-Backed Interval Analysis Eliminated Overflow-Trap Unroll Penalties
+Disassembly of `spectral-norm` under `-C overflow-checks=yes` showed a single `jo` overflow check on `ij * (ij + 1)` preventing LLVM from 4×-unrolling the inner loop (`501.56 ms` vs `425 ms`). Blood avoided this via `requires i < MAX_N && j < MAX_N`. Adding sound checked-`i128` interval tracking (`VarInfo::bounds` + `type_bounds` + `expr_bounds` + early-return guard narrowing + loop/mutation widening) plus constant-length `Array<T, K>` reslicing and `Nat`-typed `mut` non-negativity in `crates/qme-core/src/codegen_rust.rs` statically proves `(ij * (ij + 1)) / 2 + i + 1` fits in `i64` for `i, j: { v: Nat | v < 1000000000 }`, emitting `.wrapping_*` strictly where overflow is mathematically impossible and leaving unrefined arithmetic untouched. This restored full 4× unrolling (`21` `vdivsd` instructions), cutting `spectral-norm` (`overflow-checks=yes`) by **`68.8 ms` (`1.16×`)** to **`432.79 ms`** (`0.999×` Clang C) and bringing the 4-kernel overflow-checked geomean to **`0.997×` Blood-best**.
+
