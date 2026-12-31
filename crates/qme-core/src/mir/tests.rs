@@ -216,28 +216,141 @@ fn rejects_provide_with_explicit_unsupported_error() {
 }
 
 #[test]
-fn rejects_struct_lit_with_explicit_unsupported_error() {
+fn lowers_struct_lit_update_field_and_field_assign() {
     let src = r#"
         struct Point { x: Int, y: Int }
-        fn make_point() -> Int {
-            let p: Int = Point { x: 1, y: 2 };
-            return p;
+        fn move_point(p: Point) -> Point {
+            let mut q: Point = Point { ..p, x: 10 };
+            q.y = q.x + 1;
+            return q;
         }
     "#;
-    let prog = parse_program(src).expect("parse make_point");
-    let err = lower_program(&prog, &BTreeSet::new()).expect_err("expected StructLit error");
-    match err {
-        MirLowerError::Unsupported {
-            func, construct, ..
-        } => {
-            assert_eq!(func, "make_point");
-            assert!(
-                construct.contains("Expr::StructLit"),
-                "expected construct to mention Expr::StructLit, got `{construct}`"
-            );
+    let prog = parse_program(src).expect("parse move_point");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower move_point");
+    let stmts = &mir.functions[0].body.stmts;
+    assert!(matches!(
+        &stmts[0],
+        MirStmt::Let {
+            name,
+            mutable: true,
+            ty: super::MirType::Struct(sname),
+            value: MirExpr::StructLit {
+                name: lit_name,
+                base: Some(_),
+                ..
+            },
+        } if name == "q" && sname == "Point" && lit_name == "Point"
+    ));
+    assert!(matches!(
+        &stmts[1],
+        MirStmt::FieldAssign {
+            target,
+            field,
+            value: MirExpr::Binary { op: MirBinOp::Add, .. },
+        } if target == "q" && field == "y"
+    ));
+}
+
+#[test]
+fn lowers_match_with_guard_and_enum_pattern() {
+    let src = r#"
+        enum Opt {
+            None,
+            Some(Int),
         }
-        other => panic!("expected MirLowerError::Unsupported, got {other:?}"),
+        fn get_pos(o: Opt) -> Int {
+            return match o {
+                Opt::Some(v) if v > 0 => v,
+                Opt::Some(_) => 0,
+                Opt::None => -1,
+            };
+        }
+    "#;
+    let prog = parse_program(src).expect("parse get_pos");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower get_pos");
+    match &mir.functions[0].body.stmts[0] {
+        MirStmt::Return {
+            value: MirExpr::Match { arms, ty, .. },
+        } => {
+            assert_eq!(arms.len(), 3);
+            assert!(arms[0].guard.is_some());
+            assert!(arms[1].guard.is_none());
+            assert_eq!(*ty, super::MirType::Int(mir.int_width));
+        }
+        other => panic!("expected Match Return stmt, got {other:?}"),
     }
+}
+
+#[test]
+fn lowers_p1_aggregate_and_generic_examples() {
+    let targets = [
+        "clbg_binary_trees_arena.qme",
+        "ct_secret_audit.qme",
+        "fbip_rbtree.qme",
+        "generic_collections.qme",
+        "fe25519_mul.qme",
+    ];
+    for file in targets {
+        let mir = lower_example(file)
+            .unwrap_or_else(|e| panic!("expected {file} to lower cleanly, got: {e}"));
+        assert!(
+            !mir.functions.is_empty(),
+            "expected at least one lowered function in {file}"
+        );
+    }
+
+    // Verify exact 8-byte TreeNode layout in clbg_binary_trees_arena.qme.
+    let bt_mir = lower_example("clbg_binary_trees_arena.qme").expect("lower binary trees");
+    let tree_node = bt_mir
+        .struct_def("TreeNode")
+        .expect("TreeNode struct def present");
+    let layout = tree_node.layout.as_ref().expect("TreeNode layout computed");
+    assert_eq!(layout.size, 8);
+    assert_eq!(layout.align, 4);
+    assert_eq!(layout.field_offsets, vec![0, 4]);
+    assert_eq!(layout.tag_offset, None);
+    assert!(layout.is_pod_copy);
+
+    // Verify Color (POD) and RBTree (boxed recursive, non-POD) enum layouts.
+    let rb_mir = lower_example("fbip_rbtree.qme").expect("lower fbip_rbtree");
+    let color_layout = rb_mir
+        .enum_def("Color")
+        .expect("Color enum")
+        .layout
+        .as_ref()
+        .expect("Color layout");
+    assert_eq!(color_layout.size, 1);
+    assert_eq!(color_layout.align, 1);
+    assert_eq!(color_layout.tag_offset, Some(0));
+    assert!(color_layout.is_pod_copy);
+
+    let rbtree_def = rb_mir.enum_def("RBTree").expect("RBTree enum");
+    let rbtree_layout = rbtree_def.layout.as_ref().expect("RBTree layout");
+    assert_eq!(rbtree_layout.tag_offset, Some(0));
+    assert!(!rbtree_layout.is_pod_copy);
+    assert!(rbtree_layout.size > 0);
+    assert!(
+        rbtree_def.variants[1]
+            .fields
+            .iter()
+            .any(|ty| matches!(ty, super::MirType::Boxed(_))),
+        "expected recursive RBTree::Node fields to be boxed"
+    );
+
+    // Verify generic type_params preserved on lowered functions.
+    let gen_mir = lower_example("generic_collections.qme").expect("lower generic_collections");
+    let swap = gen_mir
+        .functions
+        .iter()
+        .find(|f| f.name == "swap_pair")
+        .expect("swap_pair lowered");
+    assert_eq!(swap.type_params, vec!["A".to_string(), "B".to_string()]);
+    let unwrap = gen_mir
+        .functions
+        .iter()
+        .find(|f| f.name == "unwrap_or")
+        .expect("unwrap_or lowered");
+    assert_eq!(unwrap.type_params, vec!["T".to_string()]);
 }
 
 #[test]
@@ -293,7 +406,7 @@ fn rejects_oob_or_non_tuple_field_with_explicit_unsupported_error() {
     let err2 = lower_program(&prog2, &BTreeSet::new()).expect_err("expected non-tuple field error");
     assert!(matches!(
         err2,
-        MirLowerError::Unsupported { ref construct, .. } if construct.contains("non-Tuple")
+        MirLowerError::Unsupported { ref construct, .. } if construct.contains("non-Tuple/non-Struct")
     ));
 }
 
@@ -314,8 +427,9 @@ fn reports_parity_across_all_examples() {
         let src = fs::read_to_string(path).expect("read qme file");
         let prog = match parse_program(&src) {
             Ok(p) => p,
-            Err(_) => {
+            Err(e) => {
                 rejected += 1;
+                eprintln!("  [parse-err] {name}: {e}");
                 continue;
             }
         };
@@ -324,13 +438,153 @@ fn reports_parity_across_all_examples() {
             Ok(_) => lowered += 1,
             Err(e) => {
                 rejected += 1;
-                let _ = (name, e);
+                eprintln!("  [lower-err] {name}: {e}");
             }
         }
     }
     eprintln!(
-        "MIR P0 parity across examples/*.qme: {lowered}/{} lowered, {rejected} rejected",
+        "MIR P1 parity across examples/*.qme: {lowered}/{} lowered, {rejected} rejected",
         entries.len()
     );
-    assert!(lowered >= 21, "expected at least 21 examples to lower, got {lowered}");
+    assert!(lowered >= 26, "expected at least 26 examples to lower, got {lowered}");
+}
+
+#[test]
+fn for_loop_unknown_bounds_disables_nat_strength_reduction() {
+    let src = r#"
+        fn loop_signed(lo: Int, hi: Int) -> Int {
+            let mut acc: Int = 0;
+            for i in lo..hi {
+                acc = acc + (i / 2) + (i % 8);
+            }
+            return acc;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse loop_signed");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower loop_signed");
+    let body = match &mir.functions[0].body.stmts[1] {
+        MirStmt::For { body, .. } => body,
+        other => panic!("expected For stmt, got {other:?}"),
+    };
+    let acc_rhs = match &body.stmts[0] {
+        MirStmt::Assign { value, .. } => value,
+        other => panic!("expected Assign stmt, got {other:?}"),
+    };
+    // acc + (i / 2) + (i % 8) -> neither div nor rem may be strength-reduced to NatShiftRight / NatBitAnd.
+    fn assert_no_nat_strength_reduce(expr: &MirExpr) {
+        if let MirExpr::Binary { op, lhs, rhs, .. } = expr {
+            assert!(
+                !matches!(op, MirBinOp::NatShiftRight(_) | MirBinOp::NatBitAnd(_)),
+                "unexpected strength reduction {op:?} on unbounded loop var"
+            );
+            assert_no_nat_strength_reduce(lhs);
+            assert_no_nat_strength_reduce(rhs);
+        }
+    }
+    assert_no_nat_strength_reduce(acc_rhs);
+}
+
+#[test]
+fn while_condition_is_lowered_before_refinement() {
+    let src = r#"
+        fn check_while(mut i: Int) -> Int {
+            while (i + 1) > 0 && i < 10 {
+                i = i + 1;
+            }
+            return i;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse check_while");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower check_while");
+    let cond = match &mir.functions[0].body.stmts[0] {
+        MirStmt::While { cond, .. } => cond,
+        other => panic!("expected While stmt, got {other:?}"),
+    };
+    // Extract `i + 1` from `(i + 1) > 0 && i < 10`.
+    let lhs_cmp = match cond {
+        MirExpr::Binary {
+            op: MirBinOp::And,
+            lhs,
+            ..
+        } => lhs.as_ref(),
+        other => panic!("expected And cond, got {other:?}"),
+    };
+    let add_expr = match lhs_cmp {
+        MirExpr::Binary {
+            op: MirBinOp::Gt,
+            lhs,
+            ..
+        } => lhs.as_ref(),
+        other => panic!("expected Gt lhs, got {other:?}"),
+    };
+    match add_expr {
+        MirExpr::Binary {
+            op: MirBinOp::Add,
+            overflow,
+            ..
+        } => {
+            assert_eq!(
+                *overflow,
+                Some(MirOverflow::Trap),
+                "while condition must not elide overflow using its own refinement"
+            );
+        }
+        other => panic!("expected Add expr, got {other:?}"),
+    }
+}
+
+#[test]
+fn collect_assigned_vars_widens_nested_block_mutations() {
+    let src = r#"
+        fn mutate_in_nested() -> Int {
+            let mut x: Int = 10;
+            while x > 0 {
+                let d: Int = x / 2;
+                let _unused: Int = {
+                    x = x - 1;
+                    d
+                };
+            }
+            return x / 2;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse mutate_in_nested");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower mutate_in_nested");
+    let ret_val = match &mir.functions[0].body.stmts[2] {
+        MirStmt::Return { value } => value,
+        other => panic!("expected Return stmt, got {other:?}"),
+    };
+    // Because `x` is assigned inside `let _unused = { x = x - 1; d }`,
+    // `x` must be widened after the loop so `x / 2` is NOT strength-reduced.
+    match ret_val {
+        MirExpr::Binary { op, .. } => {
+            assert!(
+                !matches!(op, MirBinOp::NatShiftRight(_)),
+                "expected x / 2 after nested mutation to stay Div, got {op:?}"
+            );
+        }
+        other => panic!("expected Binary return expr, got {other:?}"),
+    }
+}
+
+#[test]
+fn struct_with_fixed_array_is_not_pod_copy() {
+    let src = r#"
+        struct WithArr {
+            data: Array<U32, 4>,
+        }
+        fn noop() -> Int {
+            return 0;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse WithArr");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower WithArr");
+    let def = mir.struct_def("WithArr").expect("WithArr struct def");
+    let layout = def.layout.as_ref().expect("WithArr layout");
+    assert_eq!(layout.size, 8);
+    assert_eq!(layout.align, 8);
+    assert!(
+        !layout.is_pod_copy,
+        "struct containing Array<U32, 4> must have is_pod_copy == false"
+    );
 }

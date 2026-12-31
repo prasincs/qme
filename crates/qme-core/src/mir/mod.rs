@@ -1,8 +1,8 @@
-//! Shared typed, Grade-0-erased MIR skeleton for Core-QME (`issue #18`).
+//! Shared typed, Grade-0-erased MIR for Core-QME (`issue #18`).
 //!
-//! This module defines the compact intermediate representation (MIR) for the
-//! numeric/array/tuple subset of Core-QME along with an exhaustive AST -> MIR
-//! lowerer that:
+//! This module defines the intermediate representation (MIR) for the numeric,
+//! array, tuple, struct, enum, pattern-matching, and parametric-generic subset
+//! of Core-QME along with an exhaustive AST -> MIR lowerer that:
 //! - strips Grade-0 constructs (`Stmt::ProofBlock`, `Stmt::ObsBlock`,
 //!   `Expr::ObsProbe`, `Expr::ObsDiagram`) so zero observational/proof data
 //!   leaks past lowering;
@@ -10,6 +10,8 @@
 //!   [`MirOverflow`] decision (`Trap`, `ProvenNoOverflow`, or `IntervalElided`);
 //! - records `Nat` power-of-two strength-reduction markers
 //!   ([`MirBinOp::NatShiftRight`] / [`MirBinOp::NatBitAnd`]);
+//! - computes deterministic [`MirLayout`] values (`size`, `align`, offsets,
+//!   `is_pod_copy`) for lowered structs and enums;
 //! - rejects unsupported AST constructs loudly with [`MirLowerError::Unsupported`]
 //!   instead of silently falling back with wildcard matches.
 
@@ -24,6 +26,7 @@ use crate::codegen_rust::IntWidth;
 use crate::lang::ast::Span;
 use crate::modes::Mode;
 use crate::qtt::Grade;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Typed representation of array length indices inside [`MirType::Array`].
@@ -33,7 +36,7 @@ pub enum MirArrayLen {
     Param(String),
 }
 
-/// Machine-level types supported by the P0 numeric/array/tuple MIR subset.
+/// Machine-level types supported by the P0/P1 MIR subset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirType {
     Unit,
@@ -48,6 +51,11 @@ pub enum MirType {
     Float,
     Array(Box<MirType>, Option<MirArrayLen>),
     Tuple(Vec<MirType>),
+    Struct(String),
+    Enum(String),
+    TypeParam(String),
+    /// Heap-boxed indirection used for recursive enum fields (e.g., `RBTree::Node`).
+    Boxed(Box<MirType>),
 }
 
 impl MirType {
@@ -89,9 +97,63 @@ impl MirType {
             Self::U32 => Some((0, i128::from(u32::MAX), 32)),
             Self::U64 => Some((0, i128::from(u64::MAX), 64)),
             Self::Usize => Some((0, usize::MAX as i128, usize::BITS)),
-            Self::Unit | Self::Bool | Self::Float | Self::Array(_, _) | Self::Tuple(_) => None,
+            Self::Unit
+            | Self::Bool
+            | Self::Float
+            | Self::Array(_, _)
+            | Self::Tuple(_)
+            | Self::Struct(_)
+            | Self::Enum(_)
+            | Self::TypeParam(_)
+            | Self::Boxed(_) => None,
         }
     }
+}
+
+/// Deterministic machine layout for a lowered struct or enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirLayout {
+    pub size: usize,
+    pub align: usize,
+    /// Byte offsets for struct fields (in declaration order) or enum variant payloads.
+    pub field_offsets: Vec<usize>,
+    /// Byte offset of the enum discriminant tag (`None` for structs).
+    pub tag_offset: Option<usize>,
+    /// `true` if every component is a fixed-size, non-heap, trivially copyable value.
+    pub is_pod_copy: bool,
+}
+
+/// Field definition inside a [`MirStructDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirFieldDef {
+    pub name: String,
+    pub ty: MirType,
+}
+
+/// Lowered struct definition with optional deterministic [`MirLayout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirStructDef {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub fields: Vec<MirFieldDef>,
+    pub layout: Option<MirLayout>,
+}
+
+/// Variant definition inside a [`MirEnumDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirVariantDef {
+    pub name: String,
+    pub tag: u32,
+    pub fields: Vec<MirType>,
+}
+
+/// Lowered enum definition with optional deterministic [`MirLayout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirEnumDef {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<MirVariantDef>,
+    pub layout: Option<MirLayout>,
 }
 
 /// Overflow policy tagged on every integer `+`, `-`, `*`, and unary `-` node.
@@ -144,13 +206,224 @@ pub enum MirUnOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
     pub int_width: IntWidth,
+    pub structs: Vec<MirStructDef>,
+    pub enums: Vec<MirEnumDef>,
     pub functions: Vec<MirFunction>,
+}
+
+impl MirModule {
+    /// Looks up a lowered struct definition by name.
+    pub fn struct_def(&self, name: &str) -> Option<&MirStructDef> {
+        self.structs.iter().find(|s| s.name == name)
+    }
+
+    /// Looks up a lowered enum definition by name.
+    pub fn enum_def(&self, name: &str) -> Option<&MirEnumDef> {
+        self.enums.iter().find(|e| e.name == name)
+    }
+
+    /// Computes and populates deterministic [`MirLayout`]s for all structs and enums.
+    pub fn compute_layouts(&mut self) {
+        let struct_map: BTreeMap<String, Vec<MirFieldDef>> = self
+            .structs
+            .iter()
+            .map(|s| (s.name.clone(), s.fields.clone()))
+            .collect();
+        let enum_map: BTreeMap<String, Vec<MirVariantDef>> = self
+            .enums
+            .iter()
+            .map(|e| (e.name.clone(), e.variants.clone()))
+            .collect();
+
+        for s in &mut self.structs {
+            let mut visited = BTreeSet::new();
+            visited.insert(s.name.clone());
+            s.layout = if s.type_params.is_empty() {
+                compute_struct_layout(
+                    &s.fields,
+                    self.int_width,
+                    &struct_map,
+                    &enum_map,
+                    &mut visited,
+                )
+            } else {
+                None
+            };
+        }
+
+        for e in &mut self.enums {
+            let mut visited = BTreeSet::new();
+            visited.insert(e.name.clone());
+            e.layout = if e.type_params.is_empty() {
+                compute_enum_layout(
+                    &e.variants,
+                    self.int_width,
+                    &struct_map,
+                    &enum_map,
+                    &mut visited,
+                )
+            } else {
+                None
+            };
+        }
+    }
+}
+
+fn align_up(offset: usize, align: usize) -> usize {
+    if align <= 1 {
+        offset
+    } else {
+        let rem = offset % align;
+        if rem == 0 {
+            offset
+        } else {
+            offset + (align - rem)
+        }
+    }
+}
+
+fn type_size_align_pod(
+    ty: &MirType,
+    int_width: IntWidth,
+    structs: &BTreeMap<String, Vec<MirFieldDef>>,
+    enums: &BTreeMap<String, Vec<MirVariantDef>>,
+    visited: &mut BTreeSet<String>,
+) -> Option<(usize, usize, bool)> {
+    match ty {
+        MirType::Unit => Some((0, 1, true)),
+        MirType::Bool | MirType::U8 => Some((1, 1, true)),
+        MirType::U32 => Some((4, 4, true)),
+        MirType::U64 | MirType::I64 | MirType::Usize | MirType::Float => Some((8, 8, true)),
+        MirType::Int(IntWidth::I64) => Some((8, 8, true)),
+        MirType::Int(IntWidth::I128) => Some((16, 16, true)),
+        MirType::Nat => match int_width {
+            IntWidth::I64 => Some((8, 8, true)),
+            IntWidth::I128 => Some((16, 16, true)),
+        },
+        MirType::Array(_, _) => Some((8, 8, false)),
+        MirType::Tuple(elems) => {
+            let mut offset = 0usize;
+            let mut max_align = 1usize;
+            let mut pod = true;
+            for e in elems {
+                let (es, ea, epod) = type_size_align_pod(e, int_width, structs, enums, visited)?;
+                offset = align_up(offset, ea);
+                offset = offset.checked_add(es)?;
+                max_align = max_align.max(ea);
+                pod &= epod;
+            }
+            Some((align_up(offset, max_align), max_align, pod))
+        }
+        MirType::Struct(name) => {
+            if !visited.insert(name.clone()) {
+                return None;
+            }
+            let layout = structs.get(name).and_then(|fields| {
+                compute_struct_layout(fields, int_width, structs, enums, visited)
+            });
+            visited.remove(name);
+            layout.map(|l| (l.size, l.align, l.is_pod_copy))
+        }
+        MirType::Enum(name) => {
+            if !visited.insert(name.clone()) {
+                return None;
+            }
+            let layout = enums.get(name).and_then(|variants| {
+                compute_enum_layout(variants, int_width, structs, enums, visited)
+            });
+            visited.remove(name);
+            layout.map(|l| (l.size, l.align, l.is_pod_copy))
+        }
+        MirType::Boxed(_) => Some((8, 8, false)),
+        MirType::TypeParam(_) => None,
+    }
+}
+
+fn compute_struct_layout(
+    fields: &[MirFieldDef],
+    int_width: IntWidth,
+    structs: &BTreeMap<String, Vec<MirFieldDef>>,
+    enums: &BTreeMap<String, Vec<MirVariantDef>>,
+    visited: &mut BTreeSet<String>,
+) -> Option<MirLayout> {
+    let mut offset = 0usize;
+    let mut max_align = 1usize;
+    let mut field_offsets = Vec::with_capacity(fields.len());
+    let mut is_pod_copy = true;
+    for f in fields {
+        let (fs, fa, fpod) = type_size_align_pod(&f.ty, int_width, structs, enums, visited)?;
+        offset = align_up(offset, fa);
+        field_offsets.push(offset);
+        offset = offset.checked_add(fs)?;
+        max_align = max_align.max(fa);
+        is_pod_copy &= fpod;
+    }
+    Some(MirLayout {
+        size: align_up(offset, max_align),
+        align: max_align,
+        field_offsets,
+        tag_offset: None,
+        is_pod_copy,
+    })
+}
+
+fn compute_enum_layout(
+    variants: &[MirVariantDef],
+    int_width: IntWidth,
+    structs: &BTreeMap<String, Vec<MirFieldDef>>,
+    enums: &BTreeMap<String, Vec<MirVariantDef>>,
+    visited: &mut BTreeSet<String>,
+) -> Option<MirLayout> {
+    let tag_size = if variants.len() <= 256 {
+        1usize
+    } else if variants.len() <= (u16::MAX as usize + 1) {
+        2usize
+    } else {
+        4usize
+    };
+    let mut max_align = tag_size;
+    let mut max_size = tag_size;
+    let mut field_offsets = Vec::with_capacity(variants.len());
+    let mut is_pod_copy = true;
+
+    for v in variants {
+        if v.fields.is_empty() {
+            field_offsets.push(tag_size);
+            continue;
+        }
+        let mut var_align = 1usize;
+        let mut var_fields_layout = Vec::with_capacity(v.fields.len());
+        for f in &v.fields {
+            let (fs, fa, fpod) = type_size_align_pod(f, int_width, structs, enums, visited)?;
+            var_align = var_align.max(fa);
+            var_fields_layout.push((fs, fa));
+            is_pod_copy &= fpod;
+        }
+        let payload_start = align_up(tag_size, var_align);
+        field_offsets.push(payload_start);
+        let mut offset = payload_start;
+        for (fs, fa) in var_fields_layout {
+            offset = align_up(offset, fa);
+            offset = offset.checked_add(fs)?;
+        }
+        max_align = max_align.max(var_align);
+        max_size = max_size.max(offset);
+    }
+
+    Some(MirLayout {
+        size: align_up(max_size, max_align),
+        align: max_align,
+        field_offsets,
+        tag_offset: Some(0),
+        is_pod_copy,
+    })
 }
 
 /// A single lowered MIR function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirFunction {
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<MirParam>,
     pub ret_ty: MirType,
     pub body: MirBlock,
@@ -181,7 +454,7 @@ pub struct MirBlock {
     pub ty: MirType,
 }
 
-/// MIR statements for the numeric/array/tuple subset (Grade-0 blocks stripped).
+/// MIR statements for the P0/P1 subset (Grade-0 blocks stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirStmt {
     Let {
@@ -201,6 +474,11 @@ pub enum MirStmt {
     IndexAssign {
         target: String,
         index: MirExpr,
+        value: MirExpr,
+    },
+    FieldAssign {
+        target: String,
+        field: String,
         value: MirExpr,
     },
     Break,
@@ -230,7 +508,36 @@ pub enum MirStmt {
     Expr(MirExpr),
 }
 
-/// Typed MIR expressions for the numeric/array/tuple subset.
+/// Pattern inside a [`MirExpr::Match`] arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirPattern {
+    Wildcard,
+    Unit,
+    Int(i128),
+    Bool(bool),
+    Var(String, MirType),
+    Tuple(Vec<MirPattern>),
+    Struct {
+        name: String,
+        fields: Vec<(String, MirPattern)>,
+        rest: bool,
+    },
+    Enum {
+        enum_name: Option<String>,
+        variant: String,
+        fields: Vec<MirPattern>,
+    },
+}
+
+/// Single arm inside a [`MirExpr::Match`] expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirMatchArm {
+    pub pattern: MirPattern,
+    pub guard: Option<MirExpr>,
+    pub body: MirExpr,
+}
+
+/// Typed MIR expressions for the P0/P1 subset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirExpr {
     Unit,
@@ -274,6 +581,22 @@ pub enum MirExpr {
         ty: MirType,
     },
     ArrayLit(Vec<MirExpr>, MirType),
+    StructLit {
+        name: String,
+        fields: Vec<(String, MirExpr)>,
+        base: Option<Box<MirExpr>>,
+        ty: MirType,
+    },
+    Field {
+        base: Box<MirExpr>,
+        field: String,
+        ty: MirType,
+    },
+    Match {
+        scrutinee: Box<MirExpr>,
+        arms: Vec<MirMatchArm>,
+        ty: MirType,
+    },
     Block(MirBlock),
 }
 
@@ -294,6 +617,9 @@ impl MirExpr {
             Self::Tuple(_, ty) => ty.clone(),
             Self::TupleField { ty, .. } => ty.clone(),
             Self::ArrayLit(_, ty) => ty.clone(),
+            Self::StructLit { ty, .. } => ty.clone(),
+            Self::Field { ty, .. } => ty.clone(),
+            Self::Match { ty, .. } => ty.clone(),
             Self::Block(block) => block.ty.clone(),
         }
     }

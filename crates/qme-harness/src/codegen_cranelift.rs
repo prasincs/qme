@@ -31,6 +31,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+pub use qme_core::codegen_rust::IntWidth;
 use qme_core::lang::ast::{
     BinOp, Block, Expr, FnDecl, Item, Program, Stmt, TypeExpr, TypeKind, UnOp,
 };
@@ -193,6 +194,54 @@ void qme_rt_div_overflow_panic(void) {
     exit(101);
 }
 
+int8_t qme_rt_smul_i128_ovf(
+    uint64_t a_lo,
+    int64_t a_hi,
+    uint64_t b_lo,
+    int64_t b_hi,
+    uint64_t* out_lo,
+    int64_t* out_hi
+) {
+    __int128 a = (__int128)(((unsigned __int128)(uint64_t)a_hi << 64) | (unsigned __int128)a_lo);
+    __int128 b = (__int128)(((unsigned __int128)(uint64_t)b_hi << 64) | (unsigned __int128)b_lo);
+    __int128 res;
+    int8_t ovf = __builtin_mul_overflow(a, b, &res) ? 1 : 0;
+    unsigned __int128 ur = (unsigned __int128)res;
+    *out_lo = (uint64_t)ur;
+    *out_hi = (int64_t)(ur >> 64);
+    return ovf;
+}
+
+void qme_rt_sdiv_i128(
+    uint64_t a_lo,
+    int64_t a_hi,
+    uint64_t b_lo,
+    int64_t b_hi,
+    uint64_t* out_lo,
+    int64_t* out_hi
+) {
+    __int128 a = (__int128)(((unsigned __int128)(uint64_t)a_hi << 64) | (unsigned __int128)a_lo);
+    __int128 b = (__int128)(((unsigned __int128)(uint64_t)b_hi << 64) | (unsigned __int128)b_lo);
+    unsigned __int128 ur = (unsigned __int128)(a / b);
+    *out_lo = (uint64_t)ur;
+    *out_hi = (int64_t)(ur >> 64);
+}
+
+void qme_rt_srem_i128(
+    uint64_t a_lo,
+    int64_t a_hi,
+    uint64_t b_lo,
+    int64_t b_hi,
+    uint64_t* out_lo,
+    int64_t* out_hi
+) {
+    __int128 a = (__int128)(((unsigned __int128)(uint64_t)a_hi << 64) | (unsigned __int128)a_lo);
+    __int128 b = (__int128)(((unsigned __int128)(uint64_t)b_hi << 64) | (unsigned __int128)b_lo);
+    unsigned __int128 ur = (unsigned __int128)(a % b);
+    *out_lo = (uint64_t)ur;
+    *out_hi = (int64_t)(ur >> 64);
+}
+
 void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
     if (len < 0) {
         fprintf(stderr, "qme runtime error: negative array length %lld\n", (long long)len);
@@ -224,6 +273,16 @@ void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
 void* qme_rt_array_fill_i64(int64_t len, int64_t val) {
     QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 8);
     int64_t* data = (int64_t*)(hdr + 1);
+    for (int64_t i = 0; i < len; ++i) {
+        data[i] = val;
+    }
+    return (void*)hdr;
+}
+
+void* qme_rt_array_fill_i128(int64_t len, uint64_t lo, int64_t hi) {
+    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 16);
+    unsigned __int128 val = ((unsigned __int128)(uint64_t)hi << 64) | (unsigned __int128)lo;
+    unsigned __int128* data = (unsigned __int128*)(hdr + 1);
     for (int64_t i = 0; i < len; ++i) {
         data[i] = val;
     }
@@ -277,6 +336,27 @@ void* qme_rt_array_clone(void* src_ptr) {
 
 void qme_rt_print_i64(int64_t v) {
     printf("%lld", (long long)v);
+}
+
+void qme_rt_print_i128(uint64_t lo, int64_t hi) {
+    unsigned __int128 raw = ((unsigned __int128)(uint64_t)hi << 64) | (unsigned __int128)lo;
+    int neg = hi < 0;
+    unsigned __int128 mag = neg ? (0 - raw) : raw;
+    char buf[64];
+    int pos = (int)sizeof(buf) - 1;
+    buf[pos] = '\0';
+    if (mag == 0) {
+        buf[--pos] = '0';
+    } else {
+        while (mag > 0) {
+            buf[--pos] = (char)('0' + (int)(mag % 10));
+            mag /= 10;
+        }
+    }
+    if (neg) {
+        buf[--pos] = '-';
+    }
+    fputs(&buf[pos], stdout);
 }
 
 void qme_rt_print_u64(uint64_t v) {
@@ -333,6 +413,8 @@ pub struct CraneliftOptions {
     /// Trap (exit 101) on integer `+`/`-`/`*`/unary `-` overflow instead of wrapping.
     /// Default `true`: only trapping keeps `qme-smt`-discharged facts true in compiled code.
     pub overflow_trap: bool,
+    /// Machine integer width for Core-QME `Int` and `Nat` values (`I64` default, or `I128`).
+    pub int_width: IntWidth,
 }
 
 impl Default for CraneliftOptions {
@@ -343,6 +425,7 @@ impl Default for CraneliftOptions {
             emit_main: true,
             opt_level: "speed".to_string(),
             overflow_trap: true,
+            int_width: IntWidth::I64,
         }
     }
 }
@@ -497,6 +580,7 @@ pub fn compile_to_object(
     let mut runtime = RuntimeImports::new(call_conv, ptr_ty);
 
     // 8. Pre-declare all `.qme` functions with their Cranelift signatures.
+    let int_width = opts.int_width;
     let mut fn_sigs: BTreeMap<String, FnSigInfo> = BTreeMap::new();
     for f in &fns {
         let mut param_tys = Vec::with_capacity(f.params.len());
@@ -505,8 +589,8 @@ pub fn compile_to_object(
         }
         let ret_ty = ClType::from_type_expr(&f.ret_ty)?;
         let mut ret_flat = Vec::new();
-        ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
-        let uses_sret = ret_flat.len() > 2;
+        ret_ty.flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
+        let uses_sret = ret_uses_sret(&ret_flat);
 
         let mut sig = Signature::new(call_conv);
         if uses_sret {
@@ -514,14 +598,18 @@ pub fn compile_to_object(
         }
         for pt in &param_tys {
             let mut flat = Vec::new();
-            pt.flatten_ir_types(ptr_ty, &mut flat);
-            for t in flat {
+            pt.flatten_ir_types(ptr_ty, int_width, &mut flat);
+            let mut abi_flat = Vec::new();
+            flatten_abi_types(&flat, &mut abi_flat);
+            for t in abi_flat {
                 sig.params.push(AbiParam::new(t));
             }
         }
         if !uses_sret {
-            for t in &ret_flat {
-                sig.returns.push(AbiParam::new(*t));
+            let mut abi_ret = Vec::new();
+            flatten_abi_types(&ret_flat, &mut abi_ret);
+            for t in abi_ret {
+                sig.returns.push(AbiParam::new(t));
             }
         }
 
@@ -565,15 +653,21 @@ pub fn compile_to_object(
         }
         for pt in &sig_info.param_tys {
             let mut flat = Vec::new();
-            pt.flatten_ir_types(ptr_ty, &mut flat);
-            for t in flat {
+            pt.flatten_ir_types(ptr_ty, int_width, &mut flat);
+            let mut abi_flat = Vec::new();
+            flatten_abi_types(&flat, &mut abi_flat);
+            for t in abi_flat {
                 sig.params.push(AbiParam::new(t));
             }
         }
         if !sig_info.uses_sret {
             let mut ret_flat = Vec::new();
-            sig_info.ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
-            for t in ret_flat {
+            sig_info
+                .ret_ty
+                .flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
+            let mut abi_ret = Vec::new();
+            flatten_abi_types(&ret_flat, &mut abi_ret);
+            for t in abi_ret {
                 sig.returns.push(AbiParam::new(t));
             }
         }
@@ -593,6 +687,7 @@ pub fn compile_to_object(
                 fn_sigs: &fn_sigs,
                 allocating_fns: &allocating_fns,
                 ptr_ty,
+                int_width,
                 ret_ty: sig_info.ret_ty.clone(),
                 sret_ptr: None,
                 fn_scope_mark: None,
@@ -624,6 +719,7 @@ pub fn compile_to_object(
             &fn_sigs,
             call_conv,
             ptr_ty,
+            int_width,
             entry_name,
         )?;
     }
@@ -898,11 +994,12 @@ impl ClType {
         }
     }
 
-    fn ir_scalar_type(&self, ptr_ty: Type) -> Result<Type, String> {
+    fn ir_scalar_type(&self, ptr_ty: Type, int_width: IntWidth) -> Result<Type, String> {
         match self {
             Self::Bool | Self::U8 => Ok(types::I8),
             Self::U32 => Ok(types::I32),
-            Self::Int | Self::U64 => Ok(types::I64),
+            Self::Int => Ok(int_ir_type(int_width)),
+            Self::U64 => Ok(types::I64),
             Self::Float => Ok(types::F64),
             Self::Array(_) => Ok(ptr_ty),
             Self::Unit | Self::Tuple(_) => {
@@ -911,30 +1008,157 @@ impl ClType {
         }
     }
 
-    fn flatten_ir_types(&self, ptr_ty: Type, out: &mut Vec<Type>) {
+    fn flatten_ir_types(&self, ptr_ty: Type, int_width: IntWidth, out: &mut Vec<Type>) {
         match self {
             Self::Unit => {}
             Self::Bool | Self::U8 => out.push(types::I8),
             Self::U32 => out.push(types::I32),
-            Self::Int | Self::U64 => out.push(types::I64),
+            Self::Int => out.push(int_ir_type(int_width)),
+            Self::U64 => out.push(types::I64),
             Self::Float => out.push(types::F64),
             Self::Array(_) => out.push(ptr_ty),
             Self::Tuple(elems) => {
                 for e in elems {
-                    e.flatten_ir_types(ptr_ty, out);
+                    e.flatten_ir_types(ptr_ty, int_width, out);
                 }
             }
         }
     }
 
-    fn elem_size_bytes(&self) -> i64 {
+    fn elem_size_bytes(&self, int_width: IntWidth) -> i64 {
         match self {
             Self::Unit | Self::Bool | Self::U8 => 1,
             Self::U32 => 4,
-            Self::Int | Self::U64 | Self::Float | Self::Array(_) => 8,
+            Self::Int => match int_width {
+                IntWidth::I64 => 8,
+                IntWidth::I128 => 16,
+            },
+            Self::U64 | Self::Float | Self::Array(_) => 8,
             Self::Tuple(_) => 8,
         }
     }
+}
+
+fn int_ir_type(int_width: IntWidth) -> Type {
+    match int_width {
+        IntWidth::I64 => types::I64,
+        IntWidth::I128 => types::I128,
+    }
+}
+
+fn emit_i128_const(builder: &mut FunctionBuilder<'_>, val: i128) -> Value {
+    let lo = builder.ins().iconst(types::I64, val as u64 as i64);
+    let hi = builder.ins().iconst(types::I64, (val >> 64) as u64 as i64);
+    builder.ins().iconcat(lo, hi)
+}
+
+fn emit_int_const(builder: &mut FunctionBuilder<'_>, ir_ty: Type, val: i128) -> Value {
+    if ir_ty == types::I128 {
+        emit_i128_const(builder, val)
+    } else {
+        builder.ins().iconst(ir_ty, val as i64)
+    }
+}
+
+fn ret_uses_sret(ret_flat: &[Type]) -> bool {
+    let words: usize = ret_flat.iter().map(|t| if t.bits() > 64 { 2 } else { 1 }).sum();
+    words > 2
+}
+
+/// Computes aligned byte offsets and total stack-slot size for flattened scalar values.
+/// For `<= 64`-bit scalars this matches the legacy 8-byte stride exactly; `I128` gets 16-byte
+/// size and alignment.
+fn layout_flat_types(flat: &[Type]) -> (Vec<i32>, u32) {
+    let mut offsets = Vec::with_capacity(flat.len());
+    let mut cursor: u32 = 0;
+    let mut max_align: u32 = 8;
+    for &ty in flat {
+        let size = ty.bytes().max(8);
+        let align = if size >= 16 { 16 } else { 8 };
+        if align > max_align {
+            max_align = align;
+        }
+        cursor = cursor.next_multiple_of(align);
+        offsets.push(cursor as i32);
+        cursor += size;
+    }
+    let total = cursor.next_multiple_of(max_align).max(8);
+    (offsets, total)
+}
+
+/// Splits `types::I128` into two `types::I64` ABI words so Cranelift x86-64 never requires LLVM
+/// ABI extensions for function arguments or non-sret return values.
+fn flatten_abi_types(flat: &[Type], out: &mut Vec<Type>) {
+    for &ty in flat {
+        if ty == types::I128 {
+            out.push(types::I64);
+            out.push(types::I64);
+        } else {
+            out.push(ty);
+        }
+    }
+}
+
+fn split_abi_values(builder: &mut FunctionBuilder<'_>, flat_vals: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(flat_vals.len());
+    for &v in flat_vals {
+        if builder.func.dfg.value_type(v) == types::I128 {
+            let (lo, hi) = builder.ins().isplit(v);
+            out.push(lo);
+            out.push(hi);
+        } else {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn join_abi_values(
+    builder: &mut FunctionBuilder<'_>,
+    flat_tys: &[Type],
+    abi_vals: &[Value],
+) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(flat_tys.len());
+    let mut cursor = 0usize;
+    for &ty in flat_tys {
+        if ty == types::I128 {
+            let lo = *abi_vals
+                .get(cursor)
+                .ok_or_else(|| "missing low I64 ABI word for I128".to_string())?;
+            let hi = *abi_vals
+                .get(cursor + 1)
+                .ok_or_else(|| "missing high I64 ABI word for I128".to_string())?;
+            cursor += 2;
+            out.push(builder.ins().iconcat(lo, hi));
+        } else {
+            let v = *abi_vals
+                .get(cursor)
+                .ok_or_else(|| "missing flattened ABI value".to_string())?;
+            cursor += 1;
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+fn sadd_overflow_i128(builder: &mut FunctionBuilder<'_>, a: Value, b: Value) -> (Value, Value) {
+    let sum = builder.ins().iadd(a, b);
+    let t1 = builder.ins().bxor(a, sum);
+    let t2 = builder.ins().bxor(b, sum);
+    let both = builder.ins().band(t1, t2);
+    let zero = emit_i128_const(builder, 0);
+    let ovf = builder.ins().icmp(IntCC::SignedLessThan, both, zero);
+    (sum, ovf)
+}
+
+fn ssub_overflow_i128(builder: &mut FunctionBuilder<'_>, a: Value, b: Value) -> (Value, Value) {
+    let diff = builder.ins().isub(a, b);
+    let t1 = builder.ins().bxor(a, b);
+    let t2 = builder.ins().bxor(a, diff);
+    let both = builder.ins().band(t1, t2);
+    let zero = emit_i128_const(builder, 0);
+    let ovf = builder.ins().icmp(IntCC::SignedLessThan, both, zero);
+    (diff, ovf)
 }
 
 #[derive(Debug, Clone)]
@@ -1116,6 +1340,54 @@ impl RuntimeImports {
         self.get_or_declare(module, "qme_rt_div_overflow_panic", &[], &[])
     }
 
+    fn smul_i128_ovf(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_smul_i128_ovf",
+            &[
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                self.ptr_ty,
+                self.ptr_ty,
+            ],
+            &[types::I8],
+        )
+    }
+
+    fn sdiv_i128(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_sdiv_i128",
+            &[
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                self.ptr_ty,
+                self.ptr_ty,
+            ],
+            &[],
+        )
+    }
+
+    fn srem_i128(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_srem_i128",
+            &[
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                self.ptr_ty,
+                self.ptr_ty,
+            ],
+            &[],
+        )
+    }
+
     fn array_alloc(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
         self.get_or_declare(
             module,
@@ -1130,6 +1402,15 @@ impl RuntimeImports {
             module,
             "qme_rt_array_fill_i64",
             &[types::I64, types::I64],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn array_fill_i128(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_array_fill_i128",
+            &[types::I64, types::I64, types::I64],
             &[self.ptr_ty],
         )
     }
@@ -1167,6 +1448,15 @@ impl RuntimeImports {
 
     fn print_i64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
         self.get_or_declare(module, "qme_rt_print_i64", &[types::I64], &[])
+    }
+
+    fn print_i128(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_print_i128",
+            &[types::I64, types::I64],
+            &[],
+        )
     }
 
     fn print_u64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
@@ -1513,6 +1803,7 @@ struct FnLowerer<'a, 'b> {
     fn_sigs: &'a BTreeMap<String, FnSigInfo>,
     allocating_fns: &'a BTreeSet<String>,
     ptr_ty: Type,
+    int_width: IntWidth,
     ret_ty: ClType,
     sret_ptr: Option<Value>,
     fn_scope_mark: Option<Value>,
@@ -1524,6 +1815,10 @@ struct FnLowerer<'a, 'b> {
 }
 
 impl FnLowerer<'_, '_> {
+    fn int_ir_ty(&self) -> Type {
+        int_ir_type(self.int_width)
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
     }
@@ -1645,7 +1940,7 @@ impl FnLowerer<'_, '_> {
             | ClType::Int
             | ClType::Float
             | ClType::Array(_) => {
-                let ir_ty = ty.ir_scalar_type(self.ptr_ty)?;
+                let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
                 let var = self.builder.declare_var(ir_ty);
                 Ok(VarSlot::Scalar(var))
             }
@@ -1705,14 +2000,19 @@ impl FnLowerer<'_, '_> {
         let mut flat = Vec::new();
         val.flatten_values(&mut flat);
         if let Some(sret) = self.sret_ptr {
-            for (i, v) in flat.iter().enumerate() {
+            let mut flat_tys = Vec::new();
+            self.ret_ty
+                .flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_tys);
+            let (offsets, _) = layout_flat_types(&flat_tys);
+            for (v, off) in flat.iter().zip(offsets.iter()) {
                 self.builder
                     .ins()
-                    .store(MemFlagsData::trusted(), *v, sret, (i as i32) * 8);
+                    .store(MemFlagsData::trusted(), *v, sret, *off);
             }
             self.builder.ins().return_(&[]);
         } else {
-            self.builder.ins().return_(&flat);
+            let abi_ret = split_abi_values(self.builder, &flat);
+            self.builder.ins().return_(&abi_ret);
         }
         self.terminated = true;
         Ok(())
@@ -1740,13 +2040,20 @@ impl FnLowerer<'_, '_> {
 
         // Bind function parameters from entry block params (skipping hidden sret pointer if present).
         let block_params: Vec<Value> = self.builder.block_params(entry_block).to_vec();
-        let mut cursor = 0usize;
-        if uses_sret {
+        let abi_params = if uses_sret {
             self.sret_ptr = Some(block_params[0]);
-            cursor = 1;
+            &block_params[1..]
+        } else {
+            &block_params[..]
+        };
+        let mut flat_param_tys = Vec::new();
+        for p_ty in param_tys {
+            p_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_param_tys);
         }
+        let joined_params = join_abi_values(self.builder, &flat_param_tys, abi_params)?;
+        let mut cursor = 0usize;
         for (p, p_ty) in f.params.iter().zip(param_tys.iter()) {
-            let val = ClVal::unflatten(p_ty, &block_params, &mut cursor)?;
+            let val = ClVal::unflatten(p_ty, &joined_params, &mut cursor)?;
             self.declare_binding(&p.name, p_ty.clone(), &val)?;
         }
 
@@ -1773,9 +2080,12 @@ impl FnLowerer<'_, '_> {
             ClType::Unit => Ok(ClVal::Unit),
             ClType::Bool | ClType::U8 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I8, 0))),
             ClType::U32 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I32, 0))),
-            ClType::Int | ClType::U64 => {
-                Ok(ClVal::Scalar(self.builder.ins().iconst(types::I64, 0)))
-            }
+            ClType::Int => Ok(ClVal::Scalar(emit_int_const(
+                self.builder,
+                self.int_ir_ty(),
+                0,
+            ))),
+            ClType::U64 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I64, 0))),
             ClType::Float => Ok(ClVal::Scalar(self.builder.ins().f64const(0.0))),
             ClType::Array(_) => Ok(ClVal::Scalar(self.builder.ins().iconst(self.ptr_ty, 0))),
             ClType::Tuple(elems) => {
@@ -1870,7 +2180,7 @@ impl FnLowerer<'_, '_> {
 
         if let Some(ref ty) = merged_ty {
             let mut flat_tys = Vec::new();
-            ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+            ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_tys);
             for ir_ty in flat_tys {
                 self.builder.append_block_param(merge_cl, ir_ty);
             }
@@ -1890,7 +2200,7 @@ impl FnLowerer<'_, '_> {
             let target_ty = merged_ty.clone().unwrap_or(ClType::Unit);
             if !params_added {
                 let mut flat_tys = Vec::new();
-                target_ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+                target_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_tys);
                 for ir_ty in flat_tys {
                     self.builder.append_block_param(merge_cl, ir_ty);
                 }
@@ -1916,7 +2226,7 @@ impl FnLowerer<'_, '_> {
             let target_ty = merged_ty.clone().unwrap_or(ClType::Unit);
             if !params_added {
                 let mut flat_tys = Vec::new();
-                target_ty.flatten_ir_types(self.ptr_ty, &mut flat_tys);
+                target_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_tys);
                 for ir_ty in flat_tys {
                     self.builder.append_block_param(merge_cl, ir_ty);
                 }
@@ -2024,10 +2334,10 @@ impl FnLowerer<'_, '_> {
                 };
                 let arr_ptr = self.read_slot(&slot).as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
-                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
+                let idx_s = idx_val.as_scalar()?;
                 let (val_ty, val) = self.lower_expr(value, Some(&elem_ty))?;
                 let coerced = self.coerce_val(val, &val_ty, &elem_ty)?;
-                self.emit_array_store(arr_ptr, idx_i64, &elem_ty, coerced.as_scalar()?)
+                self.emit_array_store(arr_ptr, idx_s, &idx_ty, &elem_ty, coerced.as_scalar()?)
             }
             Stmt::Return { value, .. } => {
                 let target_ret = self.ret_ty.clone();
@@ -2167,7 +2477,7 @@ impl FnLowerer<'_, '_> {
                     None
                 };
 
-                let iter_var = self.builder.declare_var(types::I64);
+                let iter_var = self.builder.declare_var(self.int_ir_ty());
                 self.builder.def_var(iter_var, start_i64);
 
                 let header_cl = self.builder.create_block();
@@ -2328,9 +2638,9 @@ impl FnLowerer<'_, '_> {
                     Some(t) if t.is_int_like() => t.clone(),
                     _ => ClType::Int,
                 };
-                let ir_ty = target_ty.ir_scalar_type(self.ptr_ty)?;
-                // Truncating bit-preserving cast supports full U64 range up to `u64::MAX`.
-                let v = self.builder.ins().iconst(ir_ty, *n as i64);
+                let ir_ty = target_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
+                // Full-width I128 literals use iconcat; <=64-bit literals preserve full U64 bit pattern.
+                let v = emit_int_const(self.builder, ir_ty, *n);
                 Ok((target_ty, ClVal::Scalar(v)))
             }
             Expr::Float(s, _) => {
@@ -2356,8 +2666,10 @@ impl FnLowerer<'_, '_> {
                             Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fneg(s))))
                         } else if ty.is_int_like() {
                             let ir_ty = self.builder.func.dfg.value_type(s);
-                            let zero = self.builder.ins().iconst(ir_ty, 0);
-                            let (res, ovf) = if ty.is_unsigned() {
+                            let zero = emit_int_const(self.builder, ir_ty, 0);
+                            let (res, ovf) = if ir_ty == types::I128 {
+                                ssub_overflow_i128(self.builder, zero, s)
+                            } else if ty.is_unsigned() {
                                 self.builder.ins().usub_overflow(zero, s)
                             } else {
                                 self.builder.ins().ssub_overflow(zero, s)
@@ -2407,8 +2719,7 @@ impl FnLowerer<'_, '_> {
                 };
                 let arr_ptr = base_val.as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
-                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
-                let loaded = self.emit_array_load(arr_ptr, idx_i64, &elem_ty)?;
+                let loaded = self.emit_array_load(arr_ptr, idx_val.as_scalar()?, &idx_ty, &elem_ty)?;
                 Ok((elem_ty, ClVal::Scalar(loaded)))
             }
             Expr::Tuple(elems, _) => {
@@ -2467,7 +2778,7 @@ impl FnLowerer<'_, '_> {
                 let esz_val = self
                     .builder
                     .ins()
-                    .iconst(types::I64, final_elem_ty.elem_size_bytes());
+                    .iconst(types::I64, final_elem_ty.elem_size_bytes(self.int_width));
                 let alloc_id = self.runtime.array_alloc(self.module)?;
                 let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
                 let call = self.builder.ins().call(alloc_ref, &[len_val, esz_val]);
@@ -2654,7 +2965,7 @@ impl FnLowerer<'_, '_> {
         }
 
         // Integer arithmetic, bitwise, and comparisons.
-        let common = common_int_type(&lt, &rt)?;
+        let common = common_int_type(&lt, &rt, self.int_width)?;
         let li = self.coerce_int(l_s, &lt, &common)?;
         let ri = self.coerce_int(r_s, &rt, &common)?;
         let unsigned = common.is_unsigned();
@@ -2673,33 +2984,102 @@ impl FnLowerer<'_, '_> {
                 Ok((common, ClVal::Scalar(self.builder.ins().imul(li, ri))))
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                let ins = self.builder.ins();
-                let (res, ovf) = match (op, unsigned) {
-                    (BinOp::Add, false) => ins.sadd_overflow(li, ri),
-                    (BinOp::Add, true) => ins.uadd_overflow(li, ri),
-                    (BinOp::Sub, false) => ins.ssub_overflow(li, ri),
-                    (BinOp::Sub, true) => ins.usub_overflow(li, ri),
-                    (_, false) => ins.smul_overflow(li, ri),
-                    (_, true) => ins.umul_overflow(li, ri),
+                let common_ir_ty = common.ir_scalar_type(self.ptr_ty, self.int_width)?;
+                let (res, ovf) = if common_ir_ty == types::I128 {
+                    match op {
+                        BinOp::Add => sadd_overflow_i128(self.builder, li, ri),
+                        BinOp::Sub => ssub_overflow_i128(self.builder, li, ri),
+                        _ => {
+                            let (a_lo, a_hi) = self.builder.ins().isplit(li);
+                            let (b_lo, b_hi) = self.builder.ins().isplit(ri);
+                            let out_lo_slot = self.builder.create_sized_stack_slot(
+                                StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3),
+                            );
+                            let out_hi_slot = self.builder.create_sized_stack_slot(
+                                StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3),
+                            );
+                            let out_lo_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_lo_slot, 0);
+                            let out_hi_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_hi_slot, 0);
+                            let id = self.runtime.smul_i128_ovf(self.module)?;
+                            let fref = self.module.declare_func_in_func(id, self.builder.func);
+                            let call = self.builder.ins().call(
+                                fref,
+                                &[a_lo, a_hi, b_lo, b_hi, out_lo_ptr, out_hi_ptr],
+                            );
+                            let ovf = self.builder.inst_results(call)[0];
+                            let r_lo = self.builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                out_lo_ptr,
+                                0,
+                            );
+                            let r_hi = self.builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                out_hi_ptr,
+                                0,
+                            );
+                            let prod = self.builder.ins().iconcat(r_lo, r_hi);
+                            (prod, ovf)
+                        }
+                    }
+                } else {
+                    let ins = self.builder.ins();
+                    match (op, unsigned) {
+                        (BinOp::Add, false) => ins.sadd_overflow(li, ri),
+                        (BinOp::Add, true) => ins.uadd_overflow(li, ri),
+                        (BinOp::Sub, false) => ins.ssub_overflow(li, ri),
+                        (BinOp::Sub, true) => ins.usub_overflow(li, ri),
+                        (_, false) => ins.smul_overflow(li, ri),
+                        (_, true) => ins.umul_overflow(li, ri),
+                    }
                 };
                 self.emit_overflow_trap(ovf)?;
                 Ok((common, ClVal::Scalar(res)))
             }
-            BinOp::Div => {
+            BinOp::Div | BinOp::Rem => {
                 self.emit_div_checks(li, ri, &common, unsigned)?;
-                let res = if unsigned {
-                    self.builder.ins().udiv(li, ri)
+                let common_ir_ty = common.ir_scalar_type(self.ptr_ty, self.int_width)?;
+                let res = if common_ir_ty == types::I128 {
+                    let (a_lo, a_hi) = self.builder.ins().isplit(li);
+                    let (b_lo, b_hi) = self.builder.ins().isplit(ri);
+                    let out_lo_slot = self.builder.create_sized_stack_slot(
+                        StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3),
+                    );
+                    let out_hi_slot = self.builder.create_sized_stack_slot(
+                        StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3),
+                    );
+                    let out_lo_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_lo_slot, 0);
+                    let out_hi_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_hi_slot, 0);
+                    let id = if matches!(op, BinOp::Div) {
+                        self.runtime.sdiv_i128(self.module)?
+                    } else {
+                        self.runtime.srem_i128(self.module)?
+                    };
+                    let fref = self.module.declare_func_in_func(id, self.builder.func);
+                    self.builder
+                        .ins()
+                        .call(fref, &[a_lo, a_hi, b_lo, b_hi, out_lo_ptr, out_hi_ptr]);
+                    let r_lo = self.builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        out_lo_ptr,
+                        0,
+                    );
+                    let r_hi = self.builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        out_hi_ptr,
+                        0,
+                    );
+                    self.builder.ins().iconcat(r_lo, r_hi)
                 } else {
-                    self.builder.ins().sdiv(li, ri)
-                };
-                Ok((common, ClVal::Scalar(res)))
-            }
-            BinOp::Rem => {
-                self.emit_div_checks(li, ri, &common, unsigned)?;
-                let res = if unsigned {
-                    self.builder.ins().urem(li, ri)
-                } else {
-                    self.builder.ins().srem(li, ri)
+                    match (op, unsigned) {
+                        (BinOp::Div, true) => self.builder.ins().udiv(li, ri),
+                        (BinOp::Div, false) => self.builder.ins().sdiv(li, ri),
+                        (_, true) => self.builder.ins().urem(li, ri),
+                        (_, false) => self.builder.ins().srem(li, ri),
+                    }
                 };
                 Ok((common, ClVal::Scalar(res)))
             }
@@ -2778,8 +3158,8 @@ impl FnLowerer<'_, '_> {
         ty: &ClType,
         unsigned: bool,
     ) -> Result<(), String> {
-        let ir_ty = ty.ir_scalar_type(self.ptr_ty)?;
-        let zero = self.builder.ins().iconst(ir_ty, 0);
+        let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
+        let zero = emit_int_const(self.builder, ir_ty, 0);
         let nonzero = self.builder.ins().icmp(IntCC::NotEqual, divisor, zero);
         let ok_blk = self.builder.create_block();
         let zero_blk = self.builder.create_block();
@@ -2799,13 +3179,14 @@ impl FnLowerer<'_, '_> {
         self.terminated = false;
 
         if !unsigned {
-            let min_const = match ir_ty {
-                types::I8 => i64::from(i8::MIN),
-                types::I32 => i64::from(i32::MIN),
-                _ => i64::MIN,
+            let min_const: i128 = match ir_ty {
+                types::I8 => i128::from(i8::MIN),
+                types::I32 => i128::from(i32::MIN),
+                types::I128 => i128::MIN,
+                _ => i128::from(i64::MIN),
             };
-            let min_val = self.builder.ins().iconst(ir_ty, min_const);
-            let neg_one = self.builder.ins().iconst(ir_ty, -1);
+            let min_val = emit_int_const(self.builder, ir_ty, min_const);
+            let neg_one = emit_int_const(self.builder, ir_ty, -1);
             let is_min = self.builder.ins().icmp(IntCC::Equal, dividend, min_val);
             let is_neg1 = self.builder.ins().icmp(IntCC::Equal, divisor, neg_one);
             let is_ovf = self.builder.ins().band(is_min, is_neg1);
@@ -2834,13 +3215,19 @@ impl FnLowerer<'_, '_> {
         if !self.overflow_trap {
             return Ok(());
         }
-        let ovf_blk = self.builder.create_block();
+        self.emit_domain_trap(ovf)
+    }
+
+    /// Unconditionally branches to a cold `qme_rt_int_overflow_panic` (exit 101) block when
+    /// `cond != 0`, ignoring `self.overflow_trap`. Used for intrinsic domain validation.
+    fn emit_domain_trap(&mut self, cond: Value) -> Result<(), String> {
+        let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
-        self.builder.set_cold_block(ovf_blk);
-        self.builder.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
-        self.builder.seal_block(ovf_blk);
+        self.builder.set_cold_block(trap_blk);
+        self.builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
+        self.builder.seal_block(trap_blk);
         self.builder.seal_block(ok_blk);
-        self.builder.switch_to_block(ovf_blk);
+        self.builder.switch_to_block(trap_blk);
         let id = self.runtime.int_overflow_panic(self.module)?;
         let fref = self.module.declare_func_in_func(id, self.builder.func);
         self.builder.ins().call(fref, &[]);
@@ -2874,9 +3261,10 @@ impl FnLowerer<'_, '_> {
                 return Ok((ClType::Float, ClVal::Scalar(f)));
             }
             ("float_to_int", 1) => {
+                let ir_ty = self.int_ir_ty();
                 let (t, v) = self.lower_expr(&args[0], Some(&ClType::Float))?;
                 let f = self.coerce_to_f64(v.as_scalar()?, &t)?;
-                let i = self.builder.ins().fcvt_to_sint_sat(types::I64, f);
+                let i = self.builder.ins().fcvt_to_sint_sat(ir_ty, f);
                 return Ok((ClType::Int, ClVal::Scalar(i)));
             }
             ("declassify_ct", 1) => {
@@ -2884,7 +3272,19 @@ impl FnLowerer<'_, '_> {
             }
             ("Array::fill", 2) => {
                 let (len_ty, len_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let len_i64 = self.coerce_int(len_val.as_scalar()?, &len_ty, &ClType::Int)?;
+                let len_s = len_val.as_scalar()?;
+                if self.int_width == IntWidth::I128 && matches!(len_ty, ClType::Int) {
+                    let zero = emit_int_const(self.builder, types::I128, 0);
+                    let max_len = emit_int_const(self.builder, types::I128, i64::MAX as i128);
+                    let len_neg = self.builder.ins().icmp(IntCC::SignedLessThan, len_s, zero);
+                    let len_ovf = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedGreaterThan, len_s, max_len);
+                    let len_bad = self.builder.ins().bor(len_neg, len_ovf);
+                    self.emit_domain_trap(len_bad)?;
+                }
+                let len_i64 = self.coerce_to_i64(len_s, &len_ty)?;
                 let elem_hint = match hint {
                     Some(ClType::Array(et)) => Some((**et).clone()),
                     _ => None,
@@ -2894,20 +3294,44 @@ impl FnLowerer<'_, '_> {
                 let coerced_init = self.coerce_val(init_val, &init_ty, &target_elem_ty)?;
                 let init_s = coerced_init.as_scalar()?;
 
-                let fill_id = match target_elem_ty {
-                    ClType::Int | ClType::U64 => self.runtime.array_fill_i64(self.module)?,
-                    ClType::Float => self.runtime.array_fill_f64(self.module)?,
-                    ClType::U32 => self.runtime.array_fill_i32(self.module)?,
-                    ClType::Bool | ClType::U8 => self.runtime.array_fill_i8(self.module)?,
+                let ptr = match target_elem_ty {
+                    ClType::Int if self.int_width == IntWidth::I128 => {
+                        let (lo, hi) = self.builder.ins().isplit(init_s);
+                        let fill_id = self.runtime.array_fill_i128(self.module)?;
+                        let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                        let call = self.builder.ins().call(fill_ref, &[len_i64, lo, hi]);
+                        self.builder.inst_results(call)[0]
+                    }
+                    ClType::Int | ClType::U64 => {
+                        let fill_id = self.runtime.array_fill_i64(self.module)?;
+                        let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                        let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
+                        self.builder.inst_results(call)[0]
+                    }
+                    ClType::Float => {
+                        let fill_id = self.runtime.array_fill_f64(self.module)?;
+                        let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                        let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
+                        self.builder.inst_results(call)[0]
+                    }
+                    ClType::U32 => {
+                        let fill_id = self.runtime.array_fill_i32(self.module)?;
+                        let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                        let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
+                        self.builder.inst_results(call)[0]
+                    }
+                    ClType::Bool | ClType::U8 => {
+                        let fill_id = self.runtime.array_fill_i8(self.module)?;
+                        let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
+                        let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
+                        self.builder.inst_results(call)[0]
+                    }
                     ref other => {
                         return Err(format!(
                             "Array::fill unsupported element type `{other:?}`"
                         ));
                     }
                 };
-                let fill_ref = self.module.declare_func_in_func(fill_id, self.builder.func);
-                let call = self.builder.ins().call(fill_ref, &[len_i64, init_s]);
-                let ptr = self.builder.inst_results(call)[0];
                 return Ok((
                     ClType::Array(Box::new(target_elem_ty)),
                     ClVal::Scalar(ptr),
@@ -2919,12 +3343,13 @@ impl FnLowerer<'_, '_> {
                     return Err(format!("Array::len expected Array, got `{arr_ty:?}`"));
                 }
                 let ptr = arr_val.as_scalar()?;
-                let len = self.builder.ins().load(
+                let len_i64 = self.builder.ins().load(
                     types::I64,
                     MemFlagsData::trusted().with_readonly(),
                     ptr,
                     0,
                 );
+                let len = self.extend_i64_to_int(len_i64);
                 return Ok((ClType::Int, ClVal::Scalar(len)));
             }
             ("Array::clone", 1) => {
@@ -2940,15 +3365,57 @@ impl FnLowerer<'_, '_> {
                 return Ok((arr_ty, ClVal::Scalar(cloned)));
             }
             ("carry_split", 2) => {
+                let ir_ty = self.int_ir_ty();
                 let (xt, xv) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let x_i64 = self.coerce_int(xv.as_scalar()?, &xt, &ClType::Int)?;
+                let x = self.coerce_int(xv.as_scalar()?, &xt, &ClType::Int)?;
                 let (wt, wv) = self.lower_expr(&args[1], Some(&ClType::Int))?;
-                let w_i64 = self.coerce_int(wv.as_scalar()?, &wt, &ClType::Int)?;
-                let one = self.builder.ins().iconst(types::I64, 1);
-                let shifted = self.builder.ins().ishl(one, w_i64);
+                let w = self.coerce_int(wv.as_scalar()?, &wt, &ClType::Int)?;
+                let one = emit_int_const(self.builder, ir_ty, 1);
+                let shifted = self.builder.ins().ishl(one, w);
                 let mask = self.builder.ins().isub(shifted, one);
-                let lo = self.builder.ins().band(x_i64, mask);
-                let hi = self.builder.ins().sshr(x_i64, w_i64);
+                let lo = self.builder.ins().band(x, mask);
+                let hi = self.builder.ins().sshr(x, w);
+                return Ok((
+                    ClType::Tuple(vec![ClType::Int, ClType::Int]),
+                    ClVal::Tuple(vec![ClVal::Scalar(lo), ClVal::Scalar(hi)]),
+                ));
+            }
+            ("carry_split_signed", 2) => {
+                // Centered signed carry split matching `eval.rs` and `codegen_rust.rs`:
+                // modulus = 1 << w, half = 1 << (w - 1).
+                // Since modulus is a power of two, x.rem_euclid(modulus) == x & (modulus - 1)
+                // and x.div_euclid(modulus) == x >> w (arithmetic shift right).
+                let ir_ty = self.int_ir_ty();
+                let (xt, xv) = self.lower_expr(&args[0], Some(&ClType::Int))?;
+                let x = self.coerce_int(xv.as_scalar()?, &xt, &ClType::Int)?;
+                let (wt, wv) = self.lower_expr(&args[1], Some(&ClType::Int))?;
+                let w = self.coerce_int(wv.as_scalar()?, &wt, &ClType::Int)?;
+                let one = emit_int_const(self.builder, ir_ty, 1);
+                let max_w = emit_int_const(self.builder, ir_ty, (ir_ty.bits() as i128) - 2);
+                let w_too_small = self.builder.ins().icmp(IntCC::SignedLessThan, w, one);
+                let w_too_large = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, w, max_w);
+                let w_bad = self.builder.ins().bor(w_too_small, w_too_large);
+                self.emit_domain_trap(w_bad)?;
+                let modulus = self.builder.ins().ishl(one, w);
+                let w_minus_1 = self.builder.ins().isub(w, one);
+                let half = self.builder.ins().ishl(one, w_minus_1);
+                let mask = self.builder.ins().isub(modulus, one);
+                let lo0 = self.builder.ins().band(x, mask);
+                let hi0 = self.builder.ins().sshr(x, w);
+                let need_adj = self.builder.ins().icmp(IntCC::SignedGreaterThan, lo0, half);
+                let lo_adj = self.builder.ins().isub(lo0, modulus);
+                let (hi_sum, hi_ovf) = if ir_ty == types::I128 {
+                    sadd_overflow_i128(self.builder, hi0, one)
+                } else {
+                    self.builder.ins().sadd_overflow(hi0, one)
+                };
+                let hi_trap = self.builder.ins().band(need_adj, hi_ovf);
+                self.emit_overflow_trap(hi_trap)?;
+                let lo = self.builder.ins().select(need_adj, lo_adj, lo0);
+                let hi = self.builder.ins().select(need_adj, hi_sum, hi0);
                 return Ok((
                     ClType::Tuple(vec![ClType::Int, ClType::Int]),
                     ClVal::Tuple(vec![ClVal::Scalar(lo), ClVal::Scalar(hi)]),
@@ -2972,41 +3439,57 @@ impl FnLowerer<'_, '_> {
         }
 
         let mut flat_args = Vec::new();
-        let mut sret_addr_and_types: Option<(Value, Vec<Type>)> = None;
+        let mut sret_addr_and_layout: Option<(Value, Vec<Type>, Vec<i32>)> = None;
         if sig_info.uses_sret {
             let mut ret_flat = Vec::new();
-            sig_info.ret_ty.flatten_ir_types(self.ptr_ty, &mut ret_flat);
+            sig_info
+                .ret_ty
+                .flatten_ir_types(self.ptr_ty, self.int_width, &mut ret_flat);
+            let (offsets, total_size) = layout_flat_types(&ret_flat);
+            let align_shift = if ret_flat.iter().any(|t| t.bits() > 64) {
+                4
+            } else {
+                3
+            };
             let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                (ret_flat.len() as u32) * 8,
-                3,
+                total_size,
+                align_shift,
             ));
             let addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
             flat_args.push(addr);
-            sret_addr_and_types = Some((addr, ret_flat));
+            sret_addr_and_layout = Some((addr, ret_flat, offsets));
         }
+        let mut param_flat_vals = Vec::new();
         for (arg_expr, param_ty) in args.iter().zip(sig_info.param_tys.iter()) {
             let (at, av) = self.lower_expr(arg_expr, Some(param_ty))?;
             let coerced = self.coerce_val(av, &at, param_ty)?;
-            coerced.flatten_values(&mut flat_args);
+            coerced.flatten_values(&mut param_flat_vals);
         }
+        let abi_param_vals = split_abi_values(self.builder, &param_flat_vals);
+        flat_args.extend(abi_param_vals);
 
         let callee_ref = self
             .module
             .declare_func_in_func(sig_info.func_id, self.builder.func);
         let call = self.builder.ins().call(callee_ref, &flat_args);
-        let results: Vec<Value> = if let Some((addr, ret_flat)) = sret_addr_and_types {
+        let results: Vec<Value> = if let Some((addr, ret_flat, offsets)) = sret_addr_and_layout {
             ret_flat
                 .iter()
-                .enumerate()
-                .map(|(i, &ir_ty)| {
+                .zip(offsets.iter())
+                .map(|(&ir_ty, &off)| {
                     self.builder
                         .ins()
-                        .load(ir_ty, MemFlagsData::trusted(), addr, (i as i32) * 8)
+                        .load(ir_ty, MemFlagsData::trusted(), addr, off)
                 })
                 .collect()
         } else {
-            self.builder.inst_results(call).to_vec()
+            let mut ret_flat_tys = Vec::new();
+            sig_info
+                .ret_ty
+                .flatten_ir_types(self.ptr_ty, self.int_width, &mut ret_flat_tys);
+            let abi_results = self.builder.inst_results(call).to_vec();
+            join_abi_values(self.builder, &ret_flat_tys, &abi_results)?
         };
         let mut cursor = 0usize;
         let ret_val = ClVal::unflatten(&sig_info.ret_ty, &results, &mut cursor)?;
@@ -3023,29 +3506,34 @@ impl FnLowerer<'_, '_> {
         match (&recv_ty, method) {
             (ClType::Array(_), "len") if args.is_empty() => {
                 let ptr = recv_val.as_scalar()?;
-                let len = self.builder.ins().load(
+                let len_i64 = self.builder.ins().load(
                     types::I64,
                     MemFlagsData::trusted().with_readonly(),
                     ptr,
                     0,
                 );
+                let len = self.extend_i64_to_int(len_i64);
                 Ok((ClType::Int, ClVal::Scalar(len)))
             }
             (ClType::Array(_), "borrow") => Ok((recv_ty, recv_val)),
             (ClType::Array(elem_ty), "get") if args.len() == 1 => {
                 let ptr = recv_val.as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
-                let loaded = self.emit_array_load(ptr, idx_i64, elem_ty)?;
+                let loaded = self.emit_array_load(ptr, idx_val.as_scalar()?, &idx_ty, elem_ty)?;
                 Ok(((**elem_ty).clone(), ClVal::Scalar(loaded)))
             }
             (ClType::Array(elem_ty), "set_inplace") if args.len() == 2 => {
                 let ptr = recv_val.as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let idx_i64 = self.coerce_int(idx_val.as_scalar()?, &idx_ty, &ClType::Int)?;
                 let (val_ty, val) = self.lower_expr(&args[1], Some(elem_ty))?;
                 let coerced = self.coerce_val(val, &val_ty, elem_ty)?;
-                self.emit_array_store(ptr, idx_i64, elem_ty, coerced.as_scalar()?)?;
+                self.emit_array_store(
+                    ptr,
+                    idx_val.as_scalar()?,
+                    &idx_ty,
+                    elem_ty,
+                    coerced.as_scalar()?,
+                )?;
                 Ok((recv_ty, ClVal::Scalar(ptr)))
             }
             _ => Err(format!(
@@ -3054,18 +3542,37 @@ impl FnLowerer<'_, '_> {
         }
     }
 
-    fn emit_bounds_check(&mut self, arr_ptr: Value, idx_i64: Value) -> Result<(), String> {
-        let len = self.builder.ins().load(
+    fn emit_bounds_check(
+        &mut self,
+        arr_ptr: Value,
+        idx: Value,
+        idx_ty: &ClType,
+    ) -> Result<Value, String> {
+        let len_i64 = self.builder.ins().load(
             types::I64,
             MemFlagsData::trusted().with_readonly(),
             arr_ptr,
             0,
         );
-        // Single unsigned comparison verifies `0 <= idx < len` (negative indices wrap >= 2^63).
-        let in_bounds = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, idx_i64, len);
+        let ir_ty = idx_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
+        let (in_bounds, idx_i64) = if ir_ty == types::I128 {
+            // Check full 128-bit range `0 <= idx < len` before narrowing to I64.
+            let len_i128 = self.builder.ins().sextend(types::I128, len_i64);
+            let ok = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, idx, len_i128);
+            let reduced = self.builder.ins().ireduce(types::I64, idx);
+            (ok, reduced)
+        } else {
+            let idx_i64 = self.coerce_to_i64(idx, idx_ty)?;
+            // Single unsigned comparison verifies `0 <= idx < len` (negative indices wrap >= 2^63).
+            let ok = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, idx_i64, len_i64);
+            (ok, idx_i64)
+        };
         let ok_blk = self.builder.create_block();
         let oob_blk = self.builder.create_block();
         self.builder
@@ -3077,12 +3584,12 @@ impl FnLowerer<'_, '_> {
         self.builder.switch_to_block(oob_blk);
         let panic_id = self.runtime.bounds_panic(self.module)?;
         let panic_ref = self.module.declare_func_in_func(panic_id, self.builder.func);
-        self.builder.ins().call(panic_ref, &[idx_i64, len]);
+        self.builder.ins().call(panic_ref, &[idx_i64, len_i64]);
         self.builder.ins().trap(TrapCode::HEAP_OUT_OF_BOUNDS);
 
         self.builder.switch_to_block(ok_blk);
         self.terminated = false;
-        Ok(())
+        Ok(idx_i64)
     }
 
     fn emit_array_elem_addr(
@@ -3091,7 +3598,7 @@ impl FnLowerer<'_, '_> {
         idx_i64: Value,
         elem_ty: &ClType,
     ) -> Value {
-        let esz = elem_ty.elem_size_bytes();
+        let esz = elem_ty.elem_size_bytes(self.int_width);
         let byte_off = if esz == 1 {
             idx_i64
         } else {
@@ -3104,23 +3611,25 @@ impl FnLowerer<'_, '_> {
     fn emit_array_load(
         &mut self,
         arr_ptr: Value,
-        idx_i64: Value,
+        idx: Value,
+        idx_ty: &ClType,
         elem_ty: &ClType,
     ) -> Result<Value, String> {
-        self.emit_bounds_check(arr_ptr, idx_i64)?;
+        let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
-        let ir_ty = elem_ty.ir_scalar_type(self.ptr_ty)?;
+        let ir_ty = elem_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
         Ok(self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, 0))
     }
 
     fn emit_array_store(
         &mut self,
         arr_ptr: Value,
-        idx_i64: Value,
+        idx: Value,
+        idx_ty: &ClType,
         elem_ty: &ClType,
         val: Value,
     ) -> Result<(), String> {
-        self.emit_bounds_check(arr_ptr, idx_i64)?;
+        let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
         self.emit_array_store_unchecked(arr_ptr, idx_i64, elem_ty, val)
     }
 
@@ -3165,8 +3674,8 @@ impl FnLowerer<'_, '_> {
     }
 
     fn coerce_int(&mut self, val: Value, from: &ClType, to: &ClType) -> Result<Value, String> {
-        let from_ty = from.ir_scalar_type(self.ptr_ty)?;
-        let to_ty = to.ir_scalar_type(self.ptr_ty)?;
+        let from_ty = from.ir_scalar_type(self.ptr_ty, self.int_width)?;
+        let to_ty = to.ir_scalar_type(self.ptr_ty, self.int_width)?;
         if from_ty == to_ty {
             return Ok(val);
         }
@@ -3181,15 +3690,37 @@ impl FnLowerer<'_, '_> {
         }
     }
 
+    fn coerce_to_i64(&mut self, val: Value, from: &ClType) -> Result<Value, String> {
+        let from_ty = from.ir_scalar_type(self.ptr_ty, self.int_width)?;
+        if from_ty == types::I64 {
+            Ok(val)
+        } else if from_ty.bits() > 64 {
+            Ok(self.builder.ins().ireduce(types::I64, val))
+        } else if from.is_unsigned() {
+            Ok(self.builder.ins().uextend(types::I64, val))
+        } else {
+            Ok(self.builder.ins().sextend(types::I64, val))
+        }
+    }
+
+    fn extend_i64_to_int(&mut self, val_i64: Value) -> Value {
+        if self.int_width == IntWidth::I128 {
+            self.builder.ins().sextend(types::I128, val_i64)
+        } else {
+            val_i64
+        }
+    }
+
     fn coerce_to_bool(&mut self, val: Value, from: &ClType) -> Result<Value, String> {
         if *from == ClType::Bool {
             return Ok(val);
         }
         if from.is_int_like() {
-            let zero = self
-                .builder
-                .ins()
-                .iconst(from.ir_scalar_type(self.ptr_ty)?, 0);
+            let zero = emit_int_const(
+                self.builder,
+                from.ir_scalar_type(self.ptr_ty, self.int_width)?,
+                0,
+            );
             return Ok(self.builder.ins().icmp(IntCC::NotEqual, val, zero));
         }
         Err(format!("expected Bool condition, got `{from:?}`"))
@@ -3210,13 +3741,20 @@ impl FnLowerer<'_, '_> {
 }
 
 /// Resolves the common integer operand type, preserving unsignedness when an unsigned type
-/// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal.
-fn common_int_type(a: &ClType, b: &ClType) -> Result<ClType, String> {
+/// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal. Under `IntWidth::I128`,
+/// mixing `U64` with `Int` (`I128`) widens `U64` to `I128` rather than truncating `I128`.
+fn common_int_type(a: &ClType, b: &ClType, int_width: IntWidth) -> Result<ClType, String> {
     if !a.is_int_like() || !b.is_int_like() {
         return Err(format!("expected integer operands, got `{a:?}` and `{b:?}`"));
     }
     if a == b {
         return Ok(a.clone());
+    }
+    if int_width == IntWidth::I128
+        && ((matches!(a, ClType::U64) && matches!(b, ClType::Int))
+            || (matches!(a, ClType::Int) && matches!(b, ClType::U64)))
+    {
+        return Ok(ClType::Int);
     }
     if matches!(a, ClType::U64) || matches!(b, ClType::U64) {
         return Ok(ClType::U64);
@@ -3243,6 +3781,7 @@ fn emit_main_wrapper(
     fn_sigs: &BTreeMap<String, FnSigInfo>,
     call_conv: CallConv,
     ptr_ty: Type,
+    int_width: IntWidth,
     entry_name: &str,
 ) -> Result<(), String> {
     let entry_info = fn_sigs
@@ -3276,26 +3815,39 @@ fn emit_main_wrapper(
         let callee_ref = module.declare_func_in_func(entry_info.func_id, builder.func);
         let results: Vec<Value> = if entry_info.uses_sret {
             let mut ret_flat = Vec::new();
-            entry_info.ret_ty.flatten_ir_types(ptr_ty, &mut ret_flat);
+            entry_info
+                .ret_ty
+                .flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
+            let (offsets, total_size) = layout_flat_types(&ret_flat);
+            let align_shift = if ret_flat.iter().any(|t| t.bits() > 64) {
+                4
+            } else {
+                3
+            };
             let slot = builder.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
-                (ret_flat.len() as u32) * 8,
-                3,
+                total_size,
+                align_shift,
             ));
             let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
             builder.ins().call(callee_ref, &[addr]);
             ret_flat
                 .iter()
-                .enumerate()
-                .map(|(i, &ir_ty)| {
+                .zip(offsets.iter())
+                .map(|(&ir_ty, &off)| {
                     builder
                         .ins()
-                        .load(ir_ty, MemFlagsData::trusted(), addr, (i as i32) * 8)
+                        .load(ir_ty, MemFlagsData::trusted(), addr, off)
                 })
                 .collect()
         } else {
             let call = builder.ins().call(callee_ref, &[]);
-            builder.inst_results(call).to_vec()
+            let mut ret_flat_tys = Vec::new();
+            entry_info
+                .ret_ty
+                .flatten_ir_types(ptr_ty, int_width, &mut ret_flat_tys);
+            let abi_results = builder.inst_results(call).to_vec();
+            join_abi_values(&mut builder, &ret_flat_tys, &abi_results)?
         };
         let mut cursor = 0usize;
         let ret_val = ClVal::unflatten(&entry_info.ret_ty, &results, &mut cursor)?;
@@ -3306,6 +3858,7 @@ fn emit_main_wrapper(
                 module,
                 runtime,
                 ptr_ty,
+                int_width,
                 &entry_info.ret_ty,
                 &ret_val,
             )?;
@@ -3339,6 +3892,7 @@ fn emit_print_value(
     module: &mut ObjectModule,
     runtime: &mut RuntimeImports,
     _ptr_ty: Type,
+    int_width: IntWidth,
     ty: &ClType,
     val: &ClVal,
 ) -> Result<(), String> {
@@ -3350,9 +3904,16 @@ fn emit_print_value(
             Ok(())
         }
         (ClType::Int, ClVal::Scalar(v)) => {
-            let id = runtime.print_i64(module)?;
-            let r = module.declare_func_in_func(id, builder.func);
-            builder.ins().call(r, &[*v]);
+            if int_width == IntWidth::I128 {
+                let (lo, hi) = builder.ins().isplit(*v);
+                let id = runtime.print_i128(module)?;
+                let r = module.declare_func_in_func(id, builder.func);
+                builder.ins().call(r, &[lo, hi]);
+            } else {
+                let id = runtime.print_i64(module)?;
+                let r = module.declare_func_in_func(id, builder.func);
+                builder.ins().call(r, &[*v]);
+            }
             Ok(())
         }
         (ClType::U64, ClVal::Scalar(v)) => {
@@ -3390,7 +3951,7 @@ fn emit_print_value(
                     let c_ref = module.declare_func_in_func(c_id, builder.func);
                     builder.ins().call(c_ref, &[]);
                 }
-                emit_print_value(builder, module, runtime, _ptr_ty, et, ev)?;
+                emit_print_value(builder, module, runtime, _ptr_ty, int_width, et, ev)?;
             }
             let rp_id = runtime.print_rparen(module)?;
             let rp_ref = module.declare_func_in_func(rp_id, builder.func);
