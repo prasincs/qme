@@ -66,7 +66,7 @@ fn monoid_op(m: Monoid, a: Int, b: Int) -> Int {
 // ============================================================================
 
 // Topology 1: Scalar sequential exclusive prefix scan.
-fn scan_sequential(monoid: Monoid, xs: unique Array<Int, n>) -> unique Array<Int, n> {
+fn scan_sequential(monoid: Monoid, xs: local Array<Int, n>) -> unique Array<Int, n> {
   let n: Nat = xs.len();
   let mut out: unique Array<Int, n> = Array::fill(n, monoid_id(monoid));
   let mut acc: Int = monoid_id(monoid);
@@ -164,9 +164,9 @@ fn bitonic_sort(xs: unique Array<Int, n>) -> unique Array<Int, n> {
   return a;
 }
 
-fn scans_agree(monoid: Monoid, xs: unique Array<Int, 8>) -> Bool {
+fn scans_agree(monoid: Monoid, xs: local Array<Int, 8>) -> Bool {
   let s1: unique Array<Int, 8> = scan_sequential(monoid, xs);
-  let s2: unique Array<Int, 8> = scan_blelloch(monoid, xs);
+  let s2: unique Array<Int, 8> = scan_blelloch(monoid, Array::clone(xs));
   let mut ok: Bool = true;
   for i in 0..8 {
     if s1[i] != s2[i] {

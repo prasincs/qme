@@ -82,7 +82,7 @@ fn xtime_ct(x: Int) -> Int {
 
 // FIPS-197 AES-256 Key Expansion: 32-byte key -> 15 round keys = 240 bytes (14 rounds).
 // Uses ONLY constant-time `sbox_algebraic_ct` (zero key-dependent table lookups!).
-fn aes256_expand_key(key: unique Array<Int, 32>) -> unique Array<Int, 240> {
+fn aes256_expand_key(key: local Array<Int, 32>) -> unique Array<Int, 240> {
   let mut rk: unique Array<Int, 240> = Array::fill(240, 0);
   for i in 0..32 {
     rk = rk.set_inplace(i, key[i] & 0xFF);
@@ -128,8 +128,8 @@ fn aes256_expand_key(key: unique Array<Int, 32>) -> unique Array<Int, 240> {
 
 // L1 Byte-Oriented FIPS-197 Algebraic AES-256 (16-byte single block).
 fn aes256_encrypt_block_spec(
-  rk: unique Array<Int, 240>,
-  pt: unique Array<Int, 16>,
+  rk: local Array<Int, 240>,
+  pt: local Array<Int, 16>,
 ) -> unique Array<Int, 16> {
   let mut s: unique Array<Int, 16> = Array::fill(16, 0);
   // Initial AddRoundKey (round 0)
@@ -187,7 +187,7 @@ fn aes256_encrypt_block_spec(
 // ============================================================================
 
 // Transpose `blocks` 16-byte AES blocks into 8 bit-planes (AoS -> Bit-SoA).
-fn bitslice_pack(bytes: unique Array<Int, n>, blocks: Nat) -> unique Array<Int, 8> {
+fn bitslice_pack(bytes: local Array<Int, n>, blocks: Nat) -> unique Array<Int, 8> {
   let mut planes: unique Array<Int, 8> = Array::fill(8, 0);
   let total_bytes: Nat = 16 * blocks;
   for idx in 0..total_bytes {
@@ -201,7 +201,7 @@ fn bitslice_pack(bytes: unique Array<Int, n>, blocks: Nat) -> unique Array<Int, 
 }
 
 // Inverse transpose: 8 bit-planes -> `16 * blocks` output bytes (gluing witness!).
-fn bitslice_unpack(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, n> {
+fn bitslice_unpack(planes: local Array<Int, 8>, blocks: Nat) -> unique Array<Int, n> {
   let total_bytes: Nat = 16 * blocks;
   let mut out: unique Array<Int, n> = Array::fill(total_bytes, 0);
   for idx in 0..total_bytes {
@@ -217,7 +217,7 @@ fn bitslice_unpack(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<In
 
 // Broadcast a single 16-byte round key across all `blocks` parallel lanes of 8 bit-planes.
 fn bitslice_broadcast_rk(
-  rk: unique Array<Int, 240>,
+  rk: local Array<Int, 240>,
   round: Nat,
   blocks: Nat,
 ) -> unique Array<Int, 8> {
@@ -243,7 +243,7 @@ fn bitslice_broadcast_rk(
 //   x^10 = x^6 + x^5 + x^3 + x^2
 //   x^12 = x^7 + x^5 + x^3 + x + 1
 //   x^14 = x^7 + x^4 + x^3 + x
-fn gf256_sq_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
+fn gf256_sq_bs(a: local Array<Int, 8>) -> unique Array<Int, 8> {
   let mut r: unique Array<Int, 8> = Array::fill(8, 0);
   let a0: Int = a[0];
   let a1: Int = a[1];
@@ -265,9 +265,9 @@ fn gf256_sq_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
 }
 
 // Bitsliced GF(2^8) multiplication across ALL parallel lanes simultaneously: PURE `&` and `^`!
-fn gf256_mul_bs(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<Int, 8> {
+fn gf256_mul_bs(a: local Array<Int, 8>, b: local Array<Int, 8>) -> unique Array<Int, 8> {
   let mut p: unique Array<Int, 8> = Array::fill(8, 0);
-  let mut cur: unique Array<Int, 8> = a;
+  let mut cur: unique Array<Int, 8> = Array::clone(a);
   for k in 0..8 {
     let bk: Int = b[k];
     for bit in 0..8 {
@@ -291,7 +291,7 @@ fn gf256_mul_bs(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Arra
 
 // Bitsliced GF(2^8) inversion x^254 across all lanes (0 -> 0), shared by SubBytes and InvSubBytes.
 // Itoh-Tsujii chain using ONLY 4 bitsliced muls + 7 linear squarings.
-fn gf256_inv_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
+fn gf256_inv_bs(a: local Array<Int, 8>) -> unique Array<Int, 8> {
   let x2: unique Array<Int, 8> = gf256_sq_bs(a);
   let x3: unique Array<Int, 8> = gf256_mul_bs(x2, a);
   let x6: unique Array<Int, 8> = gf256_sq_bs(x3);
@@ -307,7 +307,7 @@ fn gf256_inv_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
 
 // Bitsliced Constant-Time SubBytes across ALL `16 * blocks` bytes simultaneously!
 // Zero lookup tables, zero secret branches — pure GF(2^8) inversion circuit + affine map!
-fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
+fn sub_bytes_bs(a: local Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
   let s: unique Array<Int, 8> = gf256_inv_bs(a);
 
   // Bitsliced AES affine transform: out[i] = s[i] ^ s[i-1] ^ s[i-2] ^ s[i-3] ^ s[i-4] ^ c[i]
@@ -326,7 +326,7 @@ fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> 
 
 // Bitsliced Constant-Time InvSubBytes: inverse affine map, then GF(2^8) inversion.
 //   t[i] = a[i-1] ^ a[i-3] ^ a[i-6] ^ d[i]   (indices mod 8, d = 0x05 -> invert planes 0 and 2)
-fn inv_sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
+fn inv_sub_bytes_bs(a: local Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
   let mut t: unique Array<Int, 8> = Array::fill(8, 0);
   t = t.set_inplace(0, a[7] ^ a[5] ^ a[2] ^ all_ones);
   t = t.set_inplace(1, a[0] ^ a[6] ^ a[3]);
@@ -365,7 +365,7 @@ fn shift_rows_plane(p: Int, blocks: Nat) -> Int {
   return r0 | r1 | r2 | r3;
 }
 
-fn shift_rows_bs(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+fn shift_rows_bs(planes: local Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
   let mut out: unique Array<Int, 8> = Array::fill(8, 0);
   for b in 0..8 {
     out = out.set_inplace(b, shift_rows_plane(planes[b], blocks));
@@ -388,7 +388,7 @@ fn inv_shift_rows_plane(p: Int, blocks: Nat) -> Int {
   return r0 | r1 | r2 | r3;
 }
 
-fn inv_shift_rows_bs(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+fn inv_shift_rows_bs(planes: local Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
   let mut out: unique Array<Int, 8> = Array::fill(8, 0);
   for b in 0..8 {
     out = out.set_inplace(b, inv_shift_rows_plane(planes[b], blocks));
@@ -411,7 +411,7 @@ fn rot_col2_plane(p: Int, blocks: Nat) -> Int {
 }
 
 // Bitsliced xtime (multiply every lane byte by 0x02): 4 XORs!
-fn xtime_bs(d: unique Array<Int, 8>) -> unique Array<Int, 8> {
+fn xtime_bs(d: local Array<Int, 8>) -> unique Array<Int, 8> {
   let hi: Int = d[7];
   let mut xt: unique Array<Int, 8> = Array::fill(8, 0);
   xt = xt.set_inplace(0, hi);
@@ -428,7 +428,7 @@ fn xtime_bs(d: unique Array<Int, 8>) -> unique Array<Int, 8> {
 // Bitsliced MixColumns across ALL `blocks` simultaneously!
 // Uses the identity: mc(s) = s ^ (s ^ r1 ^ r2 ^ r3) ^ xtime(s ^ r1)
 //                          = r1 ^ r2 ^ r3 ^ xtime(s ^ r1).
-fn mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+fn mix_columns_bs(s: local Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
   let mut r1: unique Array<Int, 8> = Array::fill(8, 0);
   let mut r2: unique Array<Int, 8> = Array::fill(8, 0);
   let mut r3: unique Array<Int, 8> = Array::fill(8, 0);
@@ -455,7 +455,7 @@ fn mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> 
 
 // Bitsliced InvMixColumns, factored as MixColumns after a column pre-multiplication:
 //   inv_mc(s) = mc(s ^ xtime(xtime(s ^ rot_col2(s)))).
-fn inv_mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+fn inv_mix_columns_bs(s: local Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
   let mut d: unique Array<Int, 8> = Array::fill(8, 0);
   for b in 0..8 {
     d = d.set_inplace(b, s[b] ^ rot_col2_plane(s[b], blocks));
@@ -468,7 +468,7 @@ fn inv_mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int,
   return mix_columns_bs(t, blocks);
 }
 
-fn xor_planes(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<Int, 8> {
+fn xor_planes(a: local Array<Int, 8>, b: local Array<Int, 8>) -> unique Array<Int, 8> {
   let mut out: unique Array<Int, 8> = Array::fill(8, 0);
   for i in 0..8 {
     out = out.set_inplace(i, a[i] ^ b[i]);
@@ -478,8 +478,8 @@ fn xor_planes(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<
 
 // Complete Constant-Time Bitsliced AES-256 Encryption for `blocks` parallel blocks!
 fn aes256_encrypt_bitsliced_ct(
-  key: unique Array<Int, 32>,
-  pt: unique Array<Int, n>,
+  key: local Array<Int, 32>,
+  pt: local Array<Int, n>,
   blocks: Nat,
 ) -> unique Array<Int, n> {
   let rk: unique Array<Int, 240> = aes256_expand_key(key);
@@ -505,8 +505,8 @@ fn aes256_encrypt_bitsliced_ct(
 
 // Complete Constant-Time Bitsliced AES-256 Decryption (FIPS-197 InvCipher) for `blocks` blocks.
 fn aes256_decrypt_bitsliced_ct(
-  key: unique Array<Int, 32>,
-  ct: unique Array<Int, n>,
+  key: local Array<Int, 32>,
+  ct: local Array<Int, n>,
   blocks: Nat,
 ) -> unique Array<Int, n> {
   let rk: unique Array<Int, 240> = aes256_expand_key(key);

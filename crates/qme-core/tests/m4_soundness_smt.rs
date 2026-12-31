@@ -950,6 +950,12 @@ fn scaled(a: { a: Int | 0 <= a && a <= 1000 }) -> Int {
 fn unbounded(a: Int) -> Int {
   a + 1
 }
+fn lazy_over_mutable(n: Int) -> Int {
+  let mut k: Int = 1;
+  let t = lazy { k + 9223372036854775806 };
+  k = n;
+  force(t)
+}
 "#;
 
     /// A trap is dropped only for the exact node the kernel proved in range.
@@ -967,9 +973,11 @@ fn unbounded(a: Int) -> Int {
         let rs = emit_rust_from_source(ELISION_SRC, &RustCodegenOptions::default())
             .expect("emit")
             .rust_source;
-        // `a + 1` is proven; `(a + 1) + b` starts at the same position but is not.
-        assert!(rs.contains("__qme_add(((a) + (1_i64)), b)"), "{rs}");
-        assert!(rs.contains("((((3_i64) * (a))) - (7_i64))"), "{rs}");
+        // `a + 1` is proven; `(a + 1) + b` starts at the same position but is not. A proven
+        // operation is emitted as an explicit `wrapping_*` call (it cannot wrap, and the
+        // spelling keeps it unchecked even under `-C overflow-checks=on`).
+        assert!(rs.contains("__qme_add(((a).wrapping_add(1_i64)), b)"), "{rs}");
+        assert!(rs.contains("((((3_i64).wrapping_mul(a))).wrapping_sub(7_i64))"), "{rs}");
         assert!(rs.contains("pub fn unbounded(a: i64) -> i64 {\n    __qme_add(a, 1_i64)"), "{rs}");
     }
 
@@ -981,7 +989,13 @@ fn unbounded(a: Int) -> Int {
             .expect("emit")
             .rust_source;
         assert!(rs.contains("while ((__qme_add(i, i)) > (0_i64))"), "{rs}");
-        assert!(rs.contains("|x: i64| __qme_add(x, __qme_add(k, 1_i64))"), "{rs}");
+        // In a deferred body, only a bound that holds at ANY time may justify elision: `k` in
+        // `in_closure` is an immutable parameter whose declared refinement gives `k + 1 <= 11`,
+        // so that add may be elided; the unbounded `x + ..` may not.
+        assert!(rs.contains("|x: i64| __qme_add(x, ((k).wrapping_add(1_i64)))"), "{rs}");
+        // A flow fact about a mutable capture (`k == 1` when the `lazy` is created) is stale by
+        // the time the body runs, so it must NOT justify elision.
+        assert!(rs.contains("__qme_add(k, 9223372036854775806_i64)"), "{rs}");
 
         let out = compile_and_run_src(
             ELISION_SRC,

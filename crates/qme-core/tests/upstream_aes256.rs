@@ -571,7 +571,9 @@ fn whole_cipher_type_checks_with_all_data_secret() {
             let line = if public.iter().any(|p| line.contains(p)) {
                 line.to_string()
             } else {
+                // Borrowed (`local`) and owned (`unique`) arrays alike carry key or state.
                 line.replace(": unique Array<Int", ": secret unique Array<Int")
+                    .replace(": local Array<Int", ": secret local Array<Int")
                     .replace("-> unique Array<Int", "-> secret unique Array<Int")
                     .replace(": Int", ": secret Int")
                     .replace("-> Int", "-> secret Int")
@@ -579,7 +581,11 @@ fn whole_cipher_type_checks_with_all_data_secret() {
             line + "\n"
         })
         .collect();
-    assert!(annotated.contains("key: secret unique Array<Int, 32>"));
+    assert!(annotated.contains("key: secret local Array<Int, 32>"));
+    assert!(
+        !annotated.contains(": local Array<Int") && !annotated.contains(": unique Array<Int"),
+        "every array parameter and binding must have been marked `secret`"
+    );
     let report = check_source(&annotated);
     assert!(report.is_ok(), "{:?}", report.diagnostics);
 }

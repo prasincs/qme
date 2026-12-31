@@ -1,7 +1,7 @@
 {
   "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "rustc_flags": "--edition=2021 --target=wasm32-unknown-unknown --crate-type=cdylib -C opt-level=z -C lto=fat -C panic=abort -C strip=symbols",
-  "combined_gzip_vs_rust_ratio": "1.095x std · 1.69x smaller (#![no_std])",
+  "combined_gzip_vs_rust_ratio": "1.127x std · 1.57x smaller (#![no_std])",
   "modules": [
     {
       "id": "sieve_of_eratosthenes",
@@ -32,12 +32,12 @@
       "expected_note": "3/3 radices verified (5x51, 10x25.5, 6x42) + checksum",
       "description": "Single `comptime` radix-polymorphic GF(2^255-19) implementation checked across 5x51, 10x25.5, and 6x42 limbs.",
       "erased_obs_stmts": 1,
-      "folded_comptime_calls": 3,
-      "raw_bytes": 23319,
-      "gzip_bytes": 9791,
-      "code_section_bytes": 21127,
+      "folded_comptime_calls": 4,
+      "raw_bytes": 23208,
+      "gzip_bytes": 9744,
+      "code_section_bytes": 21016,
       "rust_gzip_ref_bytes": 9056,
-      "sha256_hex": "26a5f463eb90832917a756cfb0e70b7f45d33cbc6a0a8a6b3b3a01f138717a92"
+      "sha256_hex": "b7fcbb435c2098489d84f4d3d16f46c7124e8ec0b0f7460fc86cdd3386842704"
     },
     {
       "id": "aes256_consttime",
@@ -51,11 +51,11 @@
       "description": "8-plane bitsliced constant-time AES-256 with static `secret` branch/index/div taint enforcement.",
       "erased_obs_stmts": 2,
       "folded_comptime_calls": 0,
-      "raw_bytes": 26879,
-      "gzip_bytes": 10037,
-      "code_section_bytes": 22504,
+      "raw_bytes": 26998,
+      "gzip_bytes": 10220,
+      "code_section_bytes": 22771,
       "rust_gzip_ref_bytes": 10090,
-      "sha256_hex": "53ed48a59f837a710f1eee58d0b2dcff2734e9e2369b98adb8049688338ca77f"
+      "sha256_hex": "585928ce5680a8d6a01f6646f840248bd781291d79720aee732386d719c959e4"
     },
     {
       "id": "async_channel_l3",
@@ -69,11 +69,11 @@
       "description": "Full L0 ring-buffer + L1 owned seq + L2 colorless-async modal fibers with LIFO `defer` and 25 erased `obs` probes.",
       "erased_obs_stmts": 25,
       "folded_comptime_calls": 0,
-      "raw_bytes": 25991,
-      "gzip_bytes": 11120,
-      "code_section_bytes": 23156,
+      "raw_bytes": 25955,
+      "gzip_bytes": 11100,
+      "code_section_bytes": 23120,
       "rust_gzip_ref_bytes": null,
-      "sha256_hex": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff"
+      "sha256_hex": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a"
     },
     {
       "id": "effect_handler_bench",
@@ -104,12 +104,12 @@
       "expected_note": "2 objs, 2 arrs, 12 strings, 4 numbers -> 2324 * iters",
       "description": "Real JSON structural parser using `unique` stack buffers and register cursors matching safe Rust within 0.95x-1.07x.",
       "erased_obs_stmts": 1,
-      "folded_comptime_calls": 31,
-      "raw_bytes": 15992,
-      "gzip_bytes": 6729,
-      "code_section_bytes": 14551,
+      "folded_comptime_calls": 70,
+      "raw_bytes": 17895,
+      "gzip_bytes": 7782,
+      "code_section_bytes": 16159,
       "rust_gzip_ref_bytes": null,
-      "sha256_hex": "dd2ef5d0134d7f105bcd1af24f13afc5ade1cad50253ead57abdc766367d4e14"
+      "sha256_hex": "e8d15919af804f3fe455a924dd45beb5c97ef998b420f1c020e172d2bf498e98"
     }
   ],
   "grade0_proof": {
@@ -118,15 +118,15 @@
     "with_obs_wasm": "async_channel_l3.wasm",
     "without_obs_wasm": "async_channel_l3_no_obs.wasm",
     "erased_obs_stmts": 25,
-    "with_obs_raw_bytes": 25991,
-    "without_obs_raw_bytes": 25991,
-    "with_obs_gzip_bytes": 11120,
-    "without_obs_gzip_bytes": 11120,
+    "with_obs_raw_bytes": 25955,
+    "without_obs_raw_bytes": 25955,
+    "with_obs_gzip_bytes": 11100,
+    "without_obs_gzip_bytes": 11100,
     "raw_diff_bytes": 0,
     "gzip_diff_bytes": 0,
-    "with_obs_sha256": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff",
-    "without_obs_sha256": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff",
+    "with_obs_sha256": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a",
+    "without_obs_sha256": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a",
     "sha256_identical": true,
-    "wasm_bench_full_l0_l1_l2_bytes": 28006
+    "wasm_bench_full_l0_l1_l2_bytes": 27962
   }
 }
