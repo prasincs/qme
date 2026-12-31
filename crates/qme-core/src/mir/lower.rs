@@ -525,10 +525,10 @@ impl<'a> FnLowerer<'a> {
                 });
                 let iter_bounds = match (lo, hi) {
                     (Some(l), Some(h)) if l <= h => Some((l, h)),
-                    _ => Some((0, match self.int_width {
-                        IntWidth::I64 => i128::from(i64::MAX),
-                        IntWidth::I128 => i128::MAX,
-                    })),
+                    _ => Some(match self.int_width {
+                        IntWidth::I64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+                        IntWidth::I128 => (i128::MIN, i128::MAX),
+                    }),
                 };
                 body_env.insert(
                     var.clone(),
@@ -558,15 +558,18 @@ impl<'a> FnLowerer<'a> {
                 // across iterations, so widen mutated variables conservatively to type range.
                 let mut body_env = env.clone();
                 let mut mutated = BTreeSet::new();
+                collect_assigned_vars_expr(cond, &mut mutated);
                 collect_assigned_vars(body, &mut mutated);
                 for m in &mutated {
                     if let Some(info) = body_env.get_mut(m) {
                         info.bounds = info.ty.int_range(self.int_width).map(|(lo, hi, _)| (lo, hi));
                     }
                 }
+                // Lower the condition under the widened pre-refinement env so it cannot
+                // assume its own truth (e.g., `while (i + 1) > 0 && i < 10`).
+                let mir_cond = self.lower_expr(cond, &mut body_env)?;
                 // Narrow condition bounds inside the loop body (e.g., `while m < n`).
                 refine_env_with_cond(cond, true, &mut body_env, self.int_width);
-                let mir_cond = self.lower_expr(cond, &mut body_env)?;
                 let mir_body = self.lower_block(body, &mut body_env)?;
                 for m in &mutated {
                     if let Some(info) = env.get_mut(m) {
@@ -986,11 +989,19 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let mir_scrut = self.lower_expr(scrutinee, env)?;
                 let scrut_ty = mir_scrut.ty();
+                let scrut_type_args: &[MirType] = match scrutinee.as_ref() {
+                    Expr::Var(v, _) => env
+                        .get(v)
+                        .map(|info| info.type_args.as_slice())
+                        .unwrap_or(&[]),
+                    _ => &[],
+                };
                 let mut mir_arms = Vec::with_capacity(arms.len());
                 let mut arm_ty: Option<MirType> = None;
                 for arm in arms {
                     let mut arm_env = env.clone();
-                    let mir_pat = self.lower_pattern(&arm.pattern, &scrut_ty, &mut arm_env)?;
+                    let mir_pat =
+                        self.lower_pattern(&arm.pattern, &scrut_ty, scrut_type_args, &mut arm_env)?;
                     let mir_guard = match &arm.guard {
                         Some(g) => Some(self.lower_expr(g, &mut arm_env)?),
                         None => None,
@@ -1040,6 +1051,7 @@ impl<'a> FnLowerer<'a> {
         &self,
         pat: &Pattern,
         expected_ty: &MirType,
+        type_args: &[MirType],
         env: &mut BTreeMap<String, VarInfo>,
     ) -> Result<MirPattern, MirLowerError> {
         let unwrapped_ty = match expected_ty {
@@ -1060,7 +1072,7 @@ impl<'a> FnLowerer<'a> {
                     VarInfo {
                         ty: unwrapped_ty.clone(),
                         bounds,
-                        type_args: Vec::new(),
+                        type_args: type_args.to_vec(),
                     },
                 );
                 Ok(MirPattern::Var(name.clone(), unwrapped_ty.clone()))
@@ -1076,7 +1088,7 @@ impl<'a> FnLowerer<'a> {
                         .and_then(|tys| tys.get(i))
                         .cloned()
                         .unwrap_or(MirType::Int(self.int_width));
-                    mir_pats.push(self.lower_pattern(p, &pty, env)?);
+                    mir_pats.push(self.lower_pattern(p, &pty, &[], env)?);
                 }
                 Ok(MirPattern::Tuple(mir_pats))
             }
@@ -1095,13 +1107,20 @@ impl<'a> FnLowerer<'a> {
                 })?;
                 let mut mir_fields = Vec::with_capacity(fields.len());
                 for (fname, fpat) in fields {
-                    let fty = sdef
+                    let raw_fty = sdef
                         .fields
                         .iter()
                         .find(|f| f.name == *fname)
                         .map(|f| f.ty.clone())
                         .unwrap_or(MirType::Int(self.int_width));
-                    mir_fields.push((fname.clone(), self.lower_pattern(fpat, &fty, env)?));
+                    let fty = if !sdef.type_params.is_empty()
+                        && type_args.len() == sdef.type_params.len()
+                    {
+                        subst_type_params(&raw_fty, &sdef.type_params, type_args)
+                    } else {
+                        raw_fty
+                    };
+                    mir_fields.push((fname.clone(), self.lower_pattern(fpat, &fty, &[], env)?));
                 }
                 Ok(MirPattern::Struct {
                     name: name.clone(),
@@ -1119,9 +1138,9 @@ impl<'a> FnLowerer<'a> {
                     MirType::Enum(n) => Some(n.as_str()),
                     _ => None,
                 });
-                let variant_tys = resolved_enum
-                    .and_then(|en| self.enums.get(en))
-                    .and_then(|edef| edef.variants.iter().find(|v| v.name == *variant))
+                let edef = resolved_enum.and_then(|en| self.enums.get(en));
+                let variant_tys = edef
+                    .and_then(|d| d.variants.iter().find(|v| v.name == *variant))
                     .map(|v| &v.fields);
                 let mut mir_fields = Vec::with_capacity(fields.len());
                 for (i, fp) in fields.iter().enumerate() {
@@ -1129,11 +1148,19 @@ impl<'a> FnLowerer<'a> {
                         .and_then(|vt| vt.get(i))
                         .cloned()
                         .unwrap_or(MirType::Int(self.int_width));
-                    let fty = match raw_fty {
+                    let unboxed_fty = match raw_fty {
                         MirType::Boxed(inner) => *inner,
                         other => other,
                     };
-                    mir_fields.push(self.lower_pattern(fp, &fty, env)?);
+                    let fty = if let Some(d) = edef
+                        && !d.type_params.is_empty()
+                        && type_args.len() == d.type_params.len()
+                    {
+                        subst_type_params(&unboxed_fty, &d.type_params, type_args)
+                    } else {
+                        unboxed_fty
+                    };
+                    mir_fields.push(self.lower_pattern(fp, &fty, &[], env)?);
                 }
                 Ok(MirPattern::Enum {
                     enum_name: enum_name.clone(),
@@ -1617,36 +1644,146 @@ fn expr_is_nonneg(
     expr_bounds(expr, env, int_width).is_some_and(|(lo, _)| lo >= 0)
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_assigned_vars(block: &Block, out: &mut BTreeSet<String>) {
     for s in &block.stmts {
         match s {
-            Stmt::Assign { name, .. } => {
+            Stmt::Assign { name, value, .. } => {
                 out.insert(name.clone());
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_assigned_vars_expr(index, out);
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::FieldAssign { value, .. } => {
+                collect_assigned_vars_expr(value, out);
+            }
+            Stmt::Return { value, .. } => {
+                collect_assigned_vars_expr(value, out);
             }
             Stmt::If {
+                cond,
                 then_block,
                 else_block,
                 ..
             } => {
+                collect_assigned_vars_expr(cond, out);
                 collect_assigned_vars(then_block, out);
                 if let Some(eb) = else_block {
                     collect_assigned_vars(eb, out);
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::Loop { body, .. } => {
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                collect_assigned_vars_expr(start, out);
+                collect_assigned_vars_expr(end, out);
                 collect_assigned_vars(body, out);
             }
-            Stmt::Defer { body, .. } => collect_assigned_vars(body, out),
-            Stmt::Let { .. }
-            | Stmt::LetTuple { .. }
-            | Stmt::IndexAssign { .. }
-            | Stmt::FieldAssign { .. }
-            | Stmt::Break { .. }
+            Stmt::While { cond, body, .. } => {
+                collect_assigned_vars_expr(cond, out);
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Loop { body, .. } => {
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                collect_assigned_vars_expr(cleanup, out);
+                collect_assigned_vars(body, out);
+            }
+            Stmt::Expr { expr, .. } => {
+                collect_assigned_vars_expr(expr, out);
+            }
+            Stmt::Break { .. }
             | Stmt::Continue { .. }
-            | Stmt::Return { .. }
             | Stmt::ProofBlock { .. }
-            | Stmt::ObsBlock { .. }
-            | Stmt::Expr { .. } => {}
+            | Stmt::ObsBlock { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_assigned_vars_expr(tail, out);
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. } => {}
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            collect_assigned_vars_expr(lhs, out);
+            collect_assigned_vars_expr(rhs, out);
+        }
+        Expr::Unary { operand, .. } => {
+            collect_assigned_vars_expr(operand, out);
+        }
+        Expr::Call { args, .. } | Expr::Perform { args, .. } => {
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_assigned_vars_expr(receiver, out);
+            for a in args {
+                collect_assigned_vars_expr(a, out);
+            }
+        }
+        Expr::Field { base, .. } => {
+            collect_assigned_vars_expr(base, out);
+        }
+        Expr::Index { base, index, .. } => {
+            collect_assigned_vars_expr(base, out);
+            collect_assigned_vars_expr(index, out);
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
+            for e in elems {
+                collect_assigned_vars_expr(e, out);
+            }
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_assigned_vars_expr(b, out);
+            }
+            for (_, e) in fields {
+                collect_assigned_vars_expr(e, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_assigned_vars_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_assigned_vars_expr(g, out);
+                }
+                collect_assigned_vars_expr(&arm.body, out);
+            }
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => {
+            collect_assigned_vars(body, out);
+        }
+        Expr::Provide { clauses, body, .. } => {
+            for clause in clauses {
+                collect_assigned_vars(&clause.body, out);
+            }
+            collect_assigned_vars(body, out);
+        }
+        Expr::Closure { body, .. }
+        | Expr::Thunk { body, .. }
+        | Expr::Lazy { body, .. }
+        | Expr::Forall { body, .. }
+        | Expr::Exists { body, .. } => {
+            collect_assigned_vars_expr(body, out);
         }
     }
 }

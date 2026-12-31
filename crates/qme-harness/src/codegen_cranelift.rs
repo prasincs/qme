@@ -2965,7 +2965,7 @@ impl FnLowerer<'_, '_> {
         }
 
         // Integer arithmetic, bitwise, and comparisons.
-        let common = common_int_type(&lt, &rt)?;
+        let common = common_int_type(&lt, &rt, self.int_width)?;
         let li = self.coerce_int(l_s, &lt, &common)?;
         let ri = self.coerce_int(r_s, &rt, &common)?;
         let unsigned = common.is_unsigned();
@@ -3215,13 +3215,19 @@ impl FnLowerer<'_, '_> {
         if !self.overflow_trap {
             return Ok(());
         }
-        let ovf_blk = self.builder.create_block();
+        self.emit_domain_trap(ovf)
+    }
+
+    /// Unconditionally branches to a cold `qme_rt_int_overflow_panic` (exit 101) block when
+    /// `cond != 0`, ignoring `self.overflow_trap`. Used for intrinsic domain validation.
+    fn emit_domain_trap(&mut self, cond: Value) -> Result<(), String> {
+        let trap_blk = self.builder.create_block();
         let ok_blk = self.builder.create_block();
-        self.builder.set_cold_block(ovf_blk);
-        self.builder.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
-        self.builder.seal_block(ovf_blk);
+        self.builder.set_cold_block(trap_blk);
+        self.builder.ins().brif(cond, trap_blk, &[], ok_blk, &[]);
+        self.builder.seal_block(trap_blk);
         self.builder.seal_block(ok_blk);
-        self.builder.switch_to_block(ovf_blk);
+        self.builder.switch_to_block(trap_blk);
         let id = self.runtime.int_overflow_panic(self.module)?;
         let fref = self.module.declare_func_in_func(id, self.builder.func);
         self.builder.ins().call(fref, &[]);
@@ -3266,7 +3272,19 @@ impl FnLowerer<'_, '_> {
             }
             ("Array::fill", 2) => {
                 let (len_ty, len_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let len_i64 = self.coerce_to_i64(len_val.as_scalar()?, &len_ty)?;
+                let len_s = len_val.as_scalar()?;
+                if self.int_width == IntWidth::I128 && matches!(len_ty, ClType::Int) {
+                    let zero = emit_int_const(self.builder, types::I128, 0);
+                    let max_len = emit_int_const(self.builder, types::I128, i64::MAX as i128);
+                    let len_neg = self.builder.ins().icmp(IntCC::SignedLessThan, len_s, zero);
+                    let len_ovf = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedGreaterThan, len_s, max_len);
+                    let len_bad = self.builder.ins().bor(len_neg, len_ovf);
+                    self.emit_domain_trap(len_bad)?;
+                }
+                let len_i64 = self.coerce_to_i64(len_s, &len_ty)?;
                 let elem_hint = match hint {
                     Some(ClType::Array(et)) => Some((**et).clone()),
                     _ => None,
@@ -3373,6 +3391,14 @@ impl FnLowerer<'_, '_> {
                 let (wt, wv) = self.lower_expr(&args[1], Some(&ClType::Int))?;
                 let w = self.coerce_int(wv.as_scalar()?, &wt, &ClType::Int)?;
                 let one = emit_int_const(self.builder, ir_ty, 1);
+                let max_w = emit_int_const(self.builder, ir_ty, (ir_ty.bits() as i128) - 2);
+                let w_too_small = self.builder.ins().icmp(IntCC::SignedLessThan, w, one);
+                let w_too_large = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThanOrEqual, w, max_w);
+                let w_bad = self.builder.ins().bor(w_too_small, w_too_large);
+                self.emit_domain_trap(w_bad)?;
                 let modulus = self.builder.ins().ishl(one, w);
                 let w_minus_1 = self.builder.ins().isub(w, one);
                 let half = self.builder.ins().ishl(one, w_minus_1);
@@ -3715,13 +3741,20 @@ impl FnLowerer<'_, '_> {
 }
 
 /// Resolves the common integer operand type, preserving unsignedness when an unsigned type
-/// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal.
-fn common_int_type(a: &ClType, b: &ClType) -> Result<ClType, String> {
+/// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal. Under `IntWidth::I128`,
+/// mixing `U64` with `Int` (`I128`) widens `U64` to `I128` rather than truncating `I128`.
+fn common_int_type(a: &ClType, b: &ClType, int_width: IntWidth) -> Result<ClType, String> {
     if !a.is_int_like() || !b.is_int_like() {
         return Err(format!("expected integer operands, got `{a:?}` and `{b:?}`"));
     }
     if a == b {
         return Ok(a.clone());
+    }
+    if int_width == IntWidth::I128
+        && ((matches!(a, ClType::U64) && matches!(b, ClType::Int))
+            || (matches!(a, ClType::Int) && matches!(b, ClType::U64)))
+    {
+        return Ok(ClType::Int);
     }
     if matches!(a, ClType::U64) || matches!(b, ClType::U64) {
         return Ok(ClType::U64);

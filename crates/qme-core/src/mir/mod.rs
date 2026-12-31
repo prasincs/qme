@@ -300,12 +300,7 @@ fn type_size_align_pod(
             IntWidth::I64 => Some((8, 8, true)),
             IntWidth::I128 => Some((16, 16, true)),
         },
-        MirType::Array(elem, Some(MirArrayLen::Const(n))) => {
-            let (es, ea, epod) = type_size_align_pod(elem, int_width, structs, enums, visited)?;
-            let size = es.checked_mul(*n)?;
-            Some((size, ea, epod))
-        }
-        MirType::Array(_, _) => Some((24, 8, false)),
+        MirType::Array(_, _) => Some((8, 8, false)),
         MirType::Tuple(elems) => {
             let mut offset = 0usize;
             let mut max_align = 1usize;

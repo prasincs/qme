@@ -1096,3 +1096,59 @@ fn demo_i128_wide() -> (Int, Int, Int, Int, Int, Int, Bool) {
     assert_eval_output_parity("demo_i128_wide", &expected, &run.stdout);
 }
 
+#[test]
+fn cranelift_carry_split_signed_invalid_width_traps() {
+    let cases = [
+        ("width_zero_i64", IntWidth::I64, 0),
+        ("width_62_i64", IntWidth::I64, 62),
+        ("width_64_i64", IntWidth::I64, 64),
+        ("width_zero_i128", IntWidth::I128, 0),
+        ("width_126_i128", IntWidth::I128, 126),
+    ];
+    for (name, int_width, w) in cases {
+        let src = format!(
+            r#"
+fn bad_split() -> (Int, Int) {{
+  return carry_split_signed(42, {w});
+}}
+"#
+        );
+        let opts = CraneliftOptions {
+            entry: Some("bad_split".to_string()),
+            int_width,
+            ..CraneliftOptions::default()
+        };
+        let run = compile_and_run_cranelift_with_opts(&src, &opts, &[])
+            .unwrap_or_else(|e| panic!("{name} failed to compile/run: {e}"));
+        assert_eq!(run.signal, None, "{name}: stderr={}", run.stderr);
+        assert_eq!(
+            run.exit_code, 101,
+            "{name}: expected exit 101, got {} (stdout={}, stderr={})",
+            run.exit_code, run.stdout, run.stderr
+        );
+    }
+}
+
+#[test]
+fn cranelift_array_fill_i128_len_overflow_traps() {
+    let src = r#"
+fn bad_fill() -> Int {
+  let len: Int = 1 << 64;
+  let arr: unique Array<Int, len> = Array::fill(len, 0);
+  return arr[0];
+}
+"#;
+    let opts = CraneliftOptions {
+        entry: Some("bad_fill".to_string()),
+        int_width: IntWidth::I128,
+        ..CraneliftOptions::default()
+    };
+    let run = compile_and_run_cranelift_with_opts(src, &opts, &[])
+        .expect("compile/run array_fill i128 len overflow");
+    assert_eq!(run.signal, None, "stderr={}", run.stderr);
+    assert_eq!(
+        run.exit_code, 101,
+        "expected exit 101, got {} (stdout={}, stderr={})",
+        run.exit_code, run.stdout, run.stderr
+    );
+}
