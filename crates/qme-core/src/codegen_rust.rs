@@ -4170,7 +4170,10 @@ impl<'a> RustEmitter<'a> {
                 // `Nat`/unsigned bounds, loop ranges, and branch guards prove the exact mathematical
                 // result fits strictly inside `[T::MIN, T::MAX]`, emit `.wrapping_*` so overflow-trapping
                 // builds (`-C overflow-checks=yes` / `OverflowMode::Trap`) pay zero trap/unroll overhead.
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl)
+                // Guarded on `closure_nest_depth == 0` so deferred/closure/handler bodies never rely
+                // on enclosing narrowed `VarInfo::bounds` (matching ADR-030).
+                if *self.closure_nest_depth.borrow() == 0
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl)
                     && l_ty.is_any_int()
                     && r_ty.is_any_int()
                 {
@@ -4684,6 +4687,7 @@ impl<'a> RustEmitter<'a> {
                 *self.active_multishot_effect.borrow_mut() = None;
                 *self.active_ret_ty.borrow_mut() = ret_lty.clone();
                 *self.active_resume.borrow_mut() = Some(CodegenResume::LinearOneShot);
+                *self.closure_nest_depth.borrow_mut() += 1;
                 let emit_res = self.emit_block_contents(
                     &clause.body,
                     &mut clause_env,
@@ -4694,6 +4698,7 @@ impl<'a> RustEmitter<'a> {
                     tmp_counter,
                     &mut buf,
                 );
+                *self.closure_nest_depth.borrow_mut() -= 1;
                 *self.active_fn_can_abort.borrow_mut() = saved_abort;
                 *self.active_multishot_effect.borrow_mut() = saved_ms.clone();
                 *self.active_ret_ty.borrow_mut() = saved_ret.clone();
@@ -9008,9 +9013,12 @@ fn block_mutates_var(block: &Block, var: &str) -> bool {
     for stmt in &block.stmts {
         let hit = match stmt {
             Stmt::Assign { name, value, .. } => name == var || expr_mutates_var(value, var),
-            Stmt::IndexAssign { target, value, .. } => {
-                target == var || expr_mutates_var(value, var)
-            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => target == var || expr_mutates_var(index, var) || expr_mutates_var(value, var),
             Stmt::FieldAssign { target, value, .. } => {
                 target == var || expr_mutates_var(value, var)
             }
@@ -9019,20 +9027,39 @@ fn block_mutates_var(block: &Block, var: &str) -> bool {
             | Stmt::Return { value, .. }
             | Stmt::Expr { expr: value, .. } => expr_mutates_var(value, var),
             Stmt::If {
+                cond,
                 then_block,
                 else_block,
                 ..
             } => {
-                block_mutates_var(then_block, var)
+                expr_mutates_var(cond, var)
+                    || block_mutates_var(then_block, var)
                     || else_block
                         .as_ref()
                         .is_some_and(|eb| block_mutates_var(eb, var))
             }
-            Stmt::For { body, .. }
-            | Stmt::While { body, .. }
-            | Stmt::Loop { body, .. }
-            | Stmt::Defer { body, .. } => block_mutates_var(body, var),
-            _ => false,
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                expr_mutates_var(start, var)
+                    || expr_mutates_var(end, var)
+                    || block_mutates_var(body, var)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_mutates_var(cond, var) || block_mutates_var(body, var)
+            }
+            Stmt::Loop { body, .. } => block_mutates_var(body, var),
+            Stmt::Defer {
+                binding,
+                cleanup,
+                body,
+                ..
+            } => (binding != var && expr_mutates_var(cleanup, var)) || block_mutates_var(body, var),
+            // Control flow and erased Grade-0 statements cannot mutate Exec variables.
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::ObsBlock { .. } => false,
         };
         if hit {
             return true;
@@ -9046,6 +9073,45 @@ fn block_mutates_var(block: &Block, var: &str) -> bool {
 
 fn expr_mutates_var(expr: &Expr, var: &str) -> bool {
     match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. }
+        | Expr::DefEq { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => false,
+        Expr::Binary { lhs, rhs, .. } => expr_mutates_var(lhs, var) || expr_mutates_var(rhs, var),
+        Expr::Unary { operand, .. } => expr_mutates_var(operand, var),
+        Expr::Call { args, .. } | Expr::Perform { args, .. } => {
+            args.iter().any(|a| expr_mutates_var(a, var))
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_mutates_var(receiver, var) || args.iter().any(|a| expr_mutates_var(a, var))
+        }
+        Expr::Field { base, .. } => expr_mutates_var(base, var),
+        Expr::Index { base, index, .. } => {
+            expr_mutates_var(base, var) || expr_mutates_var(index, var)
+        }
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
+            elems.iter().any(|e| expr_mutates_var(e, var))
+        }
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().is_some_and(|b| expr_mutates_var(b, var))
+                || fields.iter().any(|(_, v)| expr_mutates_var(v, var))
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_mutates_var(scrutinee, var)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| expr_mutates_var(g, var))
+                        || expr_mutates_var(&a.body, var)
+                })
+        }
         Expr::Region { body, .. } | Expr::Block(body) => block_mutates_var(body, var),
         Expr::Provide { clauses, body, .. } => {
             clauses
@@ -9053,8 +9119,10 @@ fn expr_mutates_var(expr: &Expr, var: &str) -> bool {
                 .any(|c| !c.params.iter().any(|p| p.name == var) && block_mutates_var(&c.body, var))
                 || block_mutates_var(body, var)
         }
-        Expr::Match { arms, .. } => arms.iter().any(|a| expr_mutates_var(&a.body, var)),
-        _ => false,
+        Expr::Closure { params, body, .. } => {
+            !params.iter().any(|p| p.name == var) && expr_mutates_var(body, var)
+        }
+        Expr::Thunk { body, .. } | Expr::Lazy { body, .. } => expr_mutates_var(body, var),
     }
 }
 

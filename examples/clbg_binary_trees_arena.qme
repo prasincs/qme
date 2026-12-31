@@ -8,7 +8,7 @@
 //   local-slab reuse hoisting (`build_and_check_tree`) across all depth-sweep iterations
 // - Zero-copy read-only traversal `check_tree(arena, id)` lowered to `&[TreeNode]` slice borrow
 // - Grade-0 `obs { #probe(...); }` observational probes (erased with `0 B` binary overhead)
-// - Live-evaluable `demo_binary_trees_6()` and Verified `TS` Semantic Zoom edge
+// - Live-evaluable `demo_binary_trees_6()` and CONTRACT-CHECKED [TS] Semantic Zoom edge
 
 spec BinaryTreesArenaSpec {
   predicate valid_depth(d: Nat) := d >= 4;
