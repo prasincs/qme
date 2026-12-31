@@ -472,3 +472,76 @@ fn qme_cli_accepts_flags_before_and_after_file_path() {
     let _ = fs::remove_file(&html_out);
 }
 
+
+// ============================================================================
+// ADR-030 / ADR-031: safe-by-default CLI behaviour
+// ============================================================================
+
+fn write_tmp_qme(label: &str, src: &str) -> PathBuf {
+    let path = unique_tmp_path(label, ".qme");
+    std::fs::write(&path, src).expect("write tmp qme");
+    path
+}
+
+fn qme(args: &[&str], file: &std::path::Path) -> std::process::Output {
+    Command::new(qme_bin()).args(args).arg(file).output().expect("run qme")
+}
+
+/// `extern fn verify_signature(..) -> Bool` used to compile to a stub answering `true`.
+#[test]
+fn extern_fn_mocks_are_refused_unless_explicitly_requested() {
+    let file = write_tmp_qme(
+        "extern",
+        "extern fn verify_signature(msg: Int, sig: Int) -> Bool;\nfn main() -> Int {\n  if verify_signature(1, 2) { 1 } else { 0 }\n}\n",
+    );
+    for args in [&["run", "--backend", "rust"][..], &["build", "--backend", "rust"][..]] {
+        let out = qme(args, &file);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?} must fail closed");
+        assert!(stderr.contains("E-Extern-Unlinked") && stderr.contains("`verify_signature`"), "{stderr}");
+        assert!(out.stdout.is_empty() || !String::from_utf8_lossy(&out.stdout).contains('1'));
+    }
+    let mocked = qme(&["run", "--backend", "rust", "--mock-externs"], &file);
+    assert!(mocked.status.success(), "{}", String::from_utf8_lossy(&mocked.stderr));
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn overflow_traps_by_default_and_wrap_is_a_warned_opt_out() {
+    let file = write_tmp_qme(
+        "ovf",
+        "fn bump(x: Int) -> Int {\n  let y: Int = x + 1;\n  proof { assert y > x; }\n  if y > x { 1 } else { 0 }\n}\nfn main() -> Int {\n  bump(9223372036854775807)\n}\n",
+    );
+    for backend in ["rust", "cranelift"] {
+        let trap = qme(&["run", "--backend", backend], &file);
+        let stderr = String::from_utf8_lossy(&trap.stderr);
+        assert!(!trap.status.success(), "{backend}: overflow must abort");
+        assert!(stderr.contains("integer overflow"), "{backend}: {stderr}");
+    }
+    let wrap = qme(&["run", "--backend", "rust", "--overflow", "wrap"], &file);
+    assert!(String::from_utf8_lossy(&wrap.stderr).contains("NOT guaranteed"));
+    let bad = qme(&["run", "--overflow", "saturate"], &file);
+    assert!(!bad.status.success());
+    let twice = qme(&["run", "--overflow", "wrap", "--overflow", "trap"], &file);
+    assert!(!twice.status.success());
+    assert!(String::from_utf8_lossy(&twice.stderr).contains("more than once"));
+    // The flags belong to `run`/`build`/`compile` only; other subcommands reject them.
+    for sub in ["check", "viz"] {
+        let out = qme(&[sub, "--overflow", "wrap"], &file);
+        assert!(!out.status.success(), "`{sub}` must not silently accept `--overflow`");
+        let out = qme(&[sub, "--mock-externs"], &file);
+        assert!(!out.status.success(), "`{sub}` must not silently accept `--mock-externs`");
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn zoom_contracts_are_never_labelled_verified() {
+    let file = repo_root().join("examples/adversarial/41_zoom_contract_is_not_a_refinement_proof.qme");
+    let out = qme(&["check", "--zoom"], &file);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("[CONTRACT-CHECKED TS] Lie"), "{stdout}");
+    assert!(stdout.contains("not machine-linked"), "{stdout}");
+    assert!(!stdout.contains("VERIFIED"), "{stdout}");
+}

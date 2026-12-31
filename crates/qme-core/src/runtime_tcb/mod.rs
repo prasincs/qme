@@ -9,3 +9,4 @@
 #![forbid(unsafe_code)]
 
 pub mod wasm_alloc;
+pub mod wasm_host;

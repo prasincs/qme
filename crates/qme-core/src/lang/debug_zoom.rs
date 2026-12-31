@@ -15,7 +15,8 @@ use std::fmt;
 pub enum AutoBadge {
     /// Straight-line code or every loop carries a `decreases` termination measure (heuristic, unproven).
     AutoTs,
-    /// Contains at least one unbounded `loop` or `while` without a `decreases` measure.
+    /// Contains an unbounded `loop`/`while`, sits on a recursive call cycle, or calls a
+    /// function that does.
     AutoTiUnproven,
 }
 
@@ -23,7 +24,7 @@ impl fmt::Display for AutoBadge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AutoTs => write!(f, "AUTO [TS — debug projection, unproven]"),
-            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop, unproven]"),
+            Self::AutoTiUnproven => write!(f, "AUTO [TI — WARNING: unbounded loop or recursion (here or in a callee), unproven]"),
         }
     }
 }
@@ -46,6 +47,59 @@ pub struct InferredDebugZoom {
     pub surviving_public_effects: Vec<String>,
     pub collapsed_internal_summary: Vec<String>,
     pub caller_obligations: Vec<String>,
+    /// Names called from the body (call-graph edges for recursion detection).
+    #[serde(default)]
+    pub calls: Vec<String>,
+    /// Whether the function body carries a top-level `proof { decreases ...; }` measure.
+    /// Syntactic presence only: it is not verified and does not lift a recursive `TI` badge.
+    #[serde(default)]
+    pub has_decreases: bool,
+}
+
+/// Propagates [`AutoBadge::AutoTiUnproven`] across the call graph to a fixed point.
+///
+/// 1. Every function on a call cycle (self or mutual) is `TI`: `fn spin(n) { spin(n) }` has no
+///    loop but does not terminate. A `proof { decreases ...; }` does NOT lift this, because
+///    recursive descent is not yet checked (`has_decreases` is syntactic presence only).
+/// 2. Every function that calls a `TI` function is `TI`: it cannot be promised to terminate
+///    if its callee cannot.
+pub fn propagate_auto_ti(zooms: &mut [InferredDebugZoom]) {
+    use std::collections::BTreeMap;
+    let graph: BTreeMap<String, Vec<String>> =
+        zooms.iter().map(|z| (z.fn_name.clone(), z.calls.clone())).collect();
+    let callees = |f: &str| graph.get(f).into_iter().flatten().map(String::as_str);
+    let on_cycle = |start: &str| {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<&str> = callees(start).collect();
+        while let Some(f) = stack.pop() {
+            if f == start {
+                return true;
+            }
+            if seen.insert(f) {
+                stack.extend(callees(f));
+            }
+        }
+        false
+    };
+    let mut ti: BTreeSet<String> = zooms
+        .iter()
+        .filter(|z| z.auto_badge == AutoBadge::AutoTiUnproven || on_cycle(&z.fn_name))
+        .map(|z| z.fn_name.clone())
+        .collect();
+    loop {
+        let grown: Vec<String> = graph
+            .keys()
+            .filter(|f| !ti.contains(*f) && callees(f).any(|c| ti.contains(c)))
+            .cloned()
+            .collect();
+        if grown.is_empty() {
+            break;
+        }
+        ti.extend(grown);
+    }
+    for z in zooms.iter_mut().filter(|z| ti.contains(&z.fn_name)) {
+        z.auto_badge = AutoBadge::AutoTiUnproven;
+    }
 }
 
 /// Infers a 3-level `Obs_0` Debug Zoom projection directly from a `.qme` [`FnDecl`].
@@ -70,7 +124,10 @@ pub fn infer_debug_zoom(f: &FnDecl) -> InferredDebugZoom {
 
     collector.walk_block(&f.body);
 
-    let auto_badge = if collector.unbounded_loops > 0 {
+    let has_decreases = has_proof_decreases(&f.body);
+    // Recursive descent is not SMT-checked yet, so a `decreases` clause cannot earn `TS` here.
+    let self_recursive = collector.calls.contains(&f.name);
+    let auto_badge = if collector.unbounded_loops > 0 || self_recursive {
         AutoBadge::AutoTiUnproven
     } else {
         AutoBadge::AutoTs
@@ -124,6 +181,8 @@ pub fn infer_debug_zoom(f: &FnDecl) -> InferredDebugZoom {
         surviving_public_effects: f.effects.clone(),
         collapsed_internal_summary: collapsed,
         caller_obligations,
+        calls: collector.calls.into_iter().collect(),
+        has_decreases,
     }
 }
 
@@ -132,6 +191,7 @@ struct DebugZoomCollector {
     stmts: usize,
     loops: usize,
     unbounded_loops: usize,
+    calls: BTreeSet<String>,
     obs_probes: usize,
     unique_set: BTreeSet<String>,
     internal_unique: BTreeSet<String>,
@@ -277,7 +337,13 @@ impl DebugZoomCollector {
             Expr::Unary { operand, .. } => {
                 self.walk_expr(operand);
             }
-            Expr::Call { args, .. } | Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
+            Expr::Call { callee, args, .. } => {
+                self.calls.insert(callee.clone());
+                for a in args {
+                    self.walk_expr(a);
+                }
+            }
+            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) => {
                 for a in args {
                     self.walk_expr(a);
                 }

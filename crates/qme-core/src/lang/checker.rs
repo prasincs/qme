@@ -65,6 +65,11 @@ pub struct CheckReport {
     pub verified_chains: Vec<VerifiedZoomChain>,
     pub debug_zooms: Vec<InferredDebugZoom>,
     pub smt_discharged: usize,
+    /// Keys ([`no_overflow_key`]) of `Exec` integer `+`/`-`/`*` operations whose mathematical
+    /// result `qme-smt` kernel-proved to lie in `[-2^62, 2^62]`. Backends may omit the runtime
+    /// overflow trap for exactly these operations (ADR-030).
+    #[serde(default)]
+    pub proven_no_overflow: BTreeSet<String>,
 }
 
 impl CheckReport {
@@ -90,6 +95,7 @@ pub fn check_source(source: &str) -> CheckReport {
             verified_chains: Vec::new(),
             debug_zooms: Vec::new(),
             smt_discharged: 0,
+            proven_no_overflow: BTreeSet::new(),
         },
     }
 }
@@ -221,8 +227,13 @@ pub fn check_program(program: &Program) -> CheckReport {
         functions: checker.functions,
         verified_edges: checker.verified_edges,
         verified_chains: checker.verified_chains,
-        debug_zooms: checker.debug_zooms,
+        debug_zooms: {
+            let mut zooms = checker.debug_zooms;
+            crate::lang::debug_zoom::propagate_auto_ti(&mut zooms);
+            zooms
+        },
         smt_discharged: checker.smt_discharged,
+        proven_no_overflow: checker.proven_no_overflow,
     }
 }
 
@@ -343,6 +354,11 @@ struct Checker {
     lazy_purity_by_binding: BTreeMap<u64, (BTreeSet<String>, bool)>,
     fn_ret_lazy_purity: BTreeMap<String, (BTreeSet<String>, bool)>,
     smt_discharged: usize,
+    proven_no_overflow: BTreeSet<String>,
+    /// Non-zero while checking code whose evaluation is deferred or repeated relative to the facts
+    /// in scope (closure / `lazy` / handler-clause / `defer` cleanup bodies, `while` guards).
+    /// Range proofs made there could rest on stale facts, so none are recorded.
+    no_overflow_proof_blocked: usize,
 }
 
 impl Checker {
@@ -1556,6 +1572,7 @@ impl Checker {
                     // Typecheck cleanup expression in a cloned snapshot so normal-path linearity is checked independently
                     let mut cleanup_env = env.clone();
                     let mut cleanup_smt = smt_facts.clone();
+                    self.no_overflow_proof_blocked += 1;
                     let _ = self.check_expr(
                         cleanup,
                         &mut cleanup_env,
@@ -1565,6 +1582,7 @@ impl Checker {
                         fn_meta,
                         &mut cleanup_smt,
                     );
+                    self.no_overflow_proof_blocked -= 1;
 
                     // Record verified lexical defer for non-honor-system `zoom` verification
                     if has_binding && cleanup_cfl_ok {
@@ -1734,6 +1752,9 @@ impl Checker {
                     }
                 }
                 Stmt::While { cond, body, span } => {
+                    // The guard is re-evaluated every iteration but checked here against
+                    // pre-loop facts, so range proofs for it would be unsound.
+                    self.no_overflow_proof_blocked += 1;
                     let cond_info = self.check_expr(
                         cond,
                         env,
@@ -1743,6 +1764,7 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
+                    self.no_overflow_proof_blocked -= 1;
                     if let Err(err) = check_universe_flow(
                         cond_info.universe,
                         Universe::Exec,
@@ -2132,6 +2154,83 @@ impl Checker {
         fn_meta: &mut FnZoomMeta,
         smt_facts: &mut SmtFactEnv,
     ) -> ExprInfo {
+        let deferred = matches!(
+            expr,
+            Expr::Closure { .. } | Expr::Lazy { .. } | Expr::Thunk { .. }
+        );
+        self.no_overflow_proof_blocked += usize::from(deferred);
+        let info = self.check_expr_inner(
+            expr,
+            env,
+            allowed_effects,
+            ctx_universe,
+            recorded_bindings,
+            fn_meta,
+            smt_facts,
+        );
+        self.no_overflow_proof_blocked -= usize::from(deferred);
+        info
+    }
+
+    /// Records that the `Exec` integer operation `expr` cannot overflow a 64-bit `Int`, when
+    /// `qme-smt` kernel-verifies `-2^62 <= expr <= 2^62` from the facts valid at this point.
+    fn try_prove_no_overflow(
+        &mut self,
+        expr: &Expr,
+        l_ty: Option<&TypeExpr>,
+        r_ty: Option<&TypeExpr>,
+        smt_facts: &SmtFactEnv,
+    ) {
+        const BOUND: i128 = 1 << 62;
+        let plain_int = |t: Option<&TypeExpr>| {
+            t.is_some_and(|t| matches!(unwrap_refined(t).kind, TypeKind::Int | TypeKind::Nat))
+        };
+        if self.no_overflow_proof_blocked > 0 || !plain_int(l_ty) || !plain_int(r_ty) {
+            return;
+        }
+        let Some(lin) = lower_linear_expr(expr) else { return };
+        if smt_facts.mentions_float(&lin) {
+            return;
+        }
+        let proven = if lin.coeffs.is_empty() {
+            (-BOUND..=BOUND).contains(&lin.constant)
+        } else {
+            let assumptions = smt_facts.build_assumptions();
+            // Cheap pre-filter: a variable no fact mentions has no bound to prove from.
+            let constrained = |v: &String| {
+                assumptions
+                    .iter()
+                    .any(|a| a.lhs.coeffs.contains_key(v) || a.rhs.coeffs.contains_key(v))
+            };
+            lin.coeffs.keys().all(constrained)
+                && matches!(
+                    OxizSolver::new().solve_vc(&RefinementVc::new(
+                        "int_no_overflow",
+                        assumptions,
+                        vec![
+                            ArithAtom::le(lin.clone(), LinearExpr::constant(BOUND)),
+                            ArithAtom::ge(lin, LinearExpr::constant(-BOUND)),
+                        ],
+                    )),
+                    SmtVerdict::Verified(_)
+                )
+        };
+        if proven {
+            self.proven_no_overflow.insert(no_overflow_key(expr));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Binding>,
+        allowed_effects: &BTreeSet<String>,
+        ctx_universe: Universe,
+        recorded_bindings: &mut Vec<(String, Grade, Mode)>,
+        fn_meta: &mut FnZoomMeta,
+        smt_facts: &mut SmtFactEnv,
+    ) -> ExprInfo {
         match expr {
             Expr::Unit(_) => ExprInfo::pure_exec_ty(TypeExpr::unit()),
             Expr::Int(_, _) => ExprInfo::pure_exec_ty(TypeExpr::int()),
@@ -2215,6 +2314,10 @@ impl Checker {
                 );
                 let l_is_float = l.ty.as_ref().is_some_and(is_float_ty);
                 let r_is_float = r.ty.as_ref().is_some_and(is_float_ty);
+                if ctx_universe == Universe::Exec && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                {
+                    self.try_prove_no_overflow(expr, l.ty.as_ref(), r.ty.as_ref(), smt_facts);
+                }
                 if ctx_universe == Universe::Exec {
                     for (side, u) in [("lhs", l.universe), ("rhs", r.universe)] {
                         if let Err(err) = check_universe_flow(u, Universe::Exec, side) {
@@ -3951,6 +4054,7 @@ impl Checker {
                             resume_count: 0,
                             entry_loop_depth: self.loop_scope_stack.len(),
                         });
+                        self.no_overflow_proof_blocked += 1;
                         let clause_info = self.check_block(
                             &clause.body,
                             &mut clause_env,
@@ -3963,6 +4067,7 @@ impl Checker {
                             &mut clause_smt,
                             &format!("handler {effect_name}.{}", clause.name),
                         );
+                        self.no_overflow_proof_blocked -= 1;
                         self.resume_stack.pop();
                         if eff_cfl == ControlFlowLinearity::AbortiveOneShot
                             && info.ty.is_none()
@@ -9962,6 +10067,15 @@ fn collect_free_vars_block(
     if let Some(tail) = &block.tail_expr {
         collect_free_vars(tail, &mut inner_bound, out);
     }
+}
+
+/// Identity of one arithmetic expression node for [`CheckReport::proven_no_overflow`]: source
+/// position plus rendered text. Nested operations that share a start position (`a + b + c`)
+/// render differently, and a node rewritten after checking (e.g. comptime folding) no longer
+/// matches, which safely falls back to the trapping form.
+pub fn no_overflow_key(expr: &Expr) -> String {
+    let sp = expr.span();
+    format!("{}:{}:{expr}", sp.line, sp.col)
 }
 
 #[cfg(test)]

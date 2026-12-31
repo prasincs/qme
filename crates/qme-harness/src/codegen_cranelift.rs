@@ -34,7 +34,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use qme_core::lang::ast::{
     BinOp, Block, Expr, FnDecl, Item, Program, Stmt, TypeExpr, TypeKind, UnOp,
 };
-use qme_core::lang::checker::check_program;
+use qme_core::lang::checker::{check_program, no_overflow_key};
 use qme_core::lang::comptime::fold_comptime_program;
 use qme_core::lang::eval::erase_fn_grade0;
 use qme_core::lang::parser::parse_program;
@@ -183,6 +183,11 @@ void qme_rt_div_zero_panic(void) {
     exit(101);
 }
 
+void qme_rt_int_overflow_panic(void) {
+    fprintf(stderr, "qme runtime error: integer overflow\n");
+    exit(101);
+}
+
 void qme_rt_div_overflow_panic(void) {
     fprintf(stderr, "qme runtime error: signed integer division or remainder overflow (MIN / -1)\n");
     exit(101);
@@ -325,6 +330,9 @@ pub struct CraneliftOptions {
     pub emit_main: bool,
     /// Cranelift optimization level (`"none"`, `"speed"`, or `"speed_and_size"`).
     pub opt_level: String,
+    /// Trap (exit 101) on integer `+`/`-`/`*`/unary `-` overflow instead of wrapping.
+    /// Default `true`: only trapping keeps `qme-smt`-discharged facts true in compiled code.
+    pub overflow_trap: bool,
 }
 
 impl Default for CraneliftOptions {
@@ -334,6 +342,7 @@ impl Default for CraneliftOptions {
             fold_comptime: true,
             emit_main: true,
             opt_level: "speed".to_string(),
+            overflow_trap: true,
         }
     }
 }
@@ -590,6 +599,8 @@ pub fn compile_to_object(
                 scopes: Vec::new(),
                 loop_stack: Vec::new(),
                 terminated: false,
+                overflow_trap: opts.overflow_trap,
+                proven_no_overflow: &report.proven_no_overflow,
             };
             lowerer.lower_fn(f, &sig_info.param_tys, sig_info.uses_sret, needs_scope_mark)?;
             builder.seal_all_blocks();
@@ -1097,6 +1108,10 @@ impl RuntimeImports {
         self.get_or_declare(module, "qme_rt_div_zero_panic", &[], &[])
     }
 
+    fn int_overflow_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_int_overflow_panic", &[], &[])
+    }
+
     fn div_overflow_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
         self.get_or_declare(module, "qme_rt_div_overflow_panic", &[], &[])
     }
@@ -1422,6 +1437,8 @@ struct FnLowerer<'a, 'b> {
     scopes: Vec<BTreeMap<String, (ClType, VarSlot)>>,
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
+    overflow_trap: bool,
+    proven_no_overflow: &'a BTreeSet<String>,
 }
 
 impl FnLowerer<'_, '_> {
@@ -2256,7 +2273,15 @@ impl FnLowerer<'_, '_> {
                         if ty == ClType::Float {
                             Ok((ClType::Float, ClVal::Scalar(self.builder.ins().fneg(s))))
                         } else if ty.is_int_like() {
-                            Ok((ty, ClVal::Scalar(self.builder.ins().ineg(s))))
+                            let ir_ty = self.builder.func.dfg.value_type(s);
+                            let zero = self.builder.ins().iconst(ir_ty, 0);
+                            let (res, ovf) = if ty.is_unsigned() {
+                                self.builder.ins().usub_overflow(zero, s)
+                            } else {
+                                self.builder.ins().ssub_overflow(zero, s)
+                            };
+                            self.emit_overflow_trap(ovf)?;
+                            Ok((ty, ClVal::Scalar(res)))
                         } else {
                             Err(format!("cannot negate type `{ty:?}`"))
                         }
@@ -2277,7 +2302,10 @@ impl FnLowerer<'_, '_> {
                     _ => Err(format!("unsupported unary op `{op:?}` in Cranelift backend")),
                 }
             }
-            Expr::Binary { op, lhs, rhs, .. } => self.lower_binary(*op, lhs, rhs, hint),
+            Expr::Binary { op, lhs, rhs, .. } => {
+                let proven = self.proven_no_overflow.contains(&no_overflow_key(expr));
+                self.lower_binary(*op, lhs, rhs, hint, proven)
+            }
             Expr::Call { callee, args, .. } => self.lower_call(callee, args, hint),
             Expr::MethodCall {
                 receiver,
@@ -2393,6 +2421,7 @@ impl FnLowerer<'_, '_> {
         lhs: &Expr,
         rhs: &Expr,
         hint: Option<&ClType>,
+        proven_no_overflow: bool,
     ) -> Result<(ClType, ClVal), String> {
         // Short-circuit boolean operators (`&&`, `||`, `=>`).
         match op {
@@ -2549,9 +2578,31 @@ impl FnLowerer<'_, '_> {
         let unsigned = common.is_unsigned();
 
         match op {
-            BinOp::Add => Ok((common, ClVal::Scalar(self.builder.ins().iadd(li, ri)))),
-            BinOp::Sub => Ok((common, ClVal::Scalar(self.builder.ins().isub(li, ri)))),
-            BinOp::Mul => Ok((common, ClVal::Scalar(self.builder.ins().imul(li, ri)))),
+            // `+`/`-`/`*` trap on overflow so compiled code agrees with `eval.rs` and the
+            // mathematical-integer model `qme-smt` proves `assert`s against.
+            // ...unless the checker kernel-proved this exact node stays in range.
+            BinOp::Add if proven_no_overflow => {
+                Ok((common, ClVal::Scalar(self.builder.ins().iadd(li, ri))))
+            }
+            BinOp::Sub if proven_no_overflow => {
+                Ok((common, ClVal::Scalar(self.builder.ins().isub(li, ri))))
+            }
+            BinOp::Mul if proven_no_overflow => {
+                Ok((common, ClVal::Scalar(self.builder.ins().imul(li, ri))))
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                let ins = self.builder.ins();
+                let (res, ovf) = match (op, unsigned) {
+                    (BinOp::Add, false) => ins.sadd_overflow(li, ri),
+                    (BinOp::Add, true) => ins.uadd_overflow(li, ri),
+                    (BinOp::Sub, false) => ins.ssub_overflow(li, ri),
+                    (BinOp::Sub, true) => ins.usub_overflow(li, ri),
+                    (_, false) => ins.smul_overflow(li, ri),
+                    (_, true) => ins.umul_overflow(li, ri),
+                };
+                self.emit_overflow_trap(ovf)?;
+                Ok((common, ClVal::Scalar(res)))
+            }
             BinOp::Div => {
                 self.emit_div_checks(li, ri, &common, unsigned)?;
                 let res = if unsigned {
@@ -2693,6 +2744,27 @@ impl FnLowerer<'_, '_> {
             self.builder.switch_to_block(safe_blk);
             self.terminated = false;
         }
+        Ok(())
+    }
+
+    /// Branches to a cold `qme_rt_int_overflow_panic` (exit 101) block when `ovf != 0`.
+    fn emit_overflow_trap(&mut self, ovf: Value) -> Result<(), String> {
+        if !self.overflow_trap {
+            return Ok(());
+        }
+        let ovf_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+        self.builder.set_cold_block(ovf_blk);
+        self.builder.ins().brif(ovf, ovf_blk, &[], ok_blk, &[]);
+        self.builder.seal_block(ovf_blk);
+        self.builder.seal_block(ok_blk);
+        self.builder.switch_to_block(ovf_blk);
+        let id = self.runtime.int_overflow_panic(self.module)?;
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(fref, &[]);
+        self.builder.ins().trap(TrapCode::INTEGER_OVERFLOW);
+        self.builder.switch_to_block(ok_blk);
+        self.terminated = false;
         Ok(())
     }
 

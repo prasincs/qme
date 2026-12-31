@@ -1,0 +1,25 @@
+// Adversarial #40: SMT-discharged fact vs. machine integer overflow (ADR-030).
+//
+// `qme-smt` proves `y > x` over mathematical integers. Before ADR-030 the compiled backends
+// wrapped at `i64::MAX`, so `bump(9223372036854775807)` returned 0 and silently contradicted a
+// kernel-checked `assert`. Compiled code must now TRAP (`qme runtime error: integer overflow`)
+// under the default `--overflow trap` profile instead of ever observing `y <= x`.
+// Expected: checks clean (1 SMT discharge); `bump(i64::MAX)` aborts in every compiled backend.
+
+fn bump(x: Int) -> Int {
+  let y: Int = x + 1;
+  proof { assert y > x; }
+  if y > x { 1 } else { 0 }
+}
+
+fn negate(x: Int) -> Int {
+  0 - x - 1
+}
+
+fn square(x: Int) -> Int {
+  x * x
+}
+
+fn demo_overflow() -> Int {
+  bump(9223372036854775807)
+}
