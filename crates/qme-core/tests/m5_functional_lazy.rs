@@ -216,6 +216,7 @@ fn functional_lazy_demo_eval_erased_and_compiled_o3_parity() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted = emit_rust_from_source(&src, &opts).expect("emit rust");
     assert!(
@@ -435,6 +436,7 @@ fn paired_abba_o3_bench_fused_lazy_pipeline_vs_rust_loop() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted = emit_rust_from_source(&src, &opts).expect("emit rust");
 
@@ -810,6 +812,7 @@ fn test_returned_lazy() -> Int {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted = emit_rust_from_source(codegen_regressions_src, &opts).expect("emit rust");
     let full_src = format!(

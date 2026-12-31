@@ -135,6 +135,7 @@ fn clbg_nbody_eval_erased_and_native_parity() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = r#"
 let (e0, e1) = demo_nbody_1000();
@@ -188,6 +189,7 @@ fn clbg_spectral_norm_eval_erased_and_native_parity() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = if cfg!(debug_assertions) {
         r#"
@@ -281,6 +283,7 @@ fn generic_collections_eval_erased_and_native_parity() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = r#"println!("{:?}", demo_generics());"#;
     let emitted =
@@ -485,6 +488,7 @@ fn type_safety_float_secret_fixed_width_and_generics() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted = emit_rust_binary_source(
         valid_fixed_and_float,
@@ -714,6 +718,7 @@ fn paired_abba_clbg_f64_benchmarks_vs_rust() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
 
     // 1. Build CLBG n-body binaries (QME vs hand-written Rust)

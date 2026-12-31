@@ -341,6 +341,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
                 fold_comptime: true,
                 emit_forbid_unsafe: true,
                 overflow: qme_core::codegen_rust::OverflowMode::Trap,
+                extern_linkage: Default::default(),
             };
             let emitted = emit_rust_from_source(&qme_src, &opts)
                 .map_err(|e| format!("codegen `{}`: {e}", spec.qme_rel_path))?;
@@ -409,6 +410,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
             fold_comptime: true,
             emit_forbid_unsafe: true,
             overflow: qme_core::codegen_rust::OverflowMode::Trap,
+            extern_linkage: Default::default(),
         };
         let emitted_no_obs = emit_rust_from_source(&ch_no_obs, &opts)
             .map_err(|e| format!("codegen async_channel_l3 (no obs): {e}"))?;

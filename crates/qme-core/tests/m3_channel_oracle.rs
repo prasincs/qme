@@ -288,6 +288,7 @@ fn demo_async_channel_l3_eval_erasure_and_native_o3_parity() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = r#"
 let d = demo_async_channel_l3();

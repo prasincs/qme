@@ -73,7 +73,7 @@ fn print_help(bin_name: &str) {
     println!("                                      Parse & type/mode/QTT/SMT check with caret diagnostics");
     println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Compile or evaluate and execute a `.qme` entrypoint");
-    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
+    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--export <fn,fn,...>] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Build a Grade-0-erased native ELF or wasm32 binary (alias for `compile`)");
     println!("  {bin_name} test [<dir>]             Run `.qme` examples & adversarial soundness suite (alias for `suite`)");
     println!("  {bin_name} viz <file.qme> [-o|--out <out.html>]");
@@ -496,6 +496,7 @@ fn compile_rust_binary_quiet(
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: safety.overflow(),
+        extern_linkage: Default::default(),
     };
 
     let bin_emitted = if !has_qme_main {
@@ -917,6 +918,17 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                     "--no-std" => {
                         opts.no_std = true;
                         i += 1;
+                    }
+                    "--export" => {
+                        let Some(list) = args.get(i + 1) else {
+                            eprintln!(
+                                "{bin_name} error: `--export` requires a comma-separated list of function names"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        opts.exports
+                            .extend(list.split(',').filter(|n| !n.is_empty()).map(str::to_string));
+                        i += 2;
                     }
                     "--target" => {
                         let Some(target) = args.get(i + 1) else {

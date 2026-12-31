@@ -212,6 +212,7 @@ fn compiled_qme_parity_across_10_real_programs() {
             fold_comptime: true,
             emit_forbid_unsafe: true,
             overflow: qme_core::codegen_rust::OverflowMode::Trap,
+            extern_linkage: Default::default(),
         };
         let main_body = format!("println!(\"{{:?}}\", {entry_fn}());");
         let emitted = emit_rust_binary_source(&src, &main_body, &opts)
@@ -271,6 +272,7 @@ fn provable_zero_byte_grade0_binary_overhead() {
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = "println!(\"{:?}\", demo_multiarch_fe25519());";
 
@@ -853,6 +855,7 @@ fn paired_abba_native_runtime_benchmark_and_profile() {
             fold_comptime: true,
             emit_forbid_unsafe: true,
             overflow: qme_core::codegen_rust::OverflowMode::Trap,
+            extern_linkage: Default::default(),
         };
 
         // 1. Emit & compile standalone `.qme` native binary + library asm

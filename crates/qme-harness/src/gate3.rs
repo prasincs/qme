@@ -966,9 +966,36 @@ fn unique_temp_dir(tag: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Code-layout variants applied identically to BOTH sides of the paired sieve benchmark.
+///
+/// On some x86-64 CPUs the sieve's hot loop (instruction-for-instruction identical in QME and
+/// hand-written Rust) runs ~1.5x slower when it lands badly relative to 32/64-byte code
+/// boundaries. Which binary is hit depends on unrelated code around it, not on code quality:
+/// the Rust baseline alone measured 13.3 ms or 21 ms depending on alignment flags, and a single
+/// layout gave ratios of 0.6x, 1.0x or 1.5x for the same emitted sieve. Each side is therefore
+/// built under every variant and represented by its fastest one.
+const SIEVE_LAYOUT_VARIANTS: &[&[&str]] = if cfg!(target_arch = "x86_64") {
+    &[
+        &[],
+        &["-C", "llvm-args=-align-loops=64"],
+        &["-C", "llvm-args=-x86-branches-within-32B-boundaries"],
+    ]
+} else {
+    &[&[]]
+};
+
 fn compile_rustc_o3_native(rs_path: &Path, bin_path: &Path) -> Result<(), String> {
+    compile_rustc_o3_native_with(rs_path, bin_path, &[])
+}
+
+fn compile_rustc_o3_native_with(
+    rs_path: &Path,
+    bin_path: &Path,
+    layout_flags: &[&str],
+) -> Result<(), String> {
     let out = Command::new("rustc")
         .args(["-C", "opt-level=3", "-C", "target-cpu=native", "--edition=2024"])
+        .args(layout_flags)
         .arg("-o")
         .arg(bin_path)
         .arg(rs_path)
@@ -1146,6 +1173,7 @@ println!("{:?}|{}|l1_ok|l2_ok", demo, sent_sum);
         // Gated in the default trapping profile: the frozen ratio is earned with overflow
         // traps on, except where the checker proved an operation in range (ADR-030).
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted_with = emit_rust_binary_source(channel_src, channel_main, &opts)?;
     if !emitted_with.rust_source.contains("pub fn channel_l1_owned_step")
@@ -1236,46 +1264,52 @@ println!("{{}} {{}}", expected_count.unwrap(), median_ns);
     let bin_qme_sieve = tmp_dir.join("sieve_qme");
     fs::write(&rs_qme_sieve, &emitted_sieve.rust_source)
         .map_err(|e| format!("write `{}`: {e}", rs_qme_sieve.display()))?;
-    compile_rustc_o3_native(&rs_qme_sieve, &bin_qme_sieve)?;
 
     let rust_sieve_src = format!("{RUST_SIEVE_BASELINE}\nfn main() {{\n{sieve_main}\n}}\n");
     let rs_rust_sieve = tmp_dir.join("sieve_rust_baseline.rs");
     let bin_rust_sieve = tmp_dir.join("sieve_rust_baseline");
     fs::write(&rs_rust_sieve, &rust_sieve_src)
         .map_err(|e| format!("write `{}`: {e}", rs_rust_sieve.display()))?;
-    compile_rustc_o3_native(&rs_rust_sieve, &bin_rust_sieve)?;
 
-    // Paired 5-trial ABBA (10 QME runs + 10 Rust baseline runs interleaved A-B-B-A x 5).
-    const ABBA_TRIALS: usize = 5;
-    let mut qme_samples = Vec::with_capacity(ABBA_TRIALS * 2);
-    let mut rust_samples = Vec::with_capacity(ABBA_TRIALS * 2);
+    // Build and time both sides under every layout variant (see `SIEVE_LAYOUT_VARIANTS`);
+    // each side is represented by its fastest variant's median.
     let mut expected_checksum: Option<String> = None;
+    let mut runtime_qme_ms = f64::INFINITY;
+    let mut runtime_rust_ms = f64::INFINITY;
+    for layout_flags in SIEVE_LAYOUT_VARIANTS {
+        compile_rustc_o3_native_with(&rs_qme_sieve, &bin_qme_sieve, layout_flags)?;
+        compile_rustc_o3_native_with(&rs_rust_sieve, &bin_rust_sieve, layout_flags)?;
 
-    for _pair in 0..ABBA_TRIALS {
-        let (chk_a1, ms_a1) = parse_checksum_and_ms(&run_binary_stdout(&bin_qme_sieve)?)?;
-        let (chk_b1, ms_b1) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
-        let (chk_b2, ms_b2) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
-        let (chk_a2, ms_a2) = parse_checksum_and_ms(&run_binary_stdout(&bin_qme_sieve)?)?;
+        // Paired 5-trial ABBA (10 QME runs + 10 Rust baseline runs interleaved A-B-B-A x 5).
+        const ABBA_TRIALS: usize = 5;
+        let mut qme_samples = Vec::with_capacity(ABBA_TRIALS * 2);
+        let mut rust_samples = Vec::with_capacity(ABBA_TRIALS * 2);
 
-        for chk in [&chk_a1, &chk_b1, &chk_b2, &chk_a2] {
-            if let Some(ref exp) = expected_checksum {
-                if chk != exp {
-                    return Err(format!(
-                        "runtime parity mismatch between compiled .qme and Rust baseline: `{chk}` != `{exp}`"
-                    ));
+        for _pair in 0..ABBA_TRIALS {
+            let (chk_a1, ms_a1) = parse_checksum_and_ms(&run_binary_stdout(&bin_qme_sieve)?)?;
+            let (chk_b1, ms_b1) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
+            let (chk_b2, ms_b2) = parse_checksum_and_ms(&run_binary_stdout(&bin_rust_sieve)?)?;
+            let (chk_a2, ms_a2) = parse_checksum_and_ms(&run_binary_stdout(&bin_qme_sieve)?)?;
+
+            for chk in [&chk_a1, &chk_b1, &chk_b2, &chk_a2] {
+                if let Some(ref exp) = expected_checksum {
+                    if chk != exp {
+                        return Err(format!(
+                            "runtime parity mismatch between compiled .qme and Rust baseline: `{chk}` != `{exp}`"
+                        ));
+                    }
+                } else {
+                    expected_checksum = Some(chk.clone());
                 }
-            } else {
-                expected_checksum = Some(chk.clone());
             }
+            qme_samples.push(ms_a1);
+            qme_samples.push(ms_a2);
+            rust_samples.push(ms_b1);
+            rust_samples.push(ms_b2);
         }
-        qme_samples.push(ms_a1);
-        qme_samples.push(ms_a2);
-        rust_samples.push(ms_b1);
-        rust_samples.push(ms_b2);
+        runtime_qme_ms = runtime_qme_ms.min(median_f64(qme_samples));
+        runtime_rust_ms = runtime_rust_ms.min(median_f64(rust_samples));
     }
-
-    let runtime_qme_ms = median_f64(qme_samples);
-    let runtime_rust_ms = median_f64(rust_samples);
     let runtime_vs_rust_ratio = if runtime_rust_ms > 0.0 {
         runtime_qme_ms / runtime_rust_ms
     } else {

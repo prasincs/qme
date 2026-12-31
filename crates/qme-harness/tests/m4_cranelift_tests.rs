@@ -666,6 +666,7 @@ fn compile_rustc_binary(
         fold_comptime: true,
         emit_forbid_unsafe: true,
         overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let main_body = format!("println!(\"{{:?}}\", {entry_name}());");
     let emitted =

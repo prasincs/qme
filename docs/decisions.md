@@ -467,7 +467,7 @@ Status legend:
   - Measured cost without a proof: `1.24x` (Rust itself with `-C overflow-checks=on`) to `1.29x` on the sieve; with the proof: parity with wrapping Rust.
   - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
 - **Assumptions / Backtrack Triggers:**
-  1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller (test harness, Wasm host) that violates one can still drive a proven-in-range operation out of range. Exported entry points must validate their parameter refinements at the boundary (tracked with the Wasm host ABI work).
+  1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller that violates one can still drive a proven-in-range operation out of range. Wasm exports built with `--export` validate them at the boundary (`ADR-032`); a native test harness calling emitted Rust directly, and the legacy single `qme_entry` export, do not.
   2. Not yet covered: `<<` shifting bits out, narrowing `as` coercions between fixed-width types, and streams' synthesized accumulators (always trapping, never elided).
   3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
 - **Backtrack / Migration Path:**
@@ -487,3 +487,39 @@ Status legend:
   3. `--mock-externs` goes away for a target once `extern fn` has real linkage there (Wasm host imports first).
 - **Backtrack / Migration Path:**
   - All three are presentation or CLI-policy changes outside frozen `specs/`; the `CheckReport` fields `verified_edges`/`verified_chains` keep their names for API stability.
+
+---
+
+## ADR-032: Wasm Host Interface — Named Exports, Real `extern fn` Imports, and a Validated Scalar Boundary
+- **Decision ID & Status:** `ADR-032` — **Accepted (Reversible; first increment)**
+- **Context & Tradeoff:** A compiled `.qme` Wasm module exposed one scalar `qme_entry()` and was instantiated with zero imports, and `extern fn` lowered to a test double (`ADR-031`), so no interactive browser program could be written. `qme build --target wasm32 --export a,b -o out.wasm` now produces a host-driven module:
+  1. **Named exports.** Each listed function is exported under its own name. It must be non-generic, non-`comptime`, effect-free, and take and return only scalars.
+  2. **Real imports.** With `--export`, every `extern fn` becomes a Wasm import from module `env` (`RustCodegenOptions::extern_linkage = HostImport`); the user module forwards to a generated `__qme_host` shim. `--mock-externs` is rejected in this mode.
+  3. **Validated boundary.** The checker assumes declared types hold; a host is unchecked. Generated glue (`qme_core::runtime_tcb::wasm_host`) therefore validates every untrusted value before `.qme` code sees it — export parameters and import results — and traps (`unreachable`) on violation: `Nat` and unsigned types must fit their range, `Bool` must be `0` or `1`, and each `{ x: T | pred }` refinement is evaluated in checked `i128` arithmetic. This closes `ADR-030` assumption 1 for Wasm exports.
+  4. **ABI.** Integers cross as `i64`, `Bool` as `i32`, `Float` as `f64`. A result that does not fit `i64` (`Int` at `i128` width, large `U64`) traps instead of truncating.
+  5. **TCB.** The emitted user module stays under `#[forbid(unsafe_code)]`. The glue's only `unsafe` tokens are one `unsafe extern "C"` block (items declared `safe fn`, since scalar-only imports cannot break memory safety) and the `#[unsafe(export_name)]` attributes.
+  - Signatures the glue cannot validate fail the build: non-scalar types, refinements on non-integers, refinements mentioning other parameters or using operators beyond `+ - *`, comparisons and boolean connectives, grade-0 parameters, and `secret` results (which must be `declassify_ct`-ed explicitly).
+  - Validated by `examples/wasm_host_life.qme`, executed under `wasmi` against an independent reference, a hostile caller, and a host that lies about an import's result (`crates/qme-harness/tests/wasm_host_interface.rs`), on both `std` and `#![no_std]` profiles.
+  - Alternatives rejected: a linear-memory buffer ABI first (needs `unsafe` pointer glue and a layout contract before anything is usable); trusting the host's values (silently voids refinement-derived facts).
+- **Assumptions / Backtrack Triggers:**
+  1. State lives in the host for now (the example keeps its grid there and reads it through imports). Module-held state across calls, and passing arrays or structs, are the next increments.
+  2. `secret` values passed as arguments to an import leave the module unaudited; `extern fn` parameters are not yet checked for secrecy.
+  3. `i64` parameters require `BigInt` on the JavaScript side. Trigger to add an `i32`/`f64` convenience ABI: the browser demos find that awkward.
+  4. `wasmi` (pure Rust) is a dev-dependency of `qme-harness` only, built with `portable-dispatch` because its tail-call dispatch overflows the stack in unoptimised builds.
+- **Backtrack / Migration Path:**
+  - Strictly additive: without `--export`, `qme_entry` builds and `ExternLinkage::TestDouble` behave as before.
+
+---
+
+## ADR-033: Layout-Robust Gate 3 Sieve Measurement (Best-of-Layouts on Both Sides)
+- **Decision ID & Status:** `ADR-033` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Gate 3's `runtime_vs_rust_ratio` compares one QME binary against one hand-written Rust binary on a ~13 ms sieve loop. On some x86-64 CPUs that loop is bimodal with code alignment: instruction-for-instruction identical hot loops measured `13.3 ms` or `20–21 ms`, and which binary was slow flipped with unrelated edits to either side (changing only the harness's counting loop flipped the Rust baseline from slow to fast and QME from fast to slow). Observed single-layout ratios for the same emitted sieve: `0.598x` and `1.008x` in CI, `1.34x` in a CI benchmark, `1.52x` and `0.65x` locally. The frozen `1.05x` threshold was therefore being decided by layout luck, in either direction. No single alignment flag fixed every binary (`-x86-branches-within-32B-boundaries` and `-align-loops=64` each repaired some), and the root micro-architectural cause was not pinned down without hardware counters.
+  - **Resolution:** `gate3.rs` builds and times **both** sides under three layouts (default, `-align-loops=64`, `-x86-branches-within-32B-boundaries`) and represents each side by its fastest variant's median. The frozen threshold in `benchmarks/frozen/benchmark_targets.toml` is unchanged. Measured after the change: `0.994x–1.003x` across runs on the CPU that produced `1.52x`.
+  - Alternative rejected: applying one flag to both sides (still bimodal for some binaries); leaving it (random red or green).
+- **Assumptions / Backtrack Triggers:**
+  1. Taking each side's best layout measures code quality, not alignment; it cannot hide a real codegen regression, which slows every layout.
+  2. `native_codegen_bench` still measures a single layout and can show the same artifact in its informational `vs unchecked` column.
+  3. Trigger to revisit: hardware counters identify the cause, or a workload less sensitive to alignment replaces the sieve.
+- **Backtrack / Migration Path:**
+  - Reducing `SIEVE_LAYOUT_VARIANTS` to the default layout restores the previous single-layout measurement.
+
