@@ -77,6 +77,7 @@ pub fn run_stdio_lsp() -> Result<(), String> {
 }
 
 /// Runs the Core-QME LSP server over arbitrary `BufRead`/`Write` streams (used by stdio & tests).
+/// Returns `Err` when the client sends `exit` without first requesting `shutdown`.
 pub fn run_lsp_over_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<(), String> {
     let mut server = LspServer::new();
     while !server.should_exit() {
@@ -108,6 +109,10 @@ pub fn run_lsp_over_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Re
                 break;
             }
         }
+    }
+    // LSP: `exit` without a preceding `shutdown` is an abnormal termination (exit code 1).
+    if server.lifecycle == (Lifecycle::Exited { after_shutdown: false }) {
+        return Err("`exit` received without a prior `shutdown` request".to_string());
     }
     Ok(())
 }

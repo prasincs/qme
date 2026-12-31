@@ -1069,3 +1069,24 @@ fn lsp_exit_without_shutdown_is_honoured_in_every_state() {
     assert!(server.should_exit());
     assert!(!server.is_shutdown());
 }
+
+/// LSP 3.17: the server exits with code 0 only if `shutdown` preceded `exit`, else with code 1.
+#[test]
+fn lsp_exit_status_reflects_whether_shutdown_preceded_exit() {
+    let session = |with_shutdown: bool| {
+        let mut input = Vec::new();
+        let mut frame = |msg: Value| write_lsp_message(&mut input, &msg).expect("frame");
+        frame(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+        if with_shutdown {
+            frame(json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null }));
+        }
+        frame(json!({ "jsonrpc": "2.0", "method": "exit" }));
+        run_lsp_over_io(Cursor::new(&input), &mut Vec::new())
+    };
+    assert_eq!(session(true), Ok(()));
+    let err = session(false).expect_err("abrupt exit must be reported");
+    assert!(err.contains("without a prior `shutdown`"), "{err}");
+
+    // End of input without `exit` (client closed the pipe) is not that error.
+    assert_eq!(run_lsp_over_io(Cursor::new(&[] as &[u8]), &mut Vec::new()), Ok(()));
+}

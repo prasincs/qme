@@ -589,3 +589,23 @@ Status legend:
   4. Found and not fixed: `qme check` accepts a closure that captures a `let mut` variable which is assigned afterwards, but the Rust backend then fails to compile it (borrow conflict); a scalar bound from a `match` on a `local` enum is treated as `local` and cannot be returned (worked around with `len + 0` in `roaring_bitmap.qme`); a type-level length named like a loop variable produces false bounds errors; the evaluator overflows its stack at a recursion depth between 80 and 160; Cranelift cannot run the enum-converted examples.
 - **Backtrack / Migration Path:**
   - Each suite is an independent test file plus additions to one example; removing a suite does not affect the others. Existing function signatures in the examples are unchanged.
+
+---
+
+## ADR-037: Six Defects From the Upstream-Suite Work Fixed (Evaluator Depth, Closure Capture, Dead Code, Payload Locality, Return-Type Lengths, Exhaustiveness)
+- **Decision ID & Status:** `ADR-037` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `ADR-036` and `ADR-035` listed defects found and left open. They are fixed here; each has regression tests in `crates/qme-core/tests/regressions_adr037.rs`, including the case that must still be rejected where a rule was loosened.
+  1. **Evaluator recursion.** Deep recursion aborted the process (stack overflow at depth 80–160 on a test thread). Evaluation now runs on its own 1 GiB-reserved stack and nested `.qme` calls are bounded by `MAX_EVAL_CALL_DEPTH` (4096 native, 64 on `wasm32`, which has no thread to move to); exceeding it is an ordinary evaluation error.
+  2. **Closure capture (Rust backend).** A closure captures values, which is what the evaluator implements; the backend captured by reference, so assigning to a captured `let mut` afterwards failed to compile. Closures are now emitted as `move` closures (scalars and references copied in, owned aggregates re-bound as a shared reference at creation). Closures that write an outer variable, or capture something outside that scheme, keep the previous form.
+  3. **Dead code after `return` (Rust backend).** The `let x = e; return x;` peephole dropped `x` while later, unreachable statements still named it. Statements after an unconditional `return` in a block are no longer emitted.
+  4. **Scalar payloads of a `local` enum.** A scalar bound by a `match` arm inherited the scrutinee's locality and could not be stored in the result. It now crosses locality, as indexing an array of scalars already did (`ADR-034`); aggregate payloads still cannot escape. The `len + 0` workaround in `roaring_bitmap.qme` is removed.
+  5. **Array lengths in return types.** `fn zeros(w: Nat) -> Array<Int, w>` gave the caller a value typed `Array<Int, w>`, read against the caller's own `w`. The length is now rewritten to the call argument when that is a literal or an immutable variable, and dropped (unknown) otherwise.
+  6. **Exhaustiveness.** Only the outermost constructor was examined, so `match (a, b)` over two enums passed with combinations missing, and `Some(true)`/`Some(false)` was wrongly rejected. `lang/exhaustive.rs` implements the standard pattern-matrix check and reports an uncovered example.
+  - Also: the language server now reports `exit` without a prior `shutdown` as a failure (exit code 1), per LSP 3.17.
+- **Assumptions / Backtrack Triggers:**
+  1. Item 6 is stricter than before; a program that relied on the gap now needs a catch-all arm. All 85 examples pass unchanged.
+  2. Item 2 changes the emitted form of most closures. Trigger to revisit: a benchmark regression traced to `move` capture.
+  3. Item 5 handles lengths built from literals, parameters and binary operators; anything else is dropped to unknown, which costs a static bounds proof, not soundness.
+  4. Not addressed: Cranelift does not lower structs or enums (`ADR-026`, a stated limit rather than a defect), so it cannot run the enum-based examples; and the Rust backend passes some read-only aggregates by value.
+- **Backtrack / Migration Path:**
+  - The six changes are independent: `eval.rs` (1), `codegen_rust.rs` (2, 3), `checker.rs` (4, 5), `lang/exhaustive.rs` plus one call site (6).

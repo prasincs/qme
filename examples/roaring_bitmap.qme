@@ -255,13 +255,11 @@ fn container_kind(c: local Container) -> Int {
 }
 
 // An owned copy of a container that stays behind in a borrowed or still-live array.
-// (`+ 0`: the checker types a payload `Int` bound from a `local` match as `local`; the
-// arithmetic result is an ordinary `Int` that may be stored in the returned value.)
 fn container_clone(c: local Container) -> unique Container {
   match c {
-    Container::ArrayC(len, vals) => { return Container::ArrayC(len + 0, Array::clone(vals)); }
-    Container::BitmapC(card, words) => { return Container::BitmapC(card + 0, Array::clone(words)); }
-    Container::RunC(n_runs, intervals) => { return Container::RunC(n_runs + 0, Array::clone(intervals)); }
+    Container::ArrayC(len, vals) => { return Container::ArrayC(len, Array::clone(vals)); }
+    Container::BitmapC(card, words) => { return Container::BitmapC(card, Array::clone(words)); }
+    Container::RunC(n_runs, intervals) => { return Container::RunC(n_runs, Array::clone(intervals)); }
   }
 }
 

@@ -775,6 +775,7 @@ pub fn eval_program_fn_with_hooks(
         active_cells: BTreeMap::new(),
         active_resumes: Vec::new(),
         lazies: Vec::new(),
+        call_depth: 0,
     };
 
     let mut env = BTreeMap::new();
@@ -805,7 +806,8 @@ pub fn eval_program_fn_with_hooks(
     }
 
     let mut fuel = 5_000_000usize;
-    let result = match eval_block(&target_fn.body, &mut env, &mut ctx, &mut fuel) {
+    let evaluated = on_eval_stack(|| eval_block(&target_fn.body, &mut env, &mut ctx, &mut fuel));
+    let result = match evaluated {
         Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
         Err(EvalErr::Abort(ab)) => Err(ab.abort),
         Err(EvalErr::Break) => return Err("`break` outside loop during eval".to_string()),
@@ -848,7 +850,7 @@ fn eval_fn_with_args(
     }
     let mut ctx = EvalCtx::pure_only(fns);
     let mut fuel = 5_000_000usize;
-    match eval_block(&f.body, &mut env, &mut ctx, &mut fuel) {
+    match on_eval_stack(|| eval_block(&f.body, &mut env, &mut ctx, &mut fuel)) {
         Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
         Err(EvalErr::Abort(ab)) => Err(format!(
             "unhandled abort from `{}.{}` (code {}) during pure eval",
@@ -872,7 +874,7 @@ pub(crate) fn eval_expr_in_env(
     let mut local_env = env.clone();
     let mut ctx = EvalCtx::pure_only(fns);
     let mut fuel = 1_000_000usize;
-    match eval_expr(expr, &mut local_env, &mut ctx, &mut fuel) {
+    match on_eval_stack(|| eval_expr(expr, &mut local_env, &mut ctx, &mut fuel)) {
         Ok(v) | Err(EvalErr::Return(v)) => Ok(v),
         Err(EvalErr::Abort(ab)) => Err(format!(
             "unhandled abort from `{}.{}` (code {}) during pure eval",
@@ -938,6 +940,51 @@ struct EvalCtx<'a> {
     active_cells: BTreeMap<String, usize>,
     active_resumes: Vec<ActiveResume>,
     lazies: Vec<LazyState>,
+    call_depth: usize,
+}
+
+/// Deepest chain of nested `.qme` function calls the evaluator follows before reporting an
+/// error. The tree-walking interpreter spends native stack per call, so without a bound deep
+/// recursion aborts the whole process instead of failing the evaluation.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_EVAL_CALL_DEPTH: usize = 4096;
+/// Wasm has one small fixed stack and no threads to move the evaluation onto.
+#[cfg(target_arch = "wasm32")]
+pub const MAX_EVAL_CALL_DEPTH: usize = 64;
+
+/// Native stack reserved for one evaluation; sized for `MAX_EVAL_CALL_DEPTH` frames of an
+/// unoptimised build. The pages are only committed when touched.
+#[cfg(not(target_arch = "wasm32"))]
+const EVAL_STACK_BYTES: usize = 1 << 30;
+
+/// Runs one evaluation on a stack large enough for `MAX_EVAL_CALL_DEPTH`.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_eval_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    thread_local! {
+        static ON_EVAL_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if ON_EVAL_STACK.get() {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("qme-eval".to_string())
+            .stack_size(EVAL_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                ON_EVAL_STACK.set(true);
+                run()
+            })
+            .expect("spawn evaluator thread");
+        match worker.join() {
+            Ok(value) => value,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_eval_stack<T>(run: impl FnOnce() -> T) -> T {
+    run()
 }
 
 impl<'a> EvalCtx<'a> {
@@ -956,6 +1003,7 @@ impl<'a> EvalCtx<'a> {
             active_cells: BTreeMap::new(),
             active_resumes: Vec::new(),
             lazies: Vec::new(),
+            call_depth: 0,
         }
     }
 
@@ -2086,9 +2134,16 @@ fn eval_expr(
                         call_env.insert(param.name.clone(), val);
                     }
                 }
+                if ctx.call_depth >= MAX_EVAL_CALL_DEPTH {
+                    return Err(eval_err(format!(
+                        "evaluator exceeded call depth {MAX_EVAL_CALL_DEPTH} in `{callee}`"
+                    )));
+                }
                 let saved_caps = std::mem::replace(&mut ctx.cap_bindings, callee_caps);
                 let saved_cells = std::mem::take(&mut ctx.active_cells);
+                ctx.call_depth += 1;
                 let res = eval_block(&target_fn.body, &mut call_env, ctx, fuel);
+                ctx.call_depth -= 1;
                 ctx.active_cells = saved_cells;
                 ctx.cap_bindings = saved_caps;
                 return match res {
