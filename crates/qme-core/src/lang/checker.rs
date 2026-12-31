@@ -65,6 +65,11 @@ pub struct CheckReport {
     pub verified_chains: Vec<VerifiedZoomChain>,
     pub debug_zooms: Vec<InferredDebugZoom>,
     pub smt_discharged: usize,
+    /// Keys ([`no_overflow_key`]) of `Exec` integer `+`/`-`/`*` operations whose mathematical
+    /// result `qme-smt` kernel-proved to lie in `[-2^62, 2^62]`. Backends may omit the runtime
+    /// overflow trap for exactly these operations (ADR-030).
+    #[serde(default)]
+    pub proven_no_overflow: BTreeSet<String>,
 }
 
 impl CheckReport {
@@ -90,6 +95,7 @@ pub fn check_source(source: &str) -> CheckReport {
             verified_chains: Vec::new(),
             debug_zooms: Vec::new(),
             smt_discharged: 0,
+            proven_no_overflow: BTreeSet::new(),
         },
     }
 }
@@ -221,8 +227,13 @@ pub fn check_program(program: &Program) -> CheckReport {
         functions: checker.functions,
         verified_edges: checker.verified_edges,
         verified_chains: checker.verified_chains,
-        debug_zooms: checker.debug_zooms,
+        debug_zooms: {
+            let mut zooms = checker.debug_zooms;
+            crate::lang::debug_zoom::propagate_auto_ti(&mut zooms);
+            zooms
+        },
         smt_discharged: checker.smt_discharged,
+        proven_no_overflow: checker.proven_no_overflow,
     }
 }
 
@@ -284,6 +295,130 @@ impl SmtFactEnv {
     }
 }
 
+/// Flow-sensitive OxCaml uniqueness state for a binding (supports projection-tree field tracking,
+/// two-phase initialization aliasing, and OxCaml dual branch join).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UniquenessState {
+    /// Exclusive ownership is intact (fresh `unique` value or restored after `local` borrow).
+    FreshUnique,
+    /// Permanently downgraded to `aliased` (e.g., passed to an `aliased` `global` consumer).
+    Aliased(Span),
+    /// Uniquely consumed / moved (cannot be used again unless reassigned).
+    Consumed(Span),
+    /// Disjoint fields have been individually aliased or consumed (OxCaml projection tree).
+    PartialFields(BTreeMap<String, UniquenessState>),
+}
+
+impl UniquenessState {
+    fn initial(mode: Mode) -> Self {
+        if mode.uniqueness == Uniqueness::Unique {
+            Self::FreshUnique
+        } else {
+            Self::Aliased(Span::default())
+        }
+    }
+
+    /// OxCaml dual MAY-consume / MAY-alias join across control-flow branches:
+    /// - `Consumed ⊔ _ = Consumed`
+    /// - `Aliased ⊔ FreshUnique = Aliased`
+    /// - `PartialFields` merges field-by-field (`FreshUnique` for untouched fields)
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Consumed(s), _) | (_, Self::Consumed(s)) => Self::Consumed(*s),
+            (Self::FreshUnique, o) | (o, Self::FreshUnique) => o.clone(),
+            (Self::Aliased(s), Self::Aliased(_)) => Self::Aliased(*s),
+            (Self::Aliased(s), Self::PartialFields(m))
+            | (Self::PartialFields(m), Self::Aliased(s)) => {
+                if m.values().any(|v| v.any_consumed().is_some()) {
+                    let mut merged = BTreeMap::new();
+                    for (k, v) in m {
+                        merged.insert(k.clone(), v.join(&Self::Aliased(*s)));
+                    }
+                    Self::PartialFields(merged)
+                } else {
+                    Self::Aliased(*s)
+                }
+            }
+            (Self::PartialFields(m1), Self::PartialFields(m2)) => {
+                let mut merged = BTreeMap::new();
+                for k in m1.keys().chain(m2.keys()) {
+                    if merged.contains_key(k) {
+                        continue;
+                    }
+                    let s1 = m1.get(k).unwrap_or(&Self::FreshUnique);
+                    let s2 = m2.get(k).unwrap_or(&Self::FreshUnique);
+                    merged.insert(k.clone(), s1.join(s2));
+                }
+                Self::PartialFields(merged)
+            }
+        }
+    }
+
+    /// Resolves the uniqueness state at a field projection `path`.
+    fn state_at(&self, path: &[String]) -> UniquenessState {
+        let Some((head, tail)) = path.split_first() else {
+            return self.clone();
+        };
+        match self {
+            Self::FreshUnique => Self::FreshUnique,
+            Self::Aliased(s) => Self::Aliased(*s),
+            Self::Consumed(s) => Self::Consumed(*s),
+            Self::PartialFields(map) => match map.get(head) {
+                Some(child) => child.state_at(tail),
+                None => Self::FreshUnique,
+            },
+        }
+    }
+
+    /// Updates the uniqueness state at a field projection `path`.
+    fn set_at(&mut self, path: &[String], next: UniquenessState) {
+        let Some((head, tail)) = path.split_first() else {
+            *self = next;
+            return;
+        };
+        match self {
+            Self::FreshUnique => {
+                let mut map = BTreeMap::new();
+                let mut child = Self::FreshUnique;
+                child.set_at(tail, next);
+                map.insert(head.clone(), child);
+                *self = Self::PartialFields(map);
+            }
+            Self::PartialFields(map) => {
+                let child = map.entry(head.clone()).or_insert(Self::FreshUnique);
+                child.set_at(tail, next);
+            }
+            Self::Aliased(_) | Self::Consumed(_) => {
+                // Ancestor already aliased or consumed; preserve stronger restriction.
+            }
+        }
+    }
+
+    /// Returns `Some(span)` if this value or any projected subfield has been uniquely consumed.
+    fn any_consumed(&self) -> Option<Span> {
+        match self {
+            Self::Consumed(s) => Some(*s),
+            Self::PartialFields(map) => map.values().find_map(Self::any_consumed),
+            Self::FreshUnique | Self::Aliased(_) => None,
+        }
+    }
+
+    /// Returns `Some((kind, span))` if this value or any projected subfield is not `FreshUnique`.
+    fn any_non_fresh(&self) -> Option<(&'static str, Span)> {
+        match self {
+            Self::FreshUnique => None,
+            Self::Aliased(s) => Some(("aliased", *s)),
+            Self::Consumed(s) => Some(("consumed", *s)),
+            Self::PartialFields(map) => {
+                if let Some(s) = self.any_consumed() {
+                    return Some(("partially consumed", s));
+                }
+                map.values().find_map(Self::any_non_fresh)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Binding {
     id: u64,
@@ -301,6 +436,8 @@ struct Binding {
     is_consumed: bool,
     is_secret: bool,
     declared_secret: bool,
+    uniqueness_state: UniquenessState,
+    alias_root: Option<(u64, String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +480,11 @@ struct Checker {
     lazy_purity_by_binding: BTreeMap<u64, (BTreeSet<String>, bool)>,
     fn_ret_lazy_purity: BTreeMap<String, (BTreeSet<String>, bool)>,
     smt_discharged: usize,
+    proven_no_overflow: BTreeSet<String>,
+    /// Non-zero while checking code whose evaluation is deferred or repeated relative to the facts
+    /// in scope (closure / `lazy` / handler-clause / `defer` cleanup bodies, `while` guards).
+    /// Range proofs made there could rest on stale facts, so none are recorded.
+    no_overflow_proof_blocked: usize,
 }
 
 impl Checker {
@@ -381,6 +523,289 @@ impl Checker {
             message: message.into(),
             span,
         });
+    }
+
+    /// OxCaml Mode Crossing on Uniqueness (Peters et al. 2026 / OxCaml Modes Reference):
+    /// Unboxed register scalar primitives have no heap identity subject to destructive
+    /// overwriting/freeing, so they cross uniqueness freely. Heap/container/struct/enum/
+    /// tuple/function/lazy/capability types do NOT cross uniqueness.
+    fn type_crosses_uniqueness(ty: Option<&TypeExpr>) -> bool {
+        let Some(t) = ty else {
+            return false;
+        };
+        match &unwrap_refined(t).kind {
+            TypeKind::Unit
+            | TypeKind::Bool
+            | TypeKind::Int
+            | TypeKind::Nat
+            | TypeKind::Float
+            | TypeKind::U8
+            | TypeKind::U32
+            | TypeKind::U64
+            | TypeKind::I64
+            | TypeKind::Usize => true,
+            TypeKind::Named {
+                name,
+                type_args,
+                value_indices,
+            } if type_args.is_empty() && value_indices.is_empty() => matches!(
+                name.as_str(),
+                "U8" | "U16"
+                    | "U32"
+                    | "U64"
+                    | "I8"
+                    | "I16"
+                    | "I32"
+                    | "I64"
+                    | "USize"
+                    | "ISize"
+                    | "F32"
+                    | "F64"
+                    | "Char"
+            ),
+            _ => false,
+        }
+    }
+
+    /// OxCaml Mode Crossing on Uniqueness including immediate C-like unit-variant enums
+    /// (e.g., `enum Color { Red, Black }`, which have zero heap payload and are immediate tags).
+    fn type_crosses_uniqueness_ty(&self, ty: Option<&TypeExpr>) -> bool {
+        if Self::type_crosses_uniqueness(ty) {
+            return true;
+        }
+        if let Some(t) = ty
+            && let TypeKind::Named { name, .. } = &unwrap_refined(t).kind
+            && let Some(edecl) = self.enums.get(name)
+            && !edecl.variants.is_empty()
+            && edecl.variants.iter().all(|v| v.fields.is_empty())
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Second-class capability locality (Effekt / Blaze POPL 2026): `Cap<E>` parameters and
+    /// `provide`-scoped capabilities are always `Locality::Local`.
+    fn effective_param_locality(ty: &TypeExpr) -> Locality {
+        if ty.cap_effect_name().is_some() {
+            Locality::Local
+        } else {
+            ty.mode.locality
+        }
+    }
+
+    /// True if two field paths overlap (one is a prefix of the other, including identical paths).
+    fn paths_overlap(a: &[String], b: &[String]) -> bool {
+        let min_len = a.len().min(b.len());
+        a[..min_len] == b[..min_len]
+    }
+
+    /// Extracts `(root_binding_id, root_var_name, field_path)` from a bare variable or field
+    /// projection expression (`x`, `r.a`, `r.a.b`), transparently resolving syntactic aliases.
+    fn extract_access_path(
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+    ) -> Option<(u64, String, Vec<String>)> {
+        let mut fields_rev = Vec::new();
+        let mut cur = expr;
+        loop {
+            match cur {
+                Expr::Var(name, _) => {
+                    let b = env.get(name)?;
+                    fields_rev.reverse();
+                    if let Some((root_id, root_name, mut root_path)) = b.alias_root.clone() {
+                        // Verify the root binding is still the same live binding in `env`
+                        if env.get(&root_name).is_some_and(|rb| rb.id == root_id) {
+                            root_path.extend(fields_rev);
+                            return Some((root_id, root_name, root_path));
+                        }
+                    }
+                    return Some((b.id, name.clone(), fields_rev));
+                }
+                Expr::Field { base, field, .. } => {
+                    fields_rev.push(field.clone());
+                    cur = base.as_ref();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Looks up the current flow-sensitive `UniquenessState` of `(root_id, root_name, path)`.
+    fn lookup_path_uniqueness(
+        env: &BTreeMap<String, Binding>,
+        root_id: u64,
+        root_name: &str,
+        path: &[String],
+    ) -> Option<UniquenessState> {
+        let b = env.get(root_name)?;
+        if b.id != root_id {
+            return None;
+        }
+        Some(b.uniqueness_state.state_at(path))
+    }
+
+    /// Formats a path like `r` or `r.a.b` for diagnostics.
+    fn format_access_path(root: &str, path: &[String]) -> String {
+        if path.is_empty() {
+            root.to_string()
+        } else {
+            format!("{root}.{}", path.join("."))
+        }
+    }
+
+    /// Emits `E-Mode-UniqueViolation` if any part of `(root_id, root_name, path)` has already
+    /// been uniquely consumed.
+    fn check_path_not_consumed(
+        &mut self,
+        env: &BTreeMap<String, Binding>,
+        root_id: u64,
+        root_name: &str,
+        path: &[String],
+        span: Span,
+        context: &str,
+    ) -> bool {
+        if let Some(state) = Self::lookup_path_uniqueness(env, root_id, root_name, path)
+            && let Some(cspan) = state.any_consumed()
+        {
+            let full = Self::format_access_path(root_name, path);
+            self.emit(
+                "E-Mode-UniqueViolation",
+                format!(
+                    "cannot use `{full}` in {context}: already consumed uniquely at {cspan}"
+                ),
+                span,
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Applies flow-sensitive OxCaml uniqueness transition when `expr` is used in a context
+    /// expecting `target_mode` (and optional `target_ty`).
+    /// - `target_mode.uniqueness == Unique` -> marks path `Consumed(span)` (unless mode-crossing)
+    /// - `target_mode.uniqueness == Aliased && target_mode.locality == Local` -> OxCaml temporary
+    ///   borrow: leaves `FreshUnique` intact after the call/use!
+    /// - `target_mode.uniqueness == Aliased && target_mode.locality == Global` -> permanently
+    ///   downgrades path to `Aliased(span)` (OxCaml two-phase initialization).
+    fn apply_path_uniqueness_use(
+        &mut self,
+        expr: &Expr,
+        val_ty: Option<&TypeExpr>,
+        target_mode: Mode,
+        env: &mut BTreeMap<String, Binding>,
+        span: Span,
+    ) {
+        if self.type_crosses_uniqueness_ty(val_ty) {
+            return;
+        }
+        let Some((root_id, root_name, path)) = Self::extract_access_path(expr, env) else {
+            return;
+        };
+        let Some(root_b) = env.get_mut(&root_name) else {
+            return;
+        };
+        let is_tuple_with_unique = !path.is_empty()
+            && root_b.ty.as_ref().is_some_and(|t| {
+                matches!(&unwrap_refined(t).kind, TypeKind::Tuple(elems) if elems.iter().any(|e| e.mode.uniqueness == Uniqueness::Unique))
+            });
+        if root_b.id != root_id
+            || root_b.grade.is_erased()
+            || root_b.cap_effect.is_some()
+            || (root_b.mode.uniqueness != Uniqueness::Unique && !is_tuple_with_unique)
+        {
+            return;
+        }
+        if target_mode.uniqueness == Uniqueness::Unique {
+            root_b
+                .uniqueness_state
+                .set_at(&path, UniquenessState::Consumed(span));
+        } else if target_mode.locality == Locality::Global {
+            // Permanent aliasing (two-phase init): only downgrade if not already consumed.
+            let cur = root_b.uniqueness_state.state_at(&path);
+            if cur.any_consumed().is_none() {
+                root_b
+                    .uniqueness_state
+                    .set_at(&path, UniquenessState::Aliased(span));
+            }
+        }
+        // If `target_mode` is `(Aliased, _, Local)`, this is an OxCaml temporary borrow:
+        // the caller retains `FreshUnique` once the borrowed use finishes!
+    }
+
+    /// Enforces all 3 OxCaml mode axes (`T-SubMode`: `unique <= aliased`, `many <= once`,
+    /// `global <= local`) plus Effekt/Blaze `Cap<E>` capability secrecy (`E-Cap-Escape`).
+    fn check_submode(
+        &mut self,
+        label: &str,
+        val_info: &ExprInfo,
+        target_mode: Mode,
+        target_ty: Option<&TypeExpr>,
+        context: &str,
+        span: Span,
+    ) {
+        let eff_target_locality = target_ty
+            .map(Self::effective_param_locality)
+            .unwrap_or(target_mode.locality);
+
+        // 1. Locality + Effekt/Blaze Capability Secrecy (`Cap<E>` cannot escape into `Global`)
+        let eff_ty = target_ty.or(val_info.ty.as_ref());
+        let crosses_immediate = self.type_crosses_uniqueness_ty(eff_ty);
+        let cap_opt = val_info.cap_effect.as_deref().or(val_info.contains_cap.as_deref());
+        if let Some(eff_name) = cap_opt
+            && eff_target_locality == Locality::Global
+            && !target_ty.is_some_and(|t| t.cap_effect_name().is_some())
+        {
+            self.emit(
+                "E-Cap-Escape",
+                format!(
+                    "lexical capability `{label}` (Cap<{eff_name}>) is strictly local to its `provide` scope and cannot escape into `global` {context}"
+                ),
+                span,
+            );
+        } else if !crosses_immediate
+            && let Err(err) = check_region_escape(label, val_info.mode, eff_target_locality, context)
+        {
+            self.emit("E-Local-Escape", err.to_string(), span);
+        }
+
+        // 2. Uniqueness (`unique <= aliased`, modulo OxCaml scalar/unit-enum mode crossing)
+        if target_mode.uniqueness == Uniqueness::Unique
+            && val_info.mode.uniqueness == Uniqueness::Aliased
+            && !crosses_immediate
+        {
+            self.emit(
+                "E-Mode-UniqueViolation",
+                format!(
+                    "mode mismatch in {context}: `{label}` is `aliased` (or already aliased/partially used), expected `unique`"
+                ),
+                span,
+            );
+        }
+
+        // 3. Linearity (`many <= once`)
+        if target_mode.linearity == Linearity::Many && val_info.mode.linearity == Linearity::Once {
+            self.emit(
+                "E-Mode-Linearity",
+                format!(
+                    "mode mismatch in {context}: `{label}` has future linearity `once` and cannot be weakened to `many`"
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Computes whether a newly constructed aggregate (`StructLit`, `Tuple`, `ArrayLit`, `Enum`)
+    /// is `Unique` (all non-mode-crossing fields/elements are `Unique`) or `Aliased`.
+    fn aggregate_uniqueness(&self, elems: &[(&ExprInfo, Option<&TypeExpr>)]) -> Uniqueness {
+        for &(info, ty_opt) in elems {
+            if info.mode.uniqueness == Uniqueness::Aliased
+                && !self.type_crosses_uniqueness_ty(ty_opt.or(info.ty.as_ref()))
+            {
+                return Uniqueness::Aliased;
+            }
+        }
+        Uniqueness::Unique
     }
 
     fn register_effect(&mut self, decl: &EffectDecl) {
@@ -451,6 +876,11 @@ impl Checker {
                     p.span,
                 );
             }
+            let p_mode = Mode::new(
+                p.mode.uniqueness,
+                p.mode.linearity,
+                Self::effective_param_locality(&p.ty),
+            );
             env.insert(
                 p.name.clone(),
                 Binding {
@@ -459,7 +889,7 @@ impl Checker {
                     mutable: false,
                     ty: Some(p.ty.clone()),
                     grade: p.grade,
-                    mode: p.mode,
+                    mode: p_mode,
                     universe: if p.ty.is_view() {
                         Universe::Obs0
                     } else if p.grade.is_erased() {
@@ -475,6 +905,8 @@ impl Checker {
                     is_consumed: false,
                     is_secret: param_secret,
                     declared_secret: param_secret,
+                    uniqueness_state: UniquenessState::initial(p_mode),
+                    alias_root: None,
                 },
             );
         }
@@ -532,7 +964,7 @@ impl Checker {
                 env.insert(
                     p.name.clone(),
                     Binding {
-                    id: self.fresh_id(),
+                        id: self.fresh_id(),
                         name: p.name.clone(),
                         mutable: false,
                         ty: Some(p.ty.clone()),
@@ -547,10 +979,12 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
-                    min_runtime_uses: 0,
+                        min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: p.is_secret || p.ty.is_secret,
                         declared_secret: p.is_secret || p.ty.is_secret,
+                        uniqueness_state: UniquenessState::initial(p.mode),
+                        alias_root: None,
                     },
                 );
             }
@@ -566,7 +1000,7 @@ impl Checker {
                 env.insert(
                     p.name.clone(),
                     Binding {
-                    id: self.fresh_id(),
+                        id: self.fresh_id(),
                         name: p.name.clone(),
                         mutable: false,
                         ty: Some(p.ty.clone()),
@@ -581,10 +1015,12 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
-                    min_runtime_uses: 0,
+                        min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: p.is_secret || p.ty.is_secret,
                         declared_secret: p.is_secret || p.ty.is_secret,
+                        uniqueness_state: UniquenessState::initial(p.mode),
+                        alias_root: None,
                     },
                 );
             }
@@ -688,27 +1124,34 @@ impl Checker {
                 );
             }
             record_type_smt_facts(&p.name, &p.ty, &mut smt_facts);
+            let p_mode = Mode::new(
+                p.mode.uniqueness,
+                p.mode.linearity,
+                Self::effective_param_locality(&p.ty),
+            );
             let binding = Binding {
-                    id: self.fresh_id(),
+                id: self.fresh_id(),
                 name: p.name.clone(),
                 mutable: false,
                 ty: Some(p.ty.clone()),
                 grade: p.grade,
-                mode: p.mode,
+                mode: p_mode,
                 universe,
                 cap_effect: p.ty.cap_effect_name().map(str::to_string),
                 has_lexical_defer: false,
                 frozen_by_region: 0,
                 runtime_uses: 0,
-                    min_runtime_uses: 0,
+                min_runtime_uses: 0,
                 is_consumed: false,
                 is_secret: param_secret,
                 declared_secret: param_secret,
+                uniqueness_state: UniquenessState::initial(p_mode),
+                alias_root: None,
             };
             fn_meta.bindings.insert(p.name.clone(), binding.clone());
             env.insert(p.name.clone(), binding);
-            checked_params.push((p.name.clone(), p.grade, p.mode));
-            all_bindings.push((p.name.clone(), p.grade, p.mode));
+            checked_params.push((p.name.clone(), p.grade, p_mode));
+            all_bindings.push((p.name.clone(), p.grade, p_mode));
         }
 
         self.check_type_expr(&func.ret_ty, &env, func.span);
@@ -767,14 +1210,22 @@ impl Checker {
             self.emit("E-Obs0-Isolation", err.to_string(), func.span);
         }
 
-        // Enforce no `local` escape from function returning `global`
-        if let Err(err) = check_region_escape(
-            &func.name,
-            block_res.mode,
-            func.ret_ty.mode.locality,
-            &format!("return from `{}`", func.name),
-        ) {
-            self.emit("E-Local-Escape", err.to_string(), func.span);
+        // Enforce 3-axis OxCaml return submoding + Cap<E> secrecy on tail/implicit returns
+        // (explicit `Stmt::Return` already enforced `check_submode` at the return site).
+        let ended_with_return =
+            func.body.tail_expr.is_none() && matches!(func.body.stmts.last(), Some(Stmt::Return { .. }));
+        if ret_universe == Universe::Exec && !ended_with_return {
+            self.check_submode(
+                &func.name,
+                &block_res,
+                func.ret_ty.mode,
+                Some(&func.ret_ty),
+                &format!("return from `{}`", func.name),
+                func.body
+                    .tail_expr
+                    .as_ref()
+                    .map_or(func.span, |e| e.span()),
+            );
         }
 
         // Enforce QTT linear/once consumption on function exit (must not leak unconsumed `1` / `once` / `Rel`)
@@ -913,28 +1364,74 @@ impl Checker {
                             true
                         };
                     // If no explicit type annotation was given, inherit mode/locality from value;
-                    // otherwise enforce region locality so a `local` value cannot be laundered as `global`.
+                    // otherwise enforce 3-axis OxCaml submoding + Effekt/Blaze capability secrecy.
                     let mut eff_mode = if ty.is_none() && *mode == Mode::global_shared() {
                         val_info.mode
                     } else {
-                        *mode
+                        let mut m = *mode;
+                        if let Some(ann) = ty
+                            && ann.cap_effect_name().is_some()
+                        {
+                            m.locality = Locality::Local;
+                        }
+                        m
                     };
-                    if let Err(err) = check_region_escape(
-                        name,
-                        val_info.mode,
-                        eff_mode.locality,
-                        &format!("let binding `{name}`"),
-                    ) {
-                        self.emit("E-Local-Escape", err.to_string(), *span);
-                        eff_mode.locality = Locality::Local;
-                    }
                     let cap_effect = ty
                         .as_ref()
                         .and_then(|t| t.cap_effect_name().map(str::to_string))
-                        .or(val_info.cap_effect);
+                        .or(val_info.cap_effect.clone());
+                    let resolved_ty = ty.clone().or(val_info.ty.clone());
+                    if binding_universe == Universe::Exec {
+                        self.check_submode(
+                            name,
+                            &val_info,
+                            eff_mode,
+                            resolved_ty.as_ref(),
+                            &format!("let binding `{name}`"),
+                            *span,
+                        );
+                        if val_info.mode.locality == Locality::Local
+                            && eff_mode.locality == Locality::Global
+                        {
+                            eff_mode.locality = Locality::Local;
+                        }
+                    }
+
+                    // OxCaml syntactic aliasing (`let x = r` or `let x = r.f` for non-mut `omega`/`many` `unique`):
+                    // shares `r`'s projection tree so `free(x.a); free(r.b)` succeeds while `free(x.a); free(r)` fails.
+                    // Otherwise (e.g. `let mut dst = out`, `let y: T = r`), consume or alias the RHS path immediately.
+                    let let_alias_root = if binding_universe == Universe::Exec
+                        && !*mutable
+                        && eff_mode.uniqueness == Uniqueness::Unique
+                        && eff_mode.linearity == Linearity::Many
+                        && !matches!(*grade, Grade::One | Grade::Aff)
+                        && !self.type_crosses_uniqueness_ty(resolved_ty.as_ref())
+                        && let Some((rid, rname, rpath)) = Self::extract_access_path(value, env)
+                        && env.get(&rname).is_some_and(|rb| {
+                            rb.id == rid
+                                && !rb.mutable
+                                && rb.mode.uniqueness == Uniqueness::Unique
+                                && rb.mode.linearity == Linearity::Many
+                                && rb.mode.locality == eff_mode.locality
+                                && !matches!(rb.grade, Grade::One | Grade::Aff)
+                                && rb.cap_effect.is_none()
+                        }) {
+                        Some((rid, rname, rpath))
+                    } else {
+                        if binding_universe == Universe::Exec {
+                            self.apply_path_uniqueness_use(
+                                value,
+                                resolved_ty.as_ref(),
+                                eff_mode,
+                                env,
+                                *span,
+                            );
+                        }
+                        None
+                    };
+
                     let declared_secret = *is_secret || ty.as_ref().is_some_and(|t| t.is_secret);
                     let eff_secret = declared_secret || val_info.is_secret;
-                    let resolved_ty = ty.clone().or(val_info.ty);
 
                     if eff_secret && resolved_ty.as_ref().is_some_and(is_float_ty) {
                         self.emit(
@@ -971,6 +1468,14 @@ impl Checker {
                         self.lazy_purity_by_binding
                             .insert(binding_id, val_lazy_purity);
                     }
+                    let has_unique_tuple_elem = resolved_ty.as_ref().is_some_and(|t| {
+                        matches!(&unwrap_refined(t).kind, TypeKind::Tuple(elems) if elems.iter().any(|e| e.mode.uniqueness == Uniqueness::Unique))
+                    });
+                    let init_uniq_state = if eff_mode.uniqueness == Uniqueness::Unique || has_unique_tuple_elem {
+                        UniquenessState::FreshUnique
+                    } else {
+                        UniquenessState::Aliased(Span::default())
+                    };
                     let binding = Binding {
                         id: binding_id,
                         name: name.clone(),
@@ -983,10 +1488,12 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
-                    min_runtime_uses: 0,
+                        min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: eff_secret,
                         declared_secret,
+                        uniqueness_state: init_uniq_state,
+                        alias_root: let_alias_root,
                     };
                     if name != "_" {
                         fn_meta.bindings.insert(name.clone(), binding.clone());
@@ -1077,41 +1584,100 @@ impl Checker {
                         self.emit("E-Local-Escape", err.to_string(), *span);
                         eff_mode.locality = Locality::Local;
                     }
+                    if binding_universe == Universe::Exec {
+                        self.apply_path_uniqueness_use(
+                            value,
+                            ty.as_ref().or(val_info.ty.as_ref()),
+                            eff_mode,
+                            env,
+                            *span,
+                        );
+                    }
                     let declared_secret = *is_secret || ty.as_ref().is_some_and(|t| t.is_secret);
                     let eff_secret = declared_secret || val_info.is_secret;
                     for (idx, tb) in bindings.iter().enumerate() {
                         if tb.name == "_" {
                             continue;
                         }
-                        if let Err(err) = check_grade_mode_coupling(&tb.name, *grade, eff_mode) {
+                        let elem_ty = tuple_elem_tys.get(idx).cloned().flatten();
+                        // OxCaml per-element tuple modes: `(unique ChannelL0, SendResult)` gives
+                        // each destructured binding its own independent mode instead of collapsing!
+                        let src_elem_mode = val_info
+                            .tuple_elem_modes
+                            .as_ref()
+                            .and_then(|ms| ms.get(idx).copied())
+                            .unwrap_or(val_info.mode);
+                        let mut elem_mode = if let Some(ref et) = elem_ty {
+                            if ty.is_some() {
+                                Mode::new(
+                                    et.mode.uniqueness,
+                                    et.mode.linearity,
+                                    Self::effective_param_locality(et).max(eff_mode.locality),
+                                )
+                            } else {
+                                src_elem_mode
+                            }
+                        } else {
+                            src_elem_mode
+                        };
+                        if binding_universe == Universe::Exec && ty.is_some() {
+                            let elem_info = ExprInfo {
+                                ty: elem_ty.clone(),
+                                universe: val_info.universe,
+                                mode: src_elem_mode,
+                                cap_effect: elem_ty
+                                    .as_ref()
+                                    .and_then(|t| t.cap_effect_name().map(str::to_string)),
+                                contains_cap: val_info.contains_cap.clone(),
+                                tuple_elem_modes: None,
+                                is_secret: eff_secret,
+                            };
+                            self.check_submode(
+                                &tb.name,
+                                &elem_info,
+                                elem_mode,
+                                elem_ty.as_ref(),
+                                &format!("tuple destructuring `{}`", tb.name),
+                                tb.span,
+                            );
+                            if src_elem_mode.locality == Locality::Local
+                                && elem_mode.locality == Locality::Global
+                            {
+                                elem_mode.locality = Locality::Local;
+                            }
+                        }
+                        if let Err(err) = check_grade_mode_coupling(&tb.name, *grade, elem_mode) {
                             self.emit("E-QTT-ModeCoupling", err.to_string(), tb.span);
                         }
-                        let elem_ty = tuple_elem_tys.get(idx).cloned().flatten();
                         smt_facts.invalidate_var(&tb.name);
                         if let Some(ref et) = elem_ty {
                             record_type_smt_facts(&tb.name, et, smt_facts);
                         }
                         let binding = Binding {
-                    id: self.fresh_id(),
+                            id: self.fresh_id(),
                             name: tb.name.clone(),
                             mutable: tb.mutable,
-                            ty: elem_ty,
+                            ty: elem_ty.clone(),
                             grade: *grade,
-                            mode: eff_mode,
+                            mode: elem_mode,
                             universe: binding_universe,
-                            cap_effect: None,
+                            cap_effect: elem_ty
+                                .as_ref()
+                                .and_then(|t| t.cap_effect_name().map(str::to_string)),
                             has_lexical_defer: false,
                             frozen_by_region: 0,
                             runtime_uses: 0,
-                    min_runtime_uses: 0,
+                            min_runtime_uses: 0,
                             is_consumed: false,
                             is_secret: eff_secret,
                             declared_secret,
+                            uniqueness_state: UniquenessState::initial(elem_mode),
+                            alias_root: None,
                         };
                         fn_meta.bindings.insert(tb.name.clone(), binding.clone());
                         env.insert(tb.name.clone(), binding);
                         local_names.push((tb.name.clone(), tb.span));
-                        recorded_bindings.push((tb.name.clone(), *grade, eff_mode));
+                        recorded_bindings.push((tb.name.clone(), *grade, elem_mode));
                     }
                 }
                 Stmt::Assign { name, value, span } => {
@@ -1140,12 +1706,13 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    let type_ok = if let Some(expected_ty) =
-                        env.get(name).and_then(|b| b.ty.clone())
+                    let target_snap = env.get(name).cloned();
+                    let type_ok = if let Some(ref tb) = target_snap
+                        && let Some(ref expected_ty) = tb.ty
                         && let Some(actual_ty) = &val_info.ty
                     {
                         self.check_expr_satisfies_type(
-                            &expected_ty,
+                            expected_ty,
                             value,
                             actual_ty,
                             env,
@@ -1156,6 +1723,29 @@ impl Checker {
                     } else {
                         true
                     };
+                    if let Some(ref tb) = target_snap {
+                        // Enforce 3-axis OxCaml submoding + Cap<E> secrecy on assignment
+                        // (prevents smuggling `local` or `Cap<E>` into outer `global` variable,
+                        // or overwriting a `unique` variable with an `aliased` value!).
+                        self.check_submode(
+                            &value.to_string(),
+                            &val_info,
+                            tb.mode,
+                            tb.ty.as_ref(),
+                            &format!("assignment to `{name}`"),
+                            *span,
+                        );
+                        let is_self_var = matches!(value, Expr::Var(v, _) if v == name);
+                        if !is_self_var {
+                            self.apply_path_uniqueness_use(
+                                value,
+                                tb.ty.as_ref().or(val_info.ty.as_ref()),
+                                tb.mode,
+                                env,
+                                *span,
+                            );
+                        }
+                    }
                     smt_facts.invalidate_var(name);
                     if type_ok
                         && !smt_facts.float_vars.contains(name)
@@ -1165,11 +1755,13 @@ impl Checker {
                     {
                         smt_facts.var_init.insert(name.clone(), lin);
                     }
-                    if let Some(bid) = env.get(name).map(|b| b.id) {
+                    if let Some(bid) = target_snap.as_ref().map(|b| b.id) {
                         self.check_multishot_outer_mutation(bid, name, *span);
                     }
                     if let Some(b) = env.get_mut(name) {
                         b.is_consumed = false;
+                        b.uniqueness_state = UniquenessState::initial(b.mode);
+                        b.alias_root = None;
                         b.is_secret = b.declared_secret || val_info.is_secret;
                     }
                 }
@@ -1179,9 +1771,10 @@ impl Checker {
                     value,
                     span,
                 } => {
-                    let target_ty = env.get(target).and_then(|b| b.ty.clone());
+                    let target_snap = env.get(target).cloned();
+                    let target_ty = target_snap.as_ref().and_then(|b| b.ty.clone());
                     let target_elem_ty = target_ty.as_ref().and_then(array_elem_type);
-                    if let Some(b) = env.get(target).cloned() {
+                    if let Some(ref b) = target_snap {
                         self.check_multishot_outer_mutation(b.id, target, *span);
                         if b.frozen_by_region > 0 {
                             self.emit(
@@ -1208,9 +1801,26 @@ impl Checker {
                                 ),
                                 *span,
                             );
-                        }
-                        if let Err(err) = check_in_place_mutation(target, b.mode) {
-                            self.emit("E-Mode-AliasedMutation", err.to_string(), *span);
+                        } else if let Some(cspan) = b.uniqueness_state.any_consumed() {
+                            self.emit(
+                                "E-Mode-UniqueViolation",
+                                format!(
+                                    "cannot index-assign `{target}[...]`: `{target}` was already consumed uniquely at {cspan}"
+                                ),
+                                *span,
+                            );
+                        } else {
+                            let live_u = if b.mode.uniqueness == Uniqueness::Unique
+                                && b.uniqueness_state.any_non_fresh().is_none()
+                            {
+                                Uniqueness::Unique
+                            } else {
+                                Uniqueness::Aliased
+                            };
+                            let live_mode = Mode::new(live_u, b.mode.linearity, b.mode.locality);
+                            if let Err(err) = check_in_place_mutation(target, live_mode) {
+                                self.emit("E-Mode-AliasedMutation", err.to_string(), *span);
+                            }
                         }
                     }
                     let idx_info = self.check_expr(
@@ -1281,6 +1891,33 @@ impl Checker {
                             &format!("index assignment into `{target}[...]`"),
                         );
                     }
+                    if let Some(ref tb) = target_snap {
+                        let store_mode = Mode::new(
+                            Uniqueness::Aliased,
+                            Linearity::Once,
+                            tb.mode.locality,
+                        );
+                        self.check_submode(
+                            &value.to_string(),
+                            &val_info,
+                            store_mode,
+                            target_elem_ty.as_ref(),
+                            &format!("index assignment into `{target}[...]`"),
+                            *span,
+                        );
+                        let move_mode = if val_info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(Uniqueness::Unique, val_info.mode.linearity, tb.mode.locality)
+                        } else {
+                            Mode::new(Uniqueness::Aliased, val_info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(
+                            value,
+                            target_elem_ty.as_ref().or(val_info.ty.as_ref()),
+                            move_mode,
+                            env,
+                            *span,
+                        );
+                    }
                     if let Some(b) = env.get_mut(target) {
                         let single_use = b.mode.linearity == Linearity::Once
                             || matches!(b.grade, Grade::One | Grade::Aff);
@@ -1336,12 +1973,22 @@ impl Checker {
                                 ),
                                 *span,
                             );
-                        }
-                        if !b.mutable || b.mode.uniqueness != Uniqueness::Unique {
+                        } else if let Some(cspan) = b.uniqueness_state.any_consumed() {
+                            self.emit(
+                                "E-Mode-UniqueViolation",
+                                format!(
+                                    "cannot mutate struct field `{target}.{field}`: `{target}` was already consumed uniquely at {cspan}"
+                                ),
+                                *span,
+                            );
+                        } else if !b.mutable
+                            || b.mode.uniqueness != Uniqueness::Unique
+                            || b.uniqueness_state.any_non_fresh().is_some()
+                        {
                             self.emit(
                                 "E-Mode-AliasedMutation",
                                 format!(
-                                    "cannot mutate struct field `{target}.{field}`: binding `{target}` must be both `mut` and `unique` (mode `{}`)",
+                                    "cannot mutate struct field `{target}.{field}`: binding `{target}` must be both `mut` and currently `unique` (mode `{}`)",
                                     b.mode
                                 ),
                                 *span,
@@ -1388,8 +2035,8 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    if let (Some(ref exp_ty), Some(act_ty)) =
-                        (expected_field_ty, val_info.ty.as_ref())
+                    if let (Some(exp_ty), Some(act_ty)) =
+                        (expected_field_ty.as_ref(), val_info.ty.as_ref())
                     {
                         self.check_expr_satisfies_type(
                             exp_ty,
@@ -1399,6 +2046,34 @@ impl Checker {
                             smt_facts,
                             *span,
                             &format!("field assignment to `{target}.{field}`"),
+                        );
+                    }
+                    if let Some(ref tb) = target_binding {
+                        // OxCaml mutable-write rule: cannot store a `local` value or `Cap<E>` into a `global` struct!
+                        let store_mode = Mode::new(
+                            Uniqueness::Aliased,
+                            Linearity::Once,
+                            tb.mode.locality,
+                        );
+                        self.check_submode(
+                            &value.to_string(),
+                            &val_info,
+                            store_mode,
+                            expected_field_ty.as_ref(),
+                            &format!("field assignment to `{target}.{field}`"),
+                            *span,
+                        );
+                        let move_mode = if val_info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(Uniqueness::Unique, val_info.mode.linearity, tb.mode.locality)
+                        } else {
+                            Mode::new(Uniqueness::Aliased, val_info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(
+                            value,
+                            expected_field_ty.as_ref().or(val_info.ty.as_ref()),
+                            move_mode,
+                            env,
+                            *span,
                         );
                     }
                     smt_facts.invalidate_var(target);
@@ -1482,13 +2157,31 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    if let Err(err) = check_region_escape(
-                        &value.to_string(),
-                        info.mode,
-                        target_locality,
-                        &format!("return inside `{context_name}`"),
-                    ) {
-                        self.emit("E-Local-Escape", err.to_string(), *span);
+                    let ret_target_mode = if let Some(exp_ty) = expected_ret_ty {
+                        Mode::new(
+                            exp_ty.mode.uniqueness,
+                            exp_ty.mode.linearity,
+                            target_locality.min(exp_ty.mode.locality),
+                        )
+                    } else {
+                        Mode::new(Uniqueness::Aliased, Linearity::Once, target_locality)
+                    };
+                    if target_universe == Universe::Exec {
+                        self.check_submode(
+                            &value.to_string(),
+                            &info,
+                            ret_target_mode,
+                            expected_ret_ty,
+                            &format!("return inside `{context_name}`"),
+                            *span,
+                        );
+                        self.apply_path_uniqueness_use(
+                            value,
+                            expected_ret_ty.or(info.ty.as_ref()),
+                            ret_target_mode,
+                            env,
+                            *span,
+                        );
                     }
                     if let (Some(exp_ty), Some(act_ty)) = (expected_ret_ty, info.ty.as_ref()) {
                         self.check_expr_satisfies_type(
@@ -1556,6 +2249,7 @@ impl Checker {
                     // Typecheck cleanup expression in a cloned snapshot so normal-path linearity is checked independently
                     let mut cleanup_env = env.clone();
                     let mut cleanup_smt = smt_facts.clone();
+                    self.no_overflow_proof_blocked += 1;
                     let _ = self.check_expr(
                         cleanup,
                         &mut cleanup_env,
@@ -1565,6 +2259,7 @@ impl Checker {
                         fn_meta,
                         &mut cleanup_smt,
                     );
+                    self.no_overflow_proof_blocked -= 1;
 
                     // Record verified lexical defer for non-honor-system `zoom` verification
                     if has_binding && cleanup_cfl_ok {
@@ -1637,7 +2332,7 @@ impl Checker {
                         }
                     }
                     let loop_binding = Binding {
-                    id: self.fresh_id(),
+                        id: self.fresh_id(),
                         name: var.clone(),
                         mutable: false,
                         ty: Some(TypeExpr::int()),
@@ -1648,10 +2343,12 @@ impl Checker {
                         has_lexical_defer: false,
                         frozen_by_region: 0,
                         runtime_uses: 0,
-                    min_runtime_uses: 0,
+                        min_runtime_uses: 0,
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
+                        uniqueness_state: UniquenessState::Aliased(Span::default()),
+                        alias_root: None,
                     };
                     fn_meta.bindings.insert(var.clone(), loop_binding.clone());
                     let prev = env.insert(var.clone(), loop_binding);
@@ -1685,6 +2382,17 @@ impl Checker {
                                     || matches!(b.grade, Grade::One | Grade::Aff | Grade::Rel))
                         })
                         .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
+                        .collect();
+                    let outer_unique_before: Vec<(String, u64)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && b.mode.uniqueness == Uniqueness::Unique
+                                && b.uniqueness_state.any_consumed().is_none()
+                                && !Self::type_crosses_uniqueness(b.ty.as_ref())
+                        })
+                        .map(|b| (b.name.clone(), b.id))
                         .collect();
                     self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
@@ -1720,6 +2428,20 @@ impl Checker {
                             b.min_runtime_uses = min_before;
                         }
                     }
+                    for (bname, bid) in outer_unique_before {
+                        if let Some(b) = env.get(&bname)
+                            && b.id == bid
+                            && b.uniqueness_state.any_consumed().is_some()
+                        {
+                            self.emit(
+                                "E-Mode-UniqueViolation",
+                                format!(
+                                    "cannot consume outer `unique` binding `{bname}` inside a `for` loop body without reassigning it (would use-after-move on subsequent iterations)"
+                                ),
+                                *span,
+                            );
+                        }
+                    }
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1734,6 +2456,9 @@ impl Checker {
                     }
                 }
                 Stmt::While { cond, body, span } => {
+                    // The guard is re-evaluated every iteration but checked here against
+                    // pre-loop facts, so range proofs for it would be unsound.
+                    self.no_overflow_proof_blocked += 1;
                     let cond_info = self.check_expr(
                         cond,
                         env,
@@ -1743,6 +2468,7 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
+                    self.no_overflow_proof_blocked -= 1;
                     if let Err(err) = check_universe_flow(
                         cond_info.universe,
                         Universe::Exec,
@@ -1784,6 +2510,17 @@ impl Checker {
                         })
                         .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
                         .collect();
+                    let outer_unique_before: Vec<(String, u64)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && b.mode.uniqueness == Uniqueness::Unique
+                                && b.uniqueness_state.any_consumed().is_none()
+                                && !Self::type_crosses_uniqueness(b.ty.as_ref())
+                        })
+                        .map(|b| (b.name.clone(), b.id))
+                        .collect();
                     self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
                         body,
@@ -1817,6 +2554,20 @@ impl Checker {
                             b.min_runtime_uses = min_before;
                         }
                     }
+                    for (bname, bid) in outer_unique_before {
+                        if let Some(b) = env.get(&bname)
+                            && b.id == bid
+                            && b.uniqueness_state.any_consumed().is_some()
+                        {
+                            self.emit(
+                                "E-Mode-UniqueViolation",
+                                format!(
+                                    "cannot consume outer `unique` binding `{bname}` inside a `while` loop body without reassigning it (would use-after-move on subsequent iterations)"
+                                ),
+                                *span,
+                            );
+                        }
+                    }
                     for v in &assigned_in_loop {
                         smt_facts.invalidate_var(v);
                     }
@@ -1836,6 +2587,17 @@ impl Checker {
                                     || matches!(b.grade, Grade::One | Grade::Aff | Grade::Rel))
                         })
                         .map(|b| (b.name.clone(), b.id, b.runtime_uses, b.min_runtime_uses))
+                        .collect();
+                    let outer_unique_before: Vec<(String, u64)> = env
+                        .values()
+                        .filter(|b| {
+                            !b.grade.is_erased()
+                                && b.cap_effect.is_none()
+                                && b.mode.uniqueness == Uniqueness::Unique
+                                && b.uniqueness_state.any_consumed().is_none()
+                                && !Self::type_crosses_uniqueness(b.ty.as_ref())
+                        })
+                        .map(|b| (b.name.clone(), b.id))
                         .collect();
                     self.loop_scope_stack.push(outer_ids);
                     let _ = self.check_block(
@@ -1868,6 +2630,20 @@ impl Checker {
                                 );
                             }
                             b.min_runtime_uses = min_before;
+                        }
+                    }
+                    for (bname, bid) in outer_unique_before {
+                        if let Some(b) = env.get(&bname)
+                            && b.id == bid
+                            && b.uniqueness_state.any_consumed().is_some()
+                        {
+                            self.emit(
+                                "E-Mode-UniqueViolation",
+                                format!(
+                                    "cannot consume outer `unique` binding `{bname}` inside a `loop` body without reassigning it (would use-after-move on subsequent iterations)"
+                                ),
+                                *span,
+                            );
                         }
                     }
                     for v in &assigned_in_loop {
@@ -1966,7 +2742,9 @@ impl Checker {
                         for (r, &tc) in self.resume_stack.iter_mut().zip(&then_resumes) {
                             r.resume_count = r.resume_count.max(tc);
                         }
-                        if then_block.tail_expr.is_some() && eb.tail_expr.is_some() {
+                        if (then_block.tail_expr.is_some() && eb.tail_expr.is_some())
+                            || (block_always_returns(then_block) && block_always_returns(eb))
+                        {
                             last_info = ExprInfo {
                                 ty: then_info.ty.or(else_info.ty),
                                 universe: if then_info.universe == Universe::Obs0
@@ -1978,6 +2756,12 @@ impl Checker {
                                 },
                                 mode: then_info.mode.join(else_info.mode),
                                 cap_effect: None,
+                                contains_cap: then_info
+                                    .cap_effect
+                                    .or(then_info.contains_cap)
+                                    .or(else_info.cap_effect)
+                                    .or(else_info.contains_cap),
+                                tuple_elem_modes: None,
                                 is_secret: then_info.is_secret || else_info.is_secret,
                             };
                         }
@@ -1985,6 +2769,7 @@ impl Checker {
                             smt_facts.invalidate_var(v);
                         }
                         // Merge max (at-most-once) and min (must-use) usage counts across branches
+                        // plus OxCaml dual uniqueness join (`Consumed ⊔ _ = Consumed`, `Aliased ⊔ FreshUnique = Aliased`)
                         let then_exits = block_always_returns(then_block);
                         let else_exits = block_always_returns(eb);
                         for (k, b) in env.iter_mut() {
@@ -1999,12 +2784,33 @@ impl Checker {
                             if then_exits && !else_exits {
                                 b.runtime_uses = eu;
                                 b.min_runtime_uses = emin;
+                                if let Some(eb_b) = else_env.get(k)
+                                    && eb_b.id == b.id
+                                {
+                                    b.uniqueness_state = eb_b.uniqueness_state.clone();
+                                }
                             } else if else_exits && !then_exits {
                                 b.runtime_uses = tu;
                                 b.min_runtime_uses = tmin;
+                                if let Some(tb_b) = then_env.get(k)
+                                    && tb_b.id == b.id
+                                {
+                                    b.uniqueness_state = tb_b.uniqueness_state.clone();
+                                }
                             } else {
                                 b.runtime_uses = tu.max(eu);
                                 b.min_runtime_uses = tmin.min(emin);
+                                let t_uniq = then_env
+                                    .get(k)
+                                    .filter(|x| x.id == b.id)
+                                    .map(|x| x.uniqueness_state.clone())
+                                    .unwrap_or_else(|| b.uniqueness_state.clone());
+                                let e_uniq = else_env
+                                    .get(k)
+                                    .filter(|x| x.id == b.id)
+                                    .map(|x| x.uniqueness_state.clone())
+                                    .unwrap_or_else(|| b.uniqueness_state.clone());
+                                b.uniqueness_state = t_uniq.join(&e_uniq);
                             }
                             let tc = then_env.get(k).is_some_and(|x| x.is_consumed);
                             let ec = else_env.get(k).is_some_and(|x| x.is_consumed);
@@ -2044,6 +2850,10 @@ impl Checker {
                             if let Some(tb) = then_env.get(k) {
                                 if !then_exits {
                                     b.runtime_uses = b.runtime_uses.max(tb.runtime_uses);
+                                    if tb.id == b.id {
+                                        b.uniqueness_state =
+                                            b.uniqueness_state.join(&tb.uniqueness_state);
+                                    }
                                 }
                                 // Without an `else` branch, `then_block` may be skipped:
                                 // `b.min_runtime_uses` stays unchanged so conditional-only
@@ -2132,6 +2942,83 @@ impl Checker {
         fn_meta: &mut FnZoomMeta,
         smt_facts: &mut SmtFactEnv,
     ) -> ExprInfo {
+        let deferred = matches!(
+            expr,
+            Expr::Closure { .. } | Expr::Lazy { .. } | Expr::Thunk { .. }
+        );
+        self.no_overflow_proof_blocked += usize::from(deferred);
+        let info = self.check_expr_inner(
+            expr,
+            env,
+            allowed_effects,
+            ctx_universe,
+            recorded_bindings,
+            fn_meta,
+            smt_facts,
+        );
+        self.no_overflow_proof_blocked -= usize::from(deferred);
+        info
+    }
+
+    /// Records that the `Exec` integer operation `expr` cannot overflow a 64-bit `Int`, when
+    /// `qme-smt` kernel-verifies `-2^62 <= expr <= 2^62` from the facts valid at this point.
+    fn try_prove_no_overflow(
+        &mut self,
+        expr: &Expr,
+        l_ty: Option<&TypeExpr>,
+        r_ty: Option<&TypeExpr>,
+        smt_facts: &SmtFactEnv,
+    ) {
+        const BOUND: i128 = 1 << 62;
+        let plain_int = |t: Option<&TypeExpr>| {
+            t.is_some_and(|t| matches!(unwrap_refined(t).kind, TypeKind::Int | TypeKind::Nat))
+        };
+        if self.no_overflow_proof_blocked > 0 || !plain_int(l_ty) || !plain_int(r_ty) {
+            return;
+        }
+        let Some(lin) = lower_linear_expr(expr) else { return };
+        if smt_facts.mentions_float(&lin) {
+            return;
+        }
+        let proven = if lin.coeffs.is_empty() {
+            (-BOUND..=BOUND).contains(&lin.constant)
+        } else {
+            let assumptions = smt_facts.build_assumptions();
+            // Cheap pre-filter: a variable no fact mentions has no bound to prove from.
+            let constrained = |v: &String| {
+                assumptions
+                    .iter()
+                    .any(|a| a.lhs.coeffs.contains_key(v) || a.rhs.coeffs.contains_key(v))
+            };
+            lin.coeffs.keys().all(constrained)
+                && matches!(
+                    OxizSolver::new().solve_vc(&RefinementVc::new(
+                        "int_no_overflow",
+                        assumptions,
+                        vec![
+                            ArithAtom::le(lin.clone(), LinearExpr::constant(BOUND)),
+                            ArithAtom::ge(lin, LinearExpr::constant(-BOUND)),
+                        ],
+                    )),
+                    SmtVerdict::Verified(_)
+                )
+        };
+        if proven {
+            self.proven_no_overflow.insert(no_overflow_key(expr));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        env: &mut BTreeMap<String, Binding>,
+        allowed_effects: &BTreeSet<String>,
+        ctx_universe: Universe,
+        recorded_bindings: &mut Vec<(String, Grade, Mode)>,
+        fn_meta: &mut FnZoomMeta,
+        smt_facts: &mut SmtFactEnv,
+    ) -> ExprInfo {
         match expr {
             Expr::Unit(_) => ExprInfo::pure_exec_ty(TypeExpr::unit()),
             Expr::Int(_, _) => ExprInfo::pure_exec_ty(TypeExpr::int()),
@@ -2139,18 +3026,21 @@ impl Checker {
             Expr::Bool(_, _) => ExprInfo::pure_exec_ty(TypeExpr::bool_ty()),
             Expr::Str(_, _) => ExprInfo::pure_exec_ty(TypeExpr::string()),
             Expr::Var(name, span) => {
-                if let Some(b) = env.get_mut(name) {
+                if env.contains_key(name) {
+                    let b_snap = env[name].clone();
                     if ctx_universe == Universe::Exec {
-                        if b.universe == Universe::Obs0 {
+                        if b_snap.universe == Universe::Obs0 {
                             return ExprInfo {
-                                ty: b.ty.clone(),
+                                ty: b_snap.ty,
                                 universe: Universe::Obs0,
-                                mode: b.mode,
-                                cap_effect: b.cap_effect.clone(),
-                                is_secret: b.is_secret,
+                                mode: b_snap.mode,
+                                cap_effect: b_snap.cap_effect.clone(),
+                                contains_cap: b_snap.cap_effect,
+                                tuple_elem_modes: None,
+                                is_secret: b_snap.is_secret,
                             };
                         }
-                        if b.grade.is_erased() {
+                        if b_snap.grade.is_erased() {
                             self.emit(
                                 "E-QTT-ZeroLeak",
                                 format!(
@@ -2158,38 +3048,85 @@ impl Checker {
                                 ),
                                 *span,
                             );
-                        } else if b.cap_effect.is_none() {
-                            let single_use = b.mode.linearity == Linearity::Once
-                                || matches!(b.grade, Grade::One | Grade::Aff);
-                            if single_use && b.is_consumed {
+                        } else if b_snap.cap_effect.is_none() {
+                            let single_use = b_snap.mode.linearity == Linearity::Once
+                                || matches!(b_snap.grade, Grade::One | Grade::Aff);
+                            if single_use && b_snap.is_consumed {
                                 self.emit(
                                     "E-QTT-Linearity",
                                     format!(
                                         "linear/once binding `{name}` (grade {}, mode {}) used more than once",
-                                        b.grade, b.mode
+                                        b_snap.grade, b_snap.mode
                                     ),
                                     *span,
                                 );
                             }
-                            b.runtime_uses += 1;
-                            b.min_runtime_uses += 1;
-                            if single_use {
-                                b.is_consumed = true;
+                            if let Some((rid, rname, rpath)) = Self::extract_access_path(expr, env) {
+                                self.check_path_not_consumed(
+                                    env,
+                                    rid,
+                                    &rname,
+                                    &rpath,
+                                    *span,
+                                    "expression",
+                                );
+                            }
+                            if let Some(b) = env.get_mut(name) {
+                                b.runtime_uses += 1;
+                                b.min_runtime_uses += 1;
+                                if single_use {
+                                    b.is_consumed = true;
+                                }
                             }
                         }
                     }
+                    // Compute live uniqueness reflecting any prior aliasing or partial field moves
+                    let eff_u = if b_snap.mode.uniqueness == Uniqueness::Unique {
+                        if let Some((rid, rname, rpath)) = Self::extract_access_path(expr, env)
+                            && let Some(st) = Self::lookup_path_uniqueness(env, rid, &rname, &rpath)
+                        {
+                            if st.any_non_fresh().is_none() {
+                                Uniqueness::Unique
+                            } else {
+                                Uniqueness::Aliased
+                            }
+                        } else if b_snap.uniqueness_state.any_non_fresh().is_none() {
+                            Uniqueness::Unique
+                        } else {
+                            Uniqueness::Aliased
+                        }
+                    } else {
+                        Uniqueness::Aliased
+                    };
+                    let live_mode = Mode::new(eff_u, b_snap.mode.linearity, b_snap.mode.locality);
+                    let tuple_elem_modes = b_snap.ty.as_ref().and_then(|t| {
+                        match &unwrap_refined(t).kind {
+                            TypeKind::Tuple(elems) => Some(elems.iter().map(|e| e.mode).collect()),
+                            _ => None,
+                        }
+                    });
                     ExprInfo {
-                        ty: b.ty.clone(),
-                        universe: b.universe,
-                        mode: b.mode,
-                        cap_effect: b.cap_effect.clone(),
-                        is_secret: b.is_secret,
+                        ty: b_snap.ty,
+                        universe: b_snap.universe,
+                        mode: live_mode,
+                        cap_effect: b_snap.cap_effect.clone(),
+                        contains_cap: b_snap.cap_effect,
+                        tuple_elem_modes,
+                        is_secret: b_snap.is_secret,
                     }
                 } else if let Some((enum_name, variant)) = name.rsplit_once("::")
                     && let Some(edecl) = self.enums.get(enum_name)
                     && edecl.variants.iter().any(|v| v.name == variant)
                 {
-                    ExprInfo::pure_exec_ty(TypeExpr::named(enum_name))
+                    ExprInfo {
+                        ty: Some(TypeExpr::named(enum_name)),
+                        universe: Universe::Exec,
+                        mode: Mode::unique_global(),
+                        cap_effect: None,
+                        contains_cap: None,
+                        tuple_elem_modes: None,
+                        is_secret: false,
+                    }
                 } else {
                     ExprInfo::pure_exec()
                 }
@@ -2215,6 +3152,10 @@ impl Checker {
                 );
                 let l_is_float = l.ty.as_ref().is_some_and(is_float_ty);
                 let r_is_float = r.ty.as_ref().is_some_and(is_float_ty);
+                if ctx_universe == Universe::Exec && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                {
+                    self.try_prove_no_overflow(expr, l.ty.as_ref(), r.ty.as_ref(), smt_facts);
+                }
                 if ctx_universe == Universe::Exec {
                     for (side, u) in [("lhs", l.universe), ("rhs", r.universe)] {
                         if let Err(err) = check_universe_flow(u, Universe::Exec, side) {
@@ -2444,6 +3385,8 @@ impl Checker {
                     universe: Universe::Exec,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: l.is_secret || r.is_secret,
                 }
             }
@@ -2530,29 +3473,90 @@ impl Checker {
                     universe: Universe::Exec,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: info.is_secret,
                 }
             }
             Expr::Call { callee, args, span } => {
-                let mut seen_unique_args: BTreeSet<String> = BTreeSet::new();
+                // Pre-fetch expected parameter modes so simultaneous-argument overlap detection
+                // distinguishes conflicting `unique` / borrow-vs-unique uses from safe disjoint
+                // field moves (`pair(r.a, r.b)`) and multiple read-only `local` borrows (`f(x, x)`).
+                let expected_param_modes: Vec<Option<Mode>> =
+                    if let Some(sig) = self.fn_sigs.get(callee) {
+                        sig.params
+                            .iter()
+                            .map(|p| {
+                                Some(Mode::new(
+                                    p.mode.uniqueness,
+                                    p.mode.linearity,
+                                    Self::effective_param_locality(p),
+                                ))
+                            })
+                            .collect()
+                    } else if let Some(b) = env.get(callee)
+                        && let Some(ref bty) = b.ty
+                        && let TypeKind::Fn { params, .. } = &unwrap_refined(bty).kind
+                    {
+                        params
+                            .iter()
+                            .map(|p| {
+                                Some(Mode::new(
+                                    p.mode.uniqueness,
+                                    p.mode.linearity,
+                                    Self::effective_param_locality(p),
+                                ))
+                            })
+                            .collect()
+                    } else if callee == "Array::clone" {
+                        vec![Some(Mode::new(
+                            Uniqueness::Aliased,
+                            Linearity::Many,
+                            Locality::Local,
+                        ))]
+                    } else {
+                        vec![None; args.len()]
+                    };
+
+                // Track `(root_id, root_name, path, expects_unique)` for simultaneous overlap check
+                let mut seen_unique_args: Vec<(u64, String, Vec<String>, bool)> = Vec::new();
                 let mut any_arg_secret = false;
                 let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(args.len());
                 for (arg_idx, arg) in args.iter().enumerate() {
                     if ctx_universe == Universe::Exec
-                        && let Expr::Var(name, arg_span) = arg
-                        && let Some(b) = env.get(name)
+                        && let Some((rid, rname, rpath)) = Self::extract_access_path(arg, env)
+                        && let Some(b) = env.get(&rname)
                         && b.mode.uniqueness == Uniqueness::Unique
                         && b.cap_effect.is_none()
                         && !b.grade.is_erased()
-                        && !seen_unique_args.insert(name.clone())
                     {
-                        self.emit(
-                            "E-Mode-UniqueAlias",
-                            format!(
-                                "unique binding `{name}` cannot be passed multiple times in the same call (simultaneous unique aliasing)"
-                            ),
-                            *arg_span,
-                        );
+                        let mut path_ty = b.ty.clone();
+                        for seg in &rpath {
+                            path_ty =
+                                path_ty.as_ref().and_then(|t| self.lookup_field_type(t, seg));
+                        }
+                        if !Self::type_crosses_uniqueness(path_ty.as_ref()) {
+                            let param_mode = expected_param_modes.get(arg_idx).copied().flatten();
+                            let cur_is_unique = param_mode
+                                .is_none_or(|m| m.uniqueness == Uniqueness::Unique);
+                            if let Some((_, _, _, prev_is_unique)) =
+                                seen_unique_args.iter().find(|(pid, _, ppath, _)| {
+                                    *pid == rid && Self::paths_overlap(ppath, &rpath)
+                                })
+                                && (*prev_is_unique || cur_is_unique)
+                            {
+                                let full = Self::format_access_path(&rname, &rpath);
+                                self.emit(
+                                    "E-Mode-UniqueAlias",
+                                    format!(
+                                        "unique binding `{full}` cannot be used simultaneously with conflicting unique/borrowed arguments in the same call"
+                                    ),
+                                    arg.span(),
+                                );
+                            } else {
+                                seen_unique_args.push((rid, rname, rpath, cur_is_unique));
+                            }
+                        }
                     }
                     // Bidirectional type inference for stream combinator callables (`filter`, `map`, `fold`):
                     // hydrate `TypeKind::Infer` closure parameters from the stream element / accumulator types,
@@ -2651,6 +3655,8 @@ impl Checker {
                                     universe: Universe::Exec,
                                     mode: Mode::global_shared(),
                                     cap_effect: None,
+                                    contains_cap: None,
+                                    tuple_elem_modes: None,
                                     is_secret: false,
                                 }
                             }
@@ -2687,7 +3693,8 @@ impl Checker {
                     arg_infos.push(a_info);
                 }
 
-                // Resolve callee & check arity + argument types
+                // Resolve callee & check arity + argument types + 3-axis OxCaml submoding/borrowing
+                let mut call_contains_cap: Option<String> = None;
                 let (ret_ty, ret_mode) = self.resolve_call(
                     callee,
                     args,
@@ -2697,6 +3704,7 @@ impl Checker {
                     ctx_universe,
                     fn_meta,
                     smt_facts,
+                    &mut call_contains_cap,
                     *span,
                 );
 
@@ -2706,11 +3714,17 @@ impl Checker {
                 } else {
                     any_arg_secret || self.fn_ret_secret.get(callee).copied().unwrap_or(false)
                 };
+                let ret_tuple_modes = ret_ty.as_ref().and_then(|t| match &unwrap_refined(t).kind {
+                    TypeKind::Tuple(elems) => Some(elems.iter().map(|e| e.mode).collect()),
+                    _ => None,
+                });
                 ExprInfo {
                     ty: ret_ty,
                     universe: Universe::Exec,
                     mode: ret_mode,
                     cap_effect: None,
+                    contains_cap: call_contains_cap,
+                    tuple_elem_modes: ret_tuple_modes,
                     is_secret,
                 }
             }
@@ -2723,8 +3737,12 @@ impl Checker {
                 let recv_info = if let Expr::Var(rname, rspan) = receiver.as_ref() {
                     if matches!(method.as_str(), "borrow" | "borrow_head" | "read" | "get" | "len")
                     {
-                        // Non-consuming borrow/read inspection — still MUST enforce Grade-0 non-promotability & Obs_0 isolation!
-                        let info = if let Some(b) = env.get(rname) {
+                        // Non-consuming borrow/read inspection — still MUST enforce Grade-0, Obs_0,
+                        // and OxCaml use-after-unique-move checks!
+                        let info = if let Some((rid, root_name, path)) =
+                            Self::extract_access_path(receiver, env)
+                            && let Some(b) = env.get(&root_name).cloned()
+                        {
                             if ctx_universe == Universe::Exec {
                                 if b.universe == Universe::Obs0 {
                                     if let Err(err) = check_universe_flow(
@@ -2742,6 +3760,15 @@ impl Checker {
                                         ),
                                         *rspan,
                                     );
+                                } else {
+                                    self.check_path_not_consumed(
+                                        env,
+                                        rid,
+                                        &root_name,
+                                        &path,
+                                        *rspan,
+                                        &format!("`.{method}` call"),
+                                    );
                                 }
                             }
                             ExprInfo {
@@ -2749,6 +3776,8 @@ impl Checker {
                                 universe: b.universe,
                                 mode: b.mode,
                                 cap_effect: b.cap_effect.clone(),
+                                contains_cap: b.cap_effect.clone(),
+                                tuple_elem_modes: None,
                                 is_secret: b.is_secret,
                             }
                         } else {
@@ -2806,7 +3835,7 @@ impl Checker {
                     self.emit("E-Obs0-Isolation", err.to_string(), *span);
                 }
 
-                // In-place mutation / Perceus reuse requires `unique` mode!
+                // In-place mutation / Perceus reuse requires `unique` mode (and not downgraded to `aliased`)!
                 if matches!(
                     method.as_str(),
                     "set_inplace" | "write_inplace" | "push_inplace"
@@ -2917,6 +3946,22 @@ impl Checker {
                                 "`.set_inplace(...)` value",
                             );
                         }
+                        if ctx_universe == Universe::Exec
+                            && let Some(val_info) = arg_infos.get(1)
+                        {
+                            self.check_submode(
+                                "set_inplace value",
+                                val_info,
+                                Mode::new(
+                                    Uniqueness::Aliased,
+                                    Linearity::Once,
+                                    recv_info.mode.locality,
+                                ),
+                                recv_elem_ty.as_ref(),
+                                "`.set_inplace(...)`",
+                                *span,
+                            );
+                        }
                         recv_info.ty.clone()
                     }
                     "borrow" | "write_inplace" | "push_inplace" => recv_info.ty.clone(),
@@ -2935,6 +3980,8 @@ impl Checker {
                         universe: Universe::Exec,
                         mode: Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local),
                         cap_effect: None,
+                        contains_cap: None,
+                        tuple_elem_modes: None,
                         is_secret: recv_info.is_secret,
                     }
                 } else if matches!(
@@ -2946,6 +3993,8 @@ impl Checker {
                         universe: Universe::Exec,
                         mode: recv_info.mode,
                         cap_effect: None,
+                        contains_cap: None,
+                        tuple_elem_modes: None,
                         is_secret: out_secret,
                     }
                 } else {
@@ -2954,47 +4003,78 @@ impl Checker {
                         universe: Universe::Exec,
                         mode: Mode::global_shared(),
                         cap_effect: None,
+                        contains_cap: None,
+                        tuple_elem_modes: None,
                         is_secret: out_secret,
                     }
                 }
             }
             Expr::Field { base, field, span } => {
-                if let Expr::Var(bname, bspan) = base.as_ref() {
-                    if let Some(b) = env.get(bname) {
-                        let b_ty = b.ty.clone();
-                        let b_universe = b.universe;
-                        let b_secret = b.is_secret;
-                        if ctx_universe == Universe::Exec {
-                            if b.universe == Universe::Obs0 {
-                                if let Err(err) = check_universe_flow(
-                                    b.universe,
-                                    Universe::Exec,
-                                    &format!("field access on `{bname}`"),
-                                ) {
-                                    self.emit("E-Obs0-Isolation", err.to_string(), *bspan);
-                                }
-                            } else if b.grade.is_erased() {
-                                self.emit(
-                                    "E-QTT-ZeroLeak",
-                                    format!(
-                                        "grade-0 binding `{bname}` cannot be used in runtime `Exec` context (0 <= 1 is FALSE)"
-                                    ),
-                                    *bspan,
-                                );
+                if let Some((root_id, root_name, full_path)) = Self::extract_access_path(expr, env)
+                    && let Some(b) = env.get(&root_name).cloned()
+                {
+                    if ctx_universe == Universe::Exec {
+                        if b.universe == Universe::Obs0 {
+                            if let Err(err) = check_universe_flow(
+                                b.universe,
+                                Universe::Exec,
+                                &format!("field access on `{root_name}`"),
+                            ) {
+                                self.emit("E-Obs0-Isolation", err.to_string(), *span);
                             }
+                        } else if b.grade.is_erased() {
+                            self.emit(
+                                "E-QTT-ZeroLeak",
+                                format!(
+                                    "grade-0 binding `{root_name}` cannot be used in runtime `Exec` context (0 <= 1 is FALSE)"
+                                ),
+                                *span,
+                            );
+                        } else {
+                            self.check_path_not_consumed(
+                                env,
+                                root_id,
+                                &root_name,
+                                &full_path,
+                                *span,
+                                "field access",
+                            );
                         }
-                        let field_ty = b_ty
-                            .as_ref()
-                            .and_then(|t| self.lookup_field_type(t, field));
-                        ExprInfo {
-                            ty: field_ty,
-                            universe: b_universe,
-                            mode: Mode::global_shared(),
-                            cap_effect: None,
-                            is_secret: b_secret,
-                        }
+                    }
+                    // Walk field types along `full_path` from root binding type
+                    let mut cur_ty = b.ty.clone();
+                    for seg in &full_path {
+                        cur_ty = cur_ty.as_ref().and_then(|t| self.lookup_field_type(t, seg));
+                    }
+                    let path_state = b.uniqueness_state.state_at(&full_path);
+                    let field_decl_unique = cur_ty
+                        .as_ref()
+                        .is_some_and(|t| t.mode.uniqueness == Uniqueness::Unique);
+                    let eff_u = if (b.mode.uniqueness == Uniqueness::Unique || field_decl_unique)
+                        && path_state.any_non_fresh().is_none()
+                    {
+                        Uniqueness::Unique
                     } else {
-                        ExprInfo::pure_exec()
+                        Uniqueness::Aliased
+                    };
+                    let field_cap = cur_ty
+                        .as_ref()
+                        .and_then(|t| t.cap_effect_name().map(str::to_string));
+                    let eff_loc = if field_cap.is_some() {
+                        Locality::Local
+                    } else if self.type_crosses_uniqueness_ty(cur_ty.as_ref()) {
+                        Locality::Global
+                    } else {
+                        b.mode.locality
+                    };
+                    ExprInfo {
+                        ty: cur_ty,
+                        universe: b.universe,
+                        mode: Mode::new(eff_u, b.mode.linearity, eff_loc),
+                        cap_effect: field_cap.clone(),
+                        contains_cap: field_cap,
+                        tuple_elem_modes: None,
+                        is_secret: b.is_secret,
                     }
                 } else {
                     let info = self.check_expr(
@@ -3016,22 +4096,85 @@ impl Checker {
                         .ty
                         .as_ref()
                         .and_then(|t| self.lookup_field_type(t, field));
+                    let field_cap = field_ty
+                        .as_ref()
+                        .and_then(|t| t.cap_effect_name().map(str::to_string));
+                    let eff_loc = if field_cap.is_some() {
+                        Locality::Local
+                    } else if self.type_crosses_uniqueness_ty(field_ty.as_ref()) {
+                        Locality::Global
+                    } else {
+                        info.mode.locality
+                    };
                     ExprInfo {
                         ty: field_ty,
+                        mode: Mode::new(info.mode.uniqueness, info.mode.linearity, eff_loc),
+                        cap_effect: field_cap.clone(),
+                        contains_cap: field_cap.or(info.contains_cap),
+                        tuple_elem_modes: None,
                         ..info
                     }
                 }
             }
             Expr::Index { base, index, span } => {
-                let b_info = self.check_expr(
-                    base,
-                    env,
-                    allowed_effects,
-                    ctx_universe,
-                    recorded_bindings,
-                    fn_meta,
-                    smt_facts,
-                );
+                // Reading an array element `arr[i]` is a non-consuming transient borrow of `arr`,
+                // while still rejecting use-after-unique-move, Grade-0 leaks, and Obs_0 isolation!
+                let b_info = if let Some((root_id, root_name, path)) =
+                    Self::extract_access_path(base, env)
+                    && let Some(b) = env.get(&root_name).cloned()
+                {
+                    if ctx_universe == Universe::Exec {
+                        if b.universe == Universe::Obs0 {
+                            if let Err(err) = check_universe_flow(
+                                b.universe,
+                                Universe::Exec,
+                                &format!("array index base `{root_name}`"),
+                            ) {
+                                self.emit("E-Obs0-Isolation", err.to_string(), base.span());
+                            }
+                        } else if b.grade.is_erased() {
+                            self.emit(
+                                "E-QTT-ZeroLeak",
+                                format!(
+                                    "grade-0 binding `{root_name}` cannot be used in runtime `Exec` context (0 <= 1 is FALSE)"
+                                ),
+                                base.span(),
+                            );
+                        } else {
+                            self.check_path_not_consumed(
+                                env,
+                                root_id,
+                                &root_name,
+                                &path,
+                                base.span(),
+                                "array indexing",
+                            );
+                        }
+                    }
+                    let mut cur_ty = b.ty.clone();
+                    for seg in &path {
+                        cur_ty = cur_ty.as_ref().and_then(|t| self.lookup_field_type(t, seg));
+                    }
+                    ExprInfo {
+                        ty: cur_ty,
+                        universe: b.universe,
+                        mode: b.mode,
+                        cap_effect: b.cap_effect,
+                        contains_cap: None,
+                        tuple_elem_modes: None,
+                        is_secret: b.is_secret,
+                    }
+                } else {
+                    self.check_expr(
+                        base,
+                        env,
+                        allowed_effects,
+                        ctx_universe,
+                        recorded_bindings,
+                        fn_meta,
+                        smt_facts,
+                    )
+                };
                 let i_info = self.check_expr(
                     index,
                     env,
@@ -3080,20 +4223,30 @@ impl Checker {
                     Universe::Exec
                 };
                 let elem_ty = b_info.ty.as_ref().and_then(array_elem_type);
+                let elem_loc = if self.type_crosses_uniqueness_ty(elem_ty.as_ref()) {
+                    Locality::Global
+                } else {
+                    b_info.mode.locality
+                };
                 ExprInfo {
                     ty: elem_ty,
                     universe: max_u,
-                    mode: Mode::global_shared(),
+                    mode: Mode::new(Uniqueness::Aliased, Linearity::Many, elem_loc),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: b_info.is_secret || i_info.is_secret,
                 }
             }
             Expr::Tuple(elems, span) => {
-                let mut joined_mode =
-                    Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global);
+                let mut joined_locality = Locality::Global;
+                let mut joined_linearity = Linearity::Many;
                 let mut joined_universe = ctx_universe;
                 let mut any_secret = false;
+                let mut any_cap: Option<String> = None;
                 let mut elem_tys = Vec::with_capacity(elems.len());
+                let mut elem_modes = Vec::with_capacity(elems.len());
+                let mut elem_infos = Vec::with_capacity(elems.len());
                 let mut all_known = true;
                 for e in elems {
                     let info = self.check_expr(
@@ -3105,7 +4258,20 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
-                    joined_mode = joined_mode.join(info.mode);
+                    if info.mode.locality == Locality::Local
+                        && !self.type_crosses_uniqueness_ty(info.ty.as_ref())
+                    {
+                        joined_locality = Locality::Local;
+                    }
+                    if info.mode.linearity == Linearity::Once {
+                        joined_linearity = Linearity::Once;
+                    }
+                    if any_cap.is_none() {
+                        any_cap = info
+                            .cap_effect
+                            .clone()
+                            .or_else(|| info.contains_cap.clone());
+                    }
                     any_secret |= info.is_secret;
                     if ctx_universe == Universe::Exec
                         && let Err(err) =
@@ -3120,10 +4286,26 @@ impl Checker {
                     {
                         joined_universe = Universe::Prop0;
                     }
-                    match info.ty {
+                    if ctx_universe == Universe::Exec {
+                        let use_mode = if info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(Uniqueness::Unique, info.mode.linearity, info.mode.locality)
+                        } else {
+                            Mode::new(Uniqueness::Aliased, info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(e, info.ty.as_ref(), use_mode, env, e.span());
+                    }
+                    elem_modes.push(info.mode);
+                    match info.ty.clone() {
                         Some(t) => elem_tys.push(t),
                         None => all_known = false,
                     }
+                    elem_infos.push(info);
+                }
+                let uniq_inputs: Vec<(&ExprInfo, Option<&TypeExpr>)> =
+                    elem_infos.iter().map(|i| (i, None)).collect();
+                let res_uniq = self.aggregate_uniqueness(&uniq_inputs);
+                if any_cap.is_some() {
+                    joined_locality = Locality::Local;
                 }
                 ExprInfo {
                     ty: if all_known {
@@ -3132,8 +4314,10 @@ impl Checker {
                         None
                     },
                     universe: joined_universe,
-                    mode: joined_mode,
+                    mode: Mode::new(res_uniq, joined_linearity, joined_locality),
                     cap_effect: None,
+                    contains_cap: any_cap,
+                    tuple_elem_modes: Some(elem_modes),
                     is_secret: any_secret,
                 }
             }
@@ -3141,7 +4325,9 @@ impl Checker {
                 let mut joined_locality = Locality::Global;
                 let mut joined_universe = ctx_universe;
                 let mut any_secret = false;
+                let mut any_cap: Option<String> = None;
                 let mut first_elem_ty: Option<TypeExpr> = None;
+                let mut elem_infos = Vec::with_capacity(elems.len());
                 for e in elems {
                     let info = self.check_expr(
                         e,
@@ -3152,8 +4338,16 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
-                    if info.mode.locality == Locality::Local {
+                    if info.mode.locality == Locality::Local
+                        && !self.type_crosses_uniqueness_ty(info.ty.as_ref())
+                    {
                         joined_locality = Locality::Local;
+                    }
+                    if any_cap.is_none() {
+                        any_cap = info
+                            .cap_effect
+                            .clone()
+                            .or_else(|| info.contains_cap.clone());
                     }
                     any_secret |= info.is_secret;
                     if ctx_universe == Universe::Exec
@@ -3172,7 +4366,15 @@ impl Checker {
                     {
                         joined_universe = Universe::Prop0;
                     }
-                    if let Some(et) = info.ty {
+                    if ctx_universe == Universe::Exec {
+                        let use_mode = if info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(Uniqueness::Unique, info.mode.linearity, info.mode.locality)
+                        } else {
+                            Mode::new(Uniqueness::Aliased, info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(e, info.ty.as_ref(), use_mode, env, e.span());
+                    }
+                    if let Some(et) = info.ty.clone() {
                         if let Some(ref expected) = first_elem_ty {
                             if !self.types_compatible(expected, &et) {
                                 if self.types_compatible(&et, expected) {
@@ -3193,6 +4395,13 @@ impl Checker {
                             first_elem_ty = Some(et);
                         }
                     }
+                    elem_infos.push(info);
+                }
+                let uniq_inputs: Vec<(&ExprInfo, Option<&TypeExpr>)> =
+                    elem_infos.iter().map(|i| (i, None)).collect();
+                let res_uniq = self.aggregate_uniqueness(&uniq_inputs);
+                if any_cap.is_some() {
+                    joined_locality = Locality::Local;
                 }
                 ExprInfo {
                     ty: Some(array_type_with_len(
@@ -3200,8 +4409,10 @@ impl Checker {
                         Some(Expr::Int(elems.len() as i128, *span)),
                     )),
                     universe: joined_universe,
-                    mode: Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality),
+                    mode: Mode::new(res_uniq, Linearity::Many, joined_locality),
                     cap_effect: None,
+                    contains_cap: any_cap,
+                    tuple_elem_modes: None,
                     is_secret: any_secret,
                 }
             }
@@ -3244,11 +4455,13 @@ impl Checker {
                         }
                     }
                 }
-                let mut seen_unique: BTreeSet<String> = BTreeSet::new();
+                let mut seen_unique_paths: Vec<(u64, String, Vec<String>)> = Vec::new();
                 let mut joined_locality = Locality::Global;
+                let mut joined_linearity = Linearity::Many;
                 let mut joined_universe = ctx_universe;
                 let mut any_secret = false;
-                let mut result_uniqueness = Uniqueness::Aliased;
+                let mut any_cap: Option<String> = None;
+                let mut all_fields_unique = true;
                 let tp_set: BTreeSet<String> = struct_decl
                     .as_ref()
                     .map(|d| d.type_params.iter().cloned().collect())
@@ -3256,13 +4469,13 @@ impl Checker {
                 let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
                 if let Some(base_expr) = base {
                     if ctx_universe == Universe::Exec
-                        && let Expr::Var(vname, _) = base_expr.as_ref()
-                        && let Some(b) = env.get(vname)
+                        && let Some((rid, rname, rpath)) = Self::extract_access_path(base_expr, env)
+                        && let Some(b) = env.get(&rname)
                         && b.mode.uniqueness == Uniqueness::Unique
                         && b.cap_effect.is_none()
                         && !b.grade.is_erased()
                     {
-                        seen_unique.insert(vname.clone());
+                        seen_unique_paths.push((rid, rname, rpath));
                     }
                     let base_info = self.check_expr(
                         base_expr,
@@ -3273,21 +4486,46 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
-                    if base_info.mode.uniqueness == Uniqueness::Unique {
-                        result_uniqueness = Uniqueness::Unique;
+                    if base_info.mode.uniqueness != Uniqueness::Unique {
+                        all_fields_unique = false;
                     }
                     if base_info.mode.locality == Locality::Local {
                         joined_locality = Locality::Local;
                     }
+                    if base_info.mode.linearity == Linearity::Once {
+                        joined_linearity = Linearity::Once;
+                    }
+                    if any_cap.is_none() {
+                        any_cap = base_info
+                            .cap_effect
+                            .clone()
+                            .or_else(|| base_info.contains_cap.clone());
+                    }
                     any_secret |= base_info.is_secret;
-                    if ctx_universe == Universe::Exec
-                        && let Err(err) = check_universe_flow(
+                    if ctx_universe == Universe::Exec {
+                        if let Err(err) = check_universe_flow(
                             base_info.universe,
                             Universe::Exec,
                             &format!("struct `{name}` update base"),
-                        )
-                    {
-                        self.emit("E-Obs0-Isolation", err.to_string(), base_expr.span());
+                        ) {
+                            self.emit("E-Obs0-Isolation", err.to_string(), base_expr.span());
+                        }
+                        let base_use_mode = if base_info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(
+                                Uniqueness::Unique,
+                                base_info.mode.linearity,
+                                base_info.mode.locality,
+                            )
+                        } else {
+                            Mode::new(Uniqueness::Aliased, base_info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(
+                            base_expr,
+                            base_info.ty.as_ref(),
+                            base_use_mode,
+                            env,
+                            base_expr.span(),
+                        );
                     }
                     if matches!(base_info.universe, Universe::Obs0) {
                         joined_universe = Universe::Obs0;
@@ -3319,22 +4557,11 @@ impl Checker {
                     }
                 }
                 for (fname, fexpr) in fields {
-                    if ctx_universe == Universe::Exec
-                        && let Expr::Var(vname, vspan) = fexpr
-                        && let Some(b) = env.get(vname)
-                        && b.mode.uniqueness == Uniqueness::Unique
-                        && b.cap_effect.is_none()
-                        && !b.grade.is_erased()
-                        && !seen_unique.insert(vname.clone())
-                    {
-                        self.emit(
-                            "E-Mode-UniqueAlias",
-                            format!(
-                                "unique binding `{vname}` cannot be placed into multiple fields of `{name}`"
-                            ),
-                            *vspan,
-                        );
-                    }
+                    let field_path = if ctx_universe == Universe::Exec {
+                        Self::extract_access_path(fexpr, env)
+                    } else {
+                        None
+                    };
                     let info = self.check_expr(
                         fexpr,
                         env,
@@ -3344,13 +4571,47 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
-                    if let Some(ref decl) = struct_decl
-                        && let Some(sf) = decl.fields.iter().find(|f| f.name == *fname)
+                    if ctx_universe == Universe::Exec
+                        && !self.type_crosses_uniqueness_ty(info.ty.as_ref())
+                        && let Some((rid, rname, rpath)) = field_path
+                        && let Some(b) = env.get(&rname)
+                        && b.mode.uniqueness == Uniqueness::Unique
+                        && b.cap_effect.is_none()
+                        && !b.grade.is_erased()
+                    {
+                        if seen_unique_paths
+                            .iter()
+                            .any(|(prev_id, _, prev_path)| {
+                                *prev_id == rid && Self::paths_overlap(prev_path, &rpath)
+                            })
+                        {
+                            let full = Self::format_access_path(&rname, &rpath);
+                            self.emit(
+                                "E-Mode-UniqueAlias",
+                                format!(
+                                    "unique binding `{full}` cannot be placed into multiple fields of `{name}`"
+                                ),
+                                fexpr.span(),
+                            );
+                        } else {
+                            seen_unique_paths.push((rid, rname, rpath));
+                        }
+                    }
+                    let decl_field_ty = struct_decl
+                        .as_ref()
+                        .and_then(|decl| decl.fields.iter().find(|f| f.name == *fname))
+                        .map(|f| &f.ty);
+                    if info.mode.uniqueness == Uniqueness::Aliased
+                        && !self.type_crosses_uniqueness_ty(decl_field_ty.or(info.ty.as_ref()))
+                    {
+                        all_fields_unique = false;
+                    }
+                    if let Some(sf_ty) = decl_field_ty
                         && let Some(ref actual) = info.ty
                     {
                         if tp_set.is_empty() {
                             self.check_expr_satisfies_type(
-                                &sf.ty,
+                                sf_ty,
                                 fexpr,
                                 actual,
                                 env,
@@ -3358,8 +4619,8 @@ impl Checker {
                                 fexpr.span(),
                                 &format!("field `{fname}` of struct `{name}`"),
                             );
-                        } else if !self.unify_type_params(&sf.ty, actual, &tp_set, &mut subst) {
-                            let expected_shown = subst_type(&sf.ty, &subst);
+                        } else if !self.unify_type_params(sf_ty, actual, &tp_set, &mut subst) {
+                            let expected_shown = subst_type(sf_ty, &subst);
                             self.check_expr_satisfies_type(
                                 &expected_shown,
                                 fexpr,
@@ -3369,8 +4630,8 @@ impl Checker {
                                 fexpr.span(),
                                 &format!("field `{fname}` of struct `{name}`"),
                             );
-                        } else if matches!(sf.ty.kind, TypeKind::Refined { .. }) {
-                            let expected_shown = subst_type(&sf.ty, &subst);
+                        } else if matches!(sf_ty.kind, TypeKind::Refined { .. }) {
+                            let expected_shown = subst_type(sf_ty, &subst);
                             self.check_refinement_predicate(
                                 &expected_shown,
                                 fexpr,
@@ -3382,8 +4643,35 @@ impl Checker {
                             );
                         }
                     }
-                    if info.mode.locality == Locality::Local {
+                    if ctx_universe == Universe::Exec {
+                        // Constructing a fresh struct moves its non-crossing unique fields
+                        // (OxCaml Reference: fresh record consumes `r.field1` instead of aliasing!).
+                        let field_use_mode = if info.mode.uniqueness == Uniqueness::Unique {
+                            Mode::new(Uniqueness::Unique, info.mode.linearity, info.mode.locality)
+                        } else {
+                            Mode::new(Uniqueness::Aliased, info.mode.linearity, Locality::Global)
+                        };
+                        self.apply_path_uniqueness_use(
+                            fexpr,
+                            decl_field_ty.or(info.ty.as_ref()),
+                            field_use_mode,
+                            env,
+                            fexpr.span(),
+                        );
+                    }
+                    if info.mode.locality == Locality::Local
+                        && !self.type_crosses_uniqueness_ty(decl_field_ty.or(info.ty.as_ref()))
+                    {
                         joined_locality = Locality::Local;
+                    }
+                    if info.mode.linearity == Linearity::Once {
+                        joined_linearity = Linearity::Once;
+                    }
+                    if any_cap.is_none() {
+                        any_cap = info
+                            .cap_effect
+                            .clone()
+                            .or_else(|| info.contains_cap.clone());
                     }
                     any_secret |= info.is_secret;
                     if ctx_universe == Universe::Exec
@@ -3399,6 +4687,14 @@ impl Checker {
                         joined_universe = Universe::Obs0;
                     }
                 }
+                if any_cap.is_some() {
+                    joined_locality = Locality::Local;
+                }
+                let result_uniqueness = if all_fields_unique {
+                    Uniqueness::Unique
+                } else {
+                    Uniqueness::Aliased
+                };
                 let resolved_args: Vec<TypeExpr> = struct_decl
                     .as_ref()
                     .map(|d| {
@@ -3415,8 +4711,10 @@ impl Checker {
                 ExprInfo {
                     ty: Some(TypeExpr::named_with_args(name, resolved_args)),
                     universe: joined_universe,
-                    mode: Mode::new(result_uniqueness, Linearity::Many, joined_locality),
+                    mode: Mode::new(result_uniqueness, joined_linearity, joined_locality),
                     cap_effect: None,
+                    contains_cap: any_cap,
+                    tuple_elem_modes: None,
                     is_secret: any_secret,
                 }
             }
@@ -3425,15 +4723,86 @@ impl Checker {
                 arms,
                 span,
             } => {
-                let scrut_info = self.check_expr(
-                    scrutinee,
-                    env,
-                    allowed_effects,
-                    ctx_universe,
-                    recorded_bindings,
-                    fn_meta,
-                    smt_facts,
-                );
+                // OxCaml "Matching on tuples" & alias-preserving scrutinee analysis:
+                // When matching directly on a tuple literal `match (x, y, z) { (p, q, r) => ... }`,
+                // evaluate each element independently WITHOUT collapsing modes or prematurely
+                // consuming `x`/`y`/`z` before arm bindings see their per-element modes & alias roots!
+                let (scrut_info, scrut_alias, tuple_elem_aliases) =
+                    if let Expr::Tuple(elems, _) = scrutinee.as_ref() {
+                        let mut elem_tys = Vec::with_capacity(elems.len());
+                        let mut elem_modes = Vec::with_capacity(elems.len());
+                        let mut elem_aliases = Vec::with_capacity(elems.len());
+                        let mut all_known = true;
+                        let mut joined_mode =
+                            Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global);
+                        let mut joined_u = ctx_universe;
+                        let mut any_sec = false;
+                        for e in elems {
+                            let alias = Self::extract_access_path(e, env).filter(|(_, rn, _)| {
+                                env.get(rn).is_some_and(|b| {
+                                    b.mode.uniqueness == Uniqueness::Unique
+                                        && b.mode.linearity == Linearity::Many
+                                        && !matches!(b.grade, Grade::One | Grade::Aff)
+                                })
+                            });
+                            let info = self.check_expr(
+                                e,
+                                env,
+                                allowed_effects,
+                                ctx_universe,
+                                recorded_bindings,
+                                fn_meta,
+                                smt_facts,
+                            );
+                            joined_mode = joined_mode.join(info.mode);
+                            any_sec |= info.is_secret;
+                            if matches!(info.universe, Universe::Obs0) {
+                                joined_u = Universe::Obs0;
+                            } else if matches!(info.universe, Universe::Prop0)
+                                && matches!(joined_u, Universe::Exec)
+                            {
+                                joined_u = Universe::Prop0;
+                            }
+                            elem_modes.push(info.mode);
+                            elem_aliases.push(alias);
+                            match info.ty {
+                                Some(t) => elem_tys.push(t),
+                                None => all_known = false,
+                            }
+                        }
+                        let sinfo = ExprInfo {
+                            ty: if all_known {
+                                Some(TypeExpr::tuple(elem_tys))
+                            } else {
+                                None
+                            },
+                            universe: joined_u,
+                            mode: joined_mode,
+                            cap_effect: None,
+                            contains_cap: None,
+                            tuple_elem_modes: Some(elem_modes),
+                            is_secret: any_sec,
+                        };
+                        (sinfo, None, Some(elem_aliases))
+                    } else {
+                        let alias = Self::extract_access_path(scrutinee, env).filter(|(_, rn, _)| {
+                            env.get(rn).is_some_and(|b| {
+                                b.mode.uniqueness == Uniqueness::Unique
+                                    && b.mode.linearity == Linearity::Many
+                                    && !matches!(b.grade, Grade::One | Grade::Aff)
+                            })
+                        });
+                        let sinfo = self.check_expr(
+                            scrutinee,
+                            env,
+                            allowed_effects,
+                            ctx_universe,
+                            recorded_bindings,
+                            fn_meta,
+                            smt_facts,
+                        );
+                        (sinfo, alias, None)
+                    };
                 if ctx_universe == Universe::Exec {
                     if let Err(err) =
                         check_universe_flow(scrut_info.universe, Universe::Exec, "match scrutinee")
@@ -3451,7 +4820,8 @@ impl Checker {
                 self.check_match_exhaustiveness(arms, *span);
 
                 let mut joined_universe = Universe::Exec;
-                let mut joined_locality = Locality::Global;
+                let mut joined_mode: Option<Mode> = None;
+                let mut any_cap: Option<String> = None;
                 let mut any_secret = false;
                 let mut arm_envs = Vec::with_capacity(arms.len());
                 let mut arm_ty: Option<TypeExpr> = None;
@@ -3475,7 +4845,10 @@ impl Checker {
                         scrut_info.ty.as_ref(),
                         &mut arm_env,
                         scrut_info.is_secret,
-                        scrut_info.mode.locality,
+                        scrut_info.mode,
+                        scrut_info.tuple_elem_modes.as_deref(),
+                        scrut_alias.clone(),
+                        tuple_elem_aliases.as_deref(),
                         recorded_bindings,
                         fn_meta,
                     );
@@ -3558,8 +4931,15 @@ impl Checker {
                     {
                         joined_universe = Universe::Prop0;
                     }
-                    if body_info.mode.locality == Locality::Local {
-                        joined_locality = Locality::Local;
+                    joined_mode = Some(match joined_mode {
+                        Some(m) => m.join(body_info.mode),
+                        None => body_info.mode,
+                    });
+                    if any_cap.is_none() {
+                        any_cap = body_info
+                            .cap_effect
+                            .clone()
+                            .or_else(|| body_info.contains_cap.clone());
                     }
                     any_secret |= body_info.is_secret;
                     arm_envs.push(arm_env);
@@ -3593,14 +4973,31 @@ impl Checker {
                             .iter()
                             .any(|ae| ae.get(k).is_some_and(|x| x.is_secret));
                         b.is_secret = b.is_secret || any_arm_secret;
+                        // OxCaml dual uniqueness join across arms (MAY-consume / MAY-alias):
+                        let mut merged_uniq: Option<UniquenessState> = None;
+                        for ae in &arm_envs {
+                            if let Some(ab) = ae.get(k)
+                                && ab.id == b.id
+                            {
+                                merged_uniq = Some(match merged_uniq {
+                                    Some(prev) => prev.join(&ab.uniqueness_state),
+                                    None => ab.uniqueness_state.clone(),
+                                });
+                            }
+                        }
+                        if let Some(u) = merged_uniq {
+                            b.uniqueness_state = u;
+                        }
                     }
                 }
 
                 ExprInfo {
                     ty: arm_ty,
                     universe: joined_universe,
-                    mode: Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality),
+                    mode: joined_mode.unwrap_or_else(Mode::global_shared),
                     cap_effect: None,
+                    contains_cap: any_cap,
+                    tuple_elem_modes: None,
                     is_secret: any_secret,
                 }
             }
@@ -3638,6 +5035,8 @@ impl Checker {
                     universe: info.universe,
                     mode: Mode::new(info.mode.uniqueness, info.mode.linearity, Locality::Global),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: info.tuple_elem_modes,
                     is_secret: info.is_secret,
                 }
             }
@@ -3659,9 +5058,12 @@ impl Checker {
                 }
                 let mut inner_allowed = allowed_effects.clone();
                 inner_allowed.insert(effect_name.clone());
+                // Effekt / Blaze (POPL 2026) Capability Secrecy: a `provide`-scoped capability
+                // `Cap<E>` is strictly second-class (`Locality::Local`) and cannot escape its handler!
+                let cap_mode = Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local);
                 let cap_ty = TypeExpr {
                     grade: Grade::Omega,
-                    mode: Mode::global_shared(),
+                    mode: cap_mode,
                     is_secret: false,
                     kind: TypeKind::Cap(effect_name.clone()),
                 };
@@ -3671,7 +5073,7 @@ impl Checker {
                     mutable: false,
                     ty: Some(cap_ty),
                     grade: Grade::Omega,
-                    mode: Mode::global_shared(),
+                    mode: cap_mode,
                     universe: Universe::Exec,
                     cap_effect: Some(effect_name.clone()),
                     has_lexical_defer: false,
@@ -3681,6 +5083,8 @@ impl Checker {
                     is_consumed: false,
                     is_secret: false,
                     declared_secret: false,
+                    uniqueness_state: UniquenessState::Aliased(Span::default()),
+                    alias_root: None,
                 };
                 fn_meta
                     .bindings
@@ -3755,6 +5159,25 @@ impl Checker {
                     None => {
                         env.remove(cap_name);
                     }
+                }
+                // Enforce Effekt / Blaze capability secrecy: `cap_name` (or any container/closure
+                // holding it) cannot escape its enclosing `provide` scope!
+                if let Some(esc_eff) = info
+                    .cap_effect
+                    .clone()
+                    .or_else(|| info.contains_cap.clone())
+                    && esc_eff == *effect_name
+                {
+                    self.emit(
+                        "E-Cap-Escape",
+                        format!(
+                            "lexical capability `{cap_name}` (Cap<{effect_name}>) cannot escape its `provide {effect_name}` scope"
+                        ),
+                        *span,
+                    );
+                    info.cap_effect = None;
+                    info.contains_cap = None;
+                    info.mode.locality = Locality::Global;
                 }
                 if !clauses.is_empty() {
                     let effect_decl = self.effect_decls.get(effect_name).cloned();
@@ -3902,11 +5325,37 @@ impl Checker {
                             }
                         }
 
+                        // F°_eff Control-Flow Linearity (POPL 2024): a `LinearOneShot` handler clause
+                        // guarantees exact-once resumption to its caller, so it cannot perform an
+                        // unhandled `AbortiveOneShot` or `Multishot` effect that would abort or
+                        // duplicate live `1 once` handles across `perform`.
+                        if eff_cfl == ControlFlowLinearity::LinearOneShot {
+                            let clause_effects =
+                                self.collect_expr_effects(&Expr::Block(clause.body.clone()), env);
+                            for ceff in &clause_effects {
+                                if ceff.cfl != ControlFlowLinearity::LinearOneShot {
+                                    self.emit(
+                                        "E-CFL-Violation",
+                                        format!(
+                                            "`LinearOneShot` handler clause `op {}` for `{effect_name}` cannot perform unhandled `{}` effect `{}` (would violate exact-once resumption)",
+                                            clause.name, ceff.cfl, ceff.name
+                                        ),
+                                        clause.span,
+                                    );
+                                }
+                            }
+                        }
+
                         let mut clause_env = env.clone();
                         let mut clause_smt = pre_body_smt.clone();
                         for cp in &clause.params {
                             self.check_type_expr(&cp.ty, &clause_env, cp.span);
                             let p_secret = cp.is_secret || cp.ty.is_secret;
+                            let p_mode = Mode::new(
+                                cp.mode.uniqueness,
+                                cp.mode.linearity,
+                                Self::effective_param_locality(&cp.ty),
+                            );
                             clause_env.insert(
                                 cp.name.clone(),
                                 Binding {
@@ -3915,7 +5364,7 @@ impl Checker {
                                     mutable: false,
                                     ty: Some(cp.ty.clone()),
                                     grade: cp.grade,
-                                    mode: cp.mode,
+                                    mode: p_mode,
                                     universe: if cp.ty.is_view() {
                                         Universe::Obs0
                                     } else {
@@ -3929,6 +5378,8 @@ impl Checker {
                                     is_consumed: false,
                                     is_secret: p_secret,
                                     declared_secret: p_secret,
+                                    uniqueness_state: UniquenessState::initial(p_mode),
+                                    alias_root: None,
                                 },
                             );
                         }
@@ -3951,6 +5402,7 @@ impl Checker {
                             resume_count: 0,
                             entry_loop_depth: self.loop_scope_stack.len(),
                         });
+                        self.no_overflow_proof_blocked += 1;
                         let clause_info = self.check_block(
                             &clause.body,
                             &mut clause_env,
@@ -3963,6 +5415,7 @@ impl Checker {
                             &mut clause_smt,
                             &format!("handler {effect_name}.{}", clause.name),
                         );
+                        self.no_overflow_proof_blocked -= 1;
                         self.resume_stack.pop();
                         if eff_cfl == ControlFlowLinearity::AbortiveOneShot
                             && info.ty.is_none()
@@ -4145,6 +5598,8 @@ impl Checker {
                     universe: Universe::Exec,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: false,
                 }
             }
@@ -4158,17 +5613,40 @@ impl Checker {
                 let mut free_vars = BTreeSet::new();
                 collect_free_vars(body, &mut bound, &mut free_vars);
 
-                let captured_owned: Vec<(String, Grade, Mode)> = free_vars
-                    .iter()
-                    .filter_map(|v| {
-                        env.get(v)
-                            .filter(|b| b.cap_effect.is_none() && !b.is_consumed)
-                            .map(|b| (b.name.clone(), b.grade, b.mode))
-                    })
-                    .collect();
+                let mut captured_cap: Option<String> = None;
+                let mut captured_owned: Vec<(String, Grade, Mode, Option<TypeExpr>)> = Vec::new();
+                for v in &free_vars {
+                    if let Some(b) = env.get(v) {
+                        if let Some(ref eff) = b.cap_effect {
+                            if mode.locality == Locality::Global {
+                                self.emit(
+                                    "E-Cap-Escape",
+                                    format!(
+                                        "cannot capture lexical capability `{}` (Cap<{eff}>) inside a `global` closure (mark closure `local` to keep it inside `provide`)",
+                                        b.name
+                                    ),
+                                    *span,
+                                );
+                            }
+                            if captured_cap.is_none() {
+                                captured_cap = Some(eff.clone());
+                            }
+                        } else if !b.is_consumed {
+                            let eff_u = match b.uniqueness_state.any_non_fresh() {
+                                None if b.mode.uniqueness == Uniqueness::Unique => {
+                                    Uniqueness::Unique
+                                }
+                                _ => Uniqueness::Aliased,
+                            };
+                            let live_mode =
+                                Mode::new(eff_u, b.mode.linearity, b.mode.locality);
+                            captured_owned.push((b.name.clone(), b.grade, live_mode, b.ty.clone()));
+                        }
+                    }
+                }
                 let captured_refs: Vec<(&str, Grade, Mode)> = captured_owned
                     .iter()
-                    .map(|(n, g, m)| (n.as_str(), *g, *m))
+                    .map(|(n, g, m, _)| (n.as_str(), *g, *m))
                     .collect();
 
                 // Gap 1: hardened skew-semiring closure capture (`many` rejects once, unique, AND non-omega grades!)
@@ -4187,12 +5665,17 @@ impl Checker {
                     smt_facts.invalidate_var(v);
                 }
 
-                // Check body BEFORE marking captured `once`/`1` handles consumed in outer `env`
-                // so a valid `once` closure using its captured linear handle once does not false-positive.
+                // Check body BEFORE marking captured `once`/`1`/`unique` handles consumed in outer `env`
+                // so a valid `once` closure using its captured handle once does not false-positive.
                 let mut body_env = env.clone();
                 let mut body_smt = smt_facts.clone();
                 for p in params {
                     let p_secret = p.is_secret || p.ty.is_secret;
+                    let p_mode = Mode::new(
+                        p.mode.uniqueness,
+                        p.mode.linearity,
+                        Self::effective_param_locality(&p.ty),
+                    );
                     body_env.insert(
                         p.name.clone(),
                         Binding {
@@ -4201,7 +5684,7 @@ impl Checker {
                             mutable: false,
                             ty: Some(p.ty.clone()),
                             grade: p.grade,
-                            mode: p.mode,
+                            mode: p_mode,
                             universe: if p.ty.is_view() {
                                 Universe::Obs0
                             } else {
@@ -4215,6 +5698,8 @@ impl Checker {
                             is_consumed: false,
                             is_secret: p_secret,
                             declared_secret: p_secret,
+                            uniqueness_state: UniquenessState::initial(p_mode),
+                            alias_root: None,
                         },
                     );
                 }
@@ -4230,15 +5715,24 @@ impl Checker {
                 );
                 self.expected_lazy_linearity.pop();
 
-                // Mark captured single-use bindings as consumed in outer `env`
-                for (n, _, _) in &captured_owned {
-                    if let Some(b) = env.get_mut(n)
-                        && (b.mode.linearity == Linearity::Once
-                            || matches!(b.grade, Grade::One | Grade::Aff))
-                    {
-                        b.runtime_uses += 1;
-                        b.min_runtime_uses += 1;
-                        b.is_consumed = true;
+                // Mark captured single-use AND `unique` bindings as consumed in outer `env`
+                for (n, _, m, ty_opt) in &captured_owned {
+                    if let Some(b) = env.get_mut(n) {
+                        if b.mode.linearity == Linearity::Once
+                            || matches!(b.grade, Grade::One | Grade::Aff)
+                        {
+                            b.runtime_uses += 1;
+                            b.min_runtime_uses += 1;
+                            b.is_consumed = true;
+                        }
+                        if m.uniqueness == Uniqueness::Unique
+                            && !Self::type_crosses_uniqueness(ty_opt.as_ref())
+                        {
+                            // A `once` closure moving a `unique` binding consumes it in the outer scope.
+                            if mode.linearity == Linearity::Once {
+                                b.uniqueness_state = UniquenessState::Consumed(*span);
+                            }
+                        }
                     }
                 }
 
@@ -4248,12 +5742,17 @@ impl Checker {
                 {
                     self.emit("E-Obs0-Isolation", err.to_string(), *span);
                 }
+                let eff_closure_mode = if captured_cap.is_some() {
+                    Mode::new(mode.uniqueness, mode.linearity, Locality::Local)
+                } else {
+                    *mode
+                };
                 let closure_ty = TypeExpr {
                     grade: Grade::Omega,
-                    mode: *mode,
+                    mode: eff_closure_mode,
                     is_secret: body_info.is_secret,
                     kind: TypeKind::Fn {
-                        closure_mode: *mode,
+                        closure_mode: eff_closure_mode,
                         params: params.iter().map(|p| p.ty.clone()).collect(),
                         ret: Box::new(body_info.ty.unwrap_or_else(TypeExpr::unit)),
                         effects: Vec::new(),
@@ -4262,12 +5761,88 @@ impl Checker {
                 ExprInfo {
                     ty: Some(closure_ty),
                     universe: Universe::Exec,
-                    mode: *mode,
+                    mode: eff_closure_mode,
                     cap_effect: None,
+                    contains_cap: captured_cap.or(body_info.contains_cap),
+                    tuple_elem_modes: None,
                     is_secret: body_info.is_secret,
                 }
             }
-            Expr::Thunk { body, .. } => {
+            Expr::Thunk { body, span } => {
+                // CBPV Fire Triangle & Obs_0 isolation parity with `Expr::Lazy`
+                if matches!(ctx_universe, Universe::Prop0 | Universe::Obs0) {
+                    let (tk, _, has_te, _) = classify_for_prop0(body, env, &self.effectful_fns);
+                    if matches!(tk, TermKind::EffectfulComp)
+                        || has_te
+                        || expr_calls_impure_io(body, &self.impure_io_fns)
+                    {
+                        if ctx_universe == Universe::Obs0 {
+                            self.emit(
+                                "E-Obs0-Isolation",
+                                "effectful `thunk { ... }` is forbidden inside Grade-0 `Obs_0` observational context",
+                                *span,
+                            );
+                        } else {
+                            self.emit(
+                                "E-FireTriangle",
+                                "effectful `thunk { ... }` is forbidden inside `Prop_0` specification/proof context",
+                                *span,
+                            );
+                        }
+                    }
+                }
+                // Invalidate outer mutable variables written inside `thunk { ... }`
+                let mut thunk_mutated = BTreeSet::new();
+                collect_assigned_vars_expr(body, &mut thunk_mutated);
+                for v in &thunk_mutated {
+                    smt_facts.invalidate_var(v);
+                }
+                // Capture mode, locality, and Cap<E> secrecy checks
+                let mut bound = BTreeSet::new();
+                let mut free_vars = BTreeSet::new();
+                collect_free_vars(body, &mut bound, &mut free_vars);
+                let mut joined_locality = Locality::Global;
+                let mut captured_cap: Option<String> = None;
+                let mut captured_owned: Vec<(String, Grade, Mode, Option<TypeExpr>)> = Vec::new();
+                for v in &free_vars {
+                    if let Some(b) = env.get(v) {
+                        if b.mode.locality == Locality::Local {
+                            joined_locality = Locality::Local;
+                        }
+                        if let Some(ref eff) = b.cap_effect {
+                            joined_locality = Locality::Local;
+                            if captured_cap.is_none() {
+                                captured_cap = Some(eff.clone());
+                            }
+                        } else if !b.is_consumed {
+                            let eff_u = match b.uniqueness_state.any_non_fresh() {
+                                None if b.mode.uniqueness == Uniqueness::Unique => {
+                                    Uniqueness::Unique
+                                }
+                                _ => Uniqueness::Aliased,
+                            };
+                            let live_mode =
+                                Mode::new(eff_u, b.mode.linearity, b.mode.locality);
+                            captured_owned.push((b.name.clone(), b.grade, live_mode, b.ty.clone()));
+                        }
+                    }
+                }
+                let target_linearity = self
+                    .expected_lazy_linearity
+                    .last()
+                    .copied()
+                    .unwrap_or(Linearity::Many);
+                if target_linearity == Linearity::Many {
+                    let captured_refs: Vec<(&str, Grade, Mode)> = captured_owned
+                        .iter()
+                        .map(|(n, g, m, _)| (n.as_str(), *g, *m))
+                        .collect();
+                    let thunk_capture_mode =
+                        Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality);
+                    if let Err(err) = check_closure_capture(thunk_capture_mode, &captured_refs) {
+                        self.emit("E-Mode-Capture", err.to_string(), *span);
+                    }
+                }
                 let mut thunk_env = env.clone();
                 let mut thunk_smt = smt_facts.clone();
                 let info = self.check_expr(
@@ -4279,11 +5854,34 @@ impl Checker {
                     fn_meta,
                     &mut thunk_smt,
                 );
+                if info.mode.locality == Locality::Local {
+                    joined_locality = Locality::Local;
+                }
+                if target_linearity == Linearity::Once {
+                    for (n, _, m, ty_opt) in &captured_owned {
+                        if let Some(b) = env.get_mut(n) {
+                            if b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff)
+                            {
+                                b.runtime_uses += 1;
+                                b.min_runtime_uses += 1;
+                                b.is_consumed = true;
+                            }
+                            if m.uniqueness == Uniqueness::Unique
+                                && !Self::type_crosses_uniqueness(ty_opt.as_ref())
+                            {
+                                b.uniqueness_state = UniquenessState::Consumed(*span);
+                            }
+                        }
+                    }
+                }
                 ExprInfo {
                     ty: info.ty,
                     universe: info.universe,
-                    mode: Mode::global_shared(),
+                    mode: Mode::new(Uniqueness::Aliased, target_linearity, joined_locality),
                     cap_effect: None,
+                    contains_cap: captured_cap.or(info.contains_cap),
+                    tuple_elem_modes: None,
                     is_secret: info.is_secret,
                 }
             }
@@ -4319,21 +5917,35 @@ impl Checker {
                     smt_facts.invalidate_var(v);
                 }
 
-                // R6-2 & R6-3: Collect free variables, compute captured locality, enforce capture mode
-                // directly inside `Expr::Lazy` (closing block/match wrapper bypasses!), check `body`
-                // BEFORE consuming captured `once`/`1` handles (fixing valid `1 once Lazy` false positive!).
+                // R6-2 & R6-3: Collect free variables, compute captured locality & Cap<E> secrecy,
+                // enforce capture mode directly inside `Expr::Lazy`, check `body` BEFORE consuming
+                // captured `once`/`1`/`unique` handles.
                 let mut bound = BTreeSet::new();
                 let mut free_vars = BTreeSet::new();
                 collect_free_vars(body, &mut bound, &mut free_vars);
                 let mut joined_locality = Locality::Global;
-                let mut captured_owned: Vec<(String, Grade, Mode)> = Vec::new();
+                let mut captured_cap: Option<String> = None;
+                let mut captured_owned: Vec<(String, Grade, Mode, Option<TypeExpr>)> = Vec::new();
                 for v in &free_vars {
                     if let Some(b) = env.get(v) {
                         if b.mode.locality == Locality::Local {
                             joined_locality = Locality::Local;
                         }
-                        if b.cap_effect.is_none() && !b.is_consumed {
-                            captured_owned.push((b.name.clone(), b.grade, b.mode));
+                        if let Some(ref eff) = b.cap_effect {
+                            joined_locality = Locality::Local;
+                            if captured_cap.is_none() {
+                                captured_cap = Some(eff.clone());
+                            }
+                        } else if !b.is_consumed {
+                            let eff_u = match b.uniqueness_state.any_non_fresh() {
+                                None if b.mode.uniqueness == Uniqueness::Unique => {
+                                    Uniqueness::Unique
+                                }
+                                _ => Uniqueness::Aliased,
+                            };
+                            let live_mode =
+                                Mode::new(eff_u, b.mode.linearity, b.mode.locality);
+                            captured_owned.push((b.name.clone(), b.grade, live_mode, b.ty.clone()));
                         }
                     }
                 }
@@ -4345,7 +5957,7 @@ impl Checker {
                 if target_linearity == Linearity::Many {
                     let captured_refs: Vec<(&str, Grade, Mode)> = captured_owned
                         .iter()
-                        .map(|(n, g, m)| (n.as_str(), *g, *m))
+                        .map(|(n, g, m, _)| (n.as_str(), *g, *m))
                         .collect();
                     let lazy_capture_mode =
                         Mode::new(Uniqueness::Aliased, Linearity::Many, joined_locality);
@@ -4372,16 +5984,22 @@ impl Checker {
                     joined_locality = Locality::Local;
                 }
 
-                // Consume captured linear/once handles in outer `env` AFTER checking `body`
+                // Consume captured linear/once/unique handles in outer `env` AFTER checking `body`
                 if target_linearity == Linearity::Once {
-                    for (n, _, _) in &captured_owned {
-                        if let Some(b) = env.get_mut(n)
-                            && (b.mode.linearity == Linearity::Once
-                                || matches!(b.grade, Grade::One | Grade::Aff))
-                        {
-                            b.runtime_uses += 1;
-                            b.min_runtime_uses += 1;
-                            b.is_consumed = true;
+                    for (n, _, m, ty_opt) in &captured_owned {
+                        if let Some(b) = env.get_mut(n) {
+                            if b.mode.linearity == Linearity::Once
+                                || matches!(b.grade, Grade::One | Grade::Aff)
+                            {
+                                b.runtime_uses += 1;
+                                b.min_runtime_uses += 1;
+                                b.is_consumed = true;
+                            }
+                            if m.uniqueness == Uniqueness::Unique
+                                && !Self::type_crosses_uniqueness(ty_opt.as_ref())
+                            {
+                                b.uniqueness_state = UniquenessState::Consumed(*span);
+                            }
                         }
                     }
                 }
@@ -4408,6 +6026,8 @@ impl Checker {
                     },
                     mode: lazy_mode,
                     cap_effect: None,
+                    contains_cap: captured_cap.or(info.contains_cap),
+                    tuple_elem_modes: None,
                     is_secret: info.is_secret,
                 }
             }
@@ -4430,6 +6050,8 @@ impl Checker {
                     universe: Universe::Obs0,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: false,
                 }
             }
@@ -4442,6 +6064,8 @@ impl Checker {
                     universe: Universe::Prop0,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: false,
                 }
             }
@@ -4452,6 +6076,8 @@ impl Checker {
                     universe: Universe::Prop0,
                     mode: Mode::global_shared(),
                     cap_effect: None,
+                    contains_cap: None,
+                    tuple_elem_modes: None,
                     is_secret: false,
                 }
             }
@@ -4569,11 +6195,12 @@ impl Checker {
         callee: &str,
         args: &[Expr],
         arg_infos: &[ExprInfo],
-        env: &BTreeMap<String, Binding>,
+        env: &mut BTreeMap<String, Binding>,
         allowed_effects: &BTreeSet<String>,
         ctx_universe: Universe,
         fn_meta: &mut FnZoomMeta,
         smt_facts: &mut SmtFactEnv,
+        out_contains_cap: &mut Option<String>,
         span: Span,
     ) -> (Option<TypeExpr>, Mode) {
         // 1. Built-in function table
@@ -5043,7 +6670,8 @@ impl Checker {
                     .and_then(|a| a.ty.as_ref())
                     .and_then(array_elem_type)
                     .unwrap_or_else(TypeExpr::int);
-                let vec_ty = TypeExpr::named_with_args("Vec", vec![elem_ty.clone()]);
+                let mut vec_ty = TypeExpr::named_with_args("Vec", vec![elem_ty.clone()]);
+                vec_ty.mode = Mode::unique_global();
                 return (
                     Some(TypeExpr::tuple(vec![vec_ty, elem_ty])),
                     Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
@@ -5948,6 +7576,28 @@ impl Checker {
                             );
                         }
                     }
+                    if ctx_universe == Universe::Exec {
+                        let eff_param_mode = Mode::new(
+                            param_ty.mode.uniqueness,
+                            param_ty.mode.linearity,
+                            Self::effective_param_locality(param_ty),
+                        );
+                        self.check_submode(
+                            &args[i].to_string(),
+                            arg_info,
+                            eff_param_mode,
+                            Some(param_ty),
+                            &format!("call to `{callee}` arg {}", i + 1),
+                            args[i].span(),
+                        );
+                        self.apply_path_uniqueness_use(
+                            &args[i],
+                            arg_info.ty.as_ref().or(Some(param_ty)),
+                            eff_param_mode,
+                            env,
+                            args[i].span(),
+                        );
+                    }
                 }
             }
             let instantiated_ret = if subst.is_empty() {
@@ -5966,6 +7616,11 @@ impl Checker {
             if let Some(variant) = edecl.variants.iter().find(|v| v.name == variant_name) {
                 let tp_set: BTreeSet<String> = edecl.type_params.iter().cloned().collect();
                 let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+                let mut joined_locality = Locality::Global;
+                let mut joined_linearity = Linearity::Many;
+                let mut any_cap: Option<String> = None;
+                let mut uniq_inputs: Vec<(&ExprInfo, Option<&TypeExpr>)> =
+                    Vec::with_capacity(arg_infos.len());
                 if args.len() != variant.fields.len() {
                     self.emit(
                         "E-Arity-Mismatch",
@@ -5980,6 +7635,19 @@ impl Checker {
                     for (i, (fty, arg_info)) in
                         variant.fields.iter().zip(arg_infos.iter()).enumerate()
                     {
+                        if arg_info.mode.locality == Locality::Local {
+                            joined_locality = Locality::Local;
+                        }
+                        if arg_info.mode.linearity == Linearity::Once {
+                            joined_linearity = Linearity::Once;
+                        }
+                        if any_cap.is_none() {
+                            any_cap = arg_info
+                                .cap_effect
+                                .clone()
+                                .or_else(|| arg_info.contains_cap.clone());
+                        }
+                        uniq_inputs.push((arg_info, Some(fty)));
                         if let Some(ref act_ty) = arg_info.ty {
                             if tp_set.is_empty() {
                                 self.check_expr_satisfies_type(
@@ -6019,7 +7687,26 @@ impl Checker {
                                 );
                             }
                         }
+                        if ctx_universe == Universe::Exec {
+                            let consume_mode = if arg_info.mode.uniqueness == Uniqueness::Unique {
+                                Mode::new(Uniqueness::Unique, fty.mode.linearity, joined_locality)
+                            } else {
+                                Mode::new(Uniqueness::Aliased, fty.mode.linearity, Locality::Global)
+                            };
+                            self.apply_path_uniqueness_use(
+                                &args[i],
+                                arg_info.ty.as_ref().or(Some(fty)),
+                                consume_mode,
+                                env,
+                                args[i].span(),
+                            );
+                        }
                     }
+                }
+                let result_uniqueness = self.aggregate_uniqueness(&uniq_inputs);
+                if any_cap.is_some() {
+                    joined_locality = Locality::Local;
+                    *out_contains_cap = any_cap;
                 }
                 let resolved_args: Vec<TypeExpr> = if !edecl.type_params.is_empty()
                     && edecl.type_params.iter().all(|tp| subst.contains_key(tp))
@@ -6034,7 +7721,7 @@ impl Checker {
                 };
                 return (
                     Some(TypeExpr::named_with_args(enum_name, resolved_args)),
-                    Mode::global_shared(),
+                    Mode::new(result_uniqueness, joined_linearity, joined_locality),
                 );
             } else {
                 self.emit(
@@ -6048,6 +7735,45 @@ impl Checker {
 
         // 4. Local closure variable in `env`
         if let Some(binding) = env.get(callee).cloned() {
+            if ctx_universe == Universe::Exec {
+                if binding.universe == Universe::Obs0 {
+                    if let Err(err) = check_universe_flow(
+                        binding.universe,
+                        Universe::Exec,
+                        &format!("closure call `{callee}`"),
+                    ) {
+                        self.emit("E-Obs0-Isolation", err.to_string(), span);
+                    }
+                } else if binding.grade.is_erased() {
+                    self.emit(
+                        "E-QTT-ZeroLeak",
+                        format!(
+                            "grade-0 closure `{callee}` cannot be called in runtime `Exec` context (0 <= 1 is FALSE)"
+                        ),
+                        span,
+                    );
+                } else {
+                    let single_use = binding.mode.linearity == Linearity::Once
+                        || matches!(binding.grade, Grade::One | Grade::Aff);
+                    if single_use && binding.is_consumed {
+                        self.emit(
+                            "E-QTT-Linearity",
+                            format!(
+                                "linear/once closure `{callee}` (grade {}, mode {}) called more than once",
+                                binding.grade, binding.mode
+                            ),
+                            span,
+                        );
+                    }
+                    if let Some(b_mut) = env.get_mut(callee) {
+                        b_mut.runtime_uses += 1;
+                        b_mut.min_runtime_uses += 1;
+                        if single_use {
+                            b_mut.is_consumed = true;
+                        }
+                    }
+                }
+            }
             if let Some(ref bty) = binding.ty {
                 match &unwrap_refined(bty).kind {
                     TypeKind::Fn { params, ret, .. } => {
@@ -6074,6 +7800,28 @@ impl Checker {
                                         smt_facts,
                                         args[i].span(),
                                         &format!("closure `{callee}` arg {}", i + 1),
+                                    );
+                                }
+                                if ctx_universe == Universe::Exec {
+                                    let eff_param_mode = Mode::new(
+                                        pty.mode.uniqueness,
+                                        pty.mode.linearity,
+                                        Self::effective_param_locality(pty),
+                                    );
+                                    self.check_submode(
+                                        &args[i].to_string(),
+                                        arg_info,
+                                        eff_param_mode,
+                                        Some(pty),
+                                        &format!("closure `{callee}` arg {}", i + 1),
+                                        args[i].span(),
+                                    );
+                                    self.apply_path_uniqueness_use(
+                                        &args[i],
+                                        arg_info.ty.as_ref().or(Some(pty)),
+                                        eff_param_mode,
+                                        env,
+                                        args[i].span(),
                                     );
                                 }
                             }
@@ -6316,29 +8064,38 @@ impl Checker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn bind_pattern_vars(
-        &self,
+        &mut self,
         pat: &Pattern,
         scrut_ty: Option<&TypeExpr>,
         env: &mut BTreeMap<String, Binding>,
         is_secret: bool,
-        locality: Locality,
+        scrut_mode: Mode,
+        tuple_elem_modes: Option<&[Mode]>,
+        scrut_alias: Option<(u64, String, Vec<String>)>,
+        tuple_elem_aliases: Option<&[Option<(u64, String, Vec<String>)>]>,
         recorded_bindings: &mut Vec<(String, Grade, Mode)>,
         fn_meta: &mut FnZoomMeta,
     ) {
         match pat {
             Pattern::Var(name, _) if name != "_" => {
-                let mode = Mode::new(Uniqueness::Aliased, Linearity::Many, locality);
+                let mut mode = scrut_mode;
+                if let Some(st) = scrut_ty
+                    && st.cap_effect_name().is_some()
+                {
+                    mode.locality = Locality::Local;
+                }
+                let id = self.fresh_id();
                 let binding = Binding {
-                    id: 0,
+                    id,
                     name: name.clone(),
                     mutable: false,
                     ty: scrut_ty.cloned(),
                     grade: Grade::Omega,
                     mode,
                     universe: Universe::Exec,
-                    cap_effect: None,
+                    cap_effect: scrut_ty.and_then(|t| t.cap_effect_name().map(str::to_string)),
                     has_lexical_defer: false,
                     frozen_by_region: 0,
                     runtime_uses: 0,
@@ -6346,6 +8103,8 @@ impl Checker {
                     is_consumed: false,
                     is_secret,
                     declared_secret: is_secret,
+                    uniqueness_state: UniquenessState::initial(mode),
+                    alias_root: scrut_alias,
                 };
                 fn_meta.bindings.insert(name.clone(), binding.clone());
                 env.insert(name.clone(), binding);
@@ -6358,20 +8117,45 @@ impl Checker {
                 });
                 for (i, p) in pats.iter().enumerate() {
                     let sub_ty = elem_tys.and_then(|es| es.get(i));
+                    let sub_mode = tuple_elem_modes
+                        .and_then(|ms| ms.get(i).copied())
+                        .or_else(|| {
+                            sub_ty.map(|t| {
+                                Mode::new(
+                                    if t.mode.uniqueness == Uniqueness::Unique
+                                        || scrut_mode.uniqueness == Uniqueness::Unique
+                                    {
+                                        Uniqueness::Unique
+                                    } else {
+                                        Uniqueness::Aliased
+                                    },
+                                    t.mode.linearity.max(scrut_mode.linearity),
+                                    t.mode.locality.max(scrut_mode.locality),
+                                )
+                            })
+                        })
+                        .unwrap_or(scrut_mode);
+                    let sub_alias = tuple_elem_aliases
+                        .and_then(|as_| as_.get(i).cloned())
+                        .flatten();
                     self.bind_pattern_vars(
                         p,
                         sub_ty,
                         env,
                         is_secret,
-                        locality,
+                        sub_mode,
+                        None,
+                        sub_alias,
+                        None,
                         recorded_bindings,
                         fn_meta,
                     );
                 }
             }
             Pattern::Struct { name, fields, .. } => {
-                let sdecl = self.structs.get(name);
+                let sdecl = self.structs.get(name).cloned();
                 let subst: BTreeMap<String, TypeExpr> = sdecl
+                    .as_ref()
                     .zip(scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
                         TypeKind::Named { type_args, .. } => Some(type_args.as_slice()),
                         _ => None,
@@ -6386,6 +8170,7 @@ impl Checker {
                     .unwrap_or_default();
                 for (fname, p) in fields {
                     let sub_ty = sdecl
+                        .as_ref()
                         .and_then(|st| st.fields.iter().find(|f| f.name == *fname))
                         .map(|f| {
                             if subst.is_empty() {
@@ -6394,12 +8179,25 @@ impl Checker {
                                 subst_type(&f.ty, &subst)
                             }
                         });
+                    let sub_alias = scrut_alias.as_ref().map(|(rid, rname, rpath)| {
+                        let mut next_path = rpath.clone();
+                        next_path.push(fname.clone());
+                        (*rid, rname.clone(), next_path)
+                    });
+                    let sub_mode = Mode::new(
+                        scrut_mode.uniqueness,
+                        scrut_mode.linearity,
+                        scrut_mode.locality,
+                    );
                     self.bind_pattern_vars(
                         p,
                         sub_ty.as_ref(),
                         env,
                         is_secret,
-                        locality,
+                        sub_mode,
+                        None,
+                        sub_alias,
+                        None,
                         recorded_bindings,
                         fn_meta,
                     );
@@ -6411,7 +8209,7 @@ impl Checker {
                 fields,
                 ..
             } => {
-                let resolved_enum: Option<&EnumDecl> = enum_name
+                let resolved_enum: Option<EnumDecl> = enum_name
                     .as_deref()
                     .and_then(|en| self.enums.get(en))
                     .or_else(|| {
@@ -6424,8 +8222,10 @@ impl Checker {
                         self.enums
                             .values()
                             .find(|ed| ed.variants.iter().any(|v| v.name == *variant))
-                    });
+                    })
+                    .cloned();
                 let subst: BTreeMap<String, TypeExpr> = resolved_enum
+                    .as_ref()
                     .zip(scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
                         TypeKind::Named { type_args, .. } => Some(type_args.as_slice()),
                         _ => None,
@@ -6438,23 +8238,30 @@ impl Checker {
                             .collect()
                     })
                     .unwrap_or_default();
-                let field_tys: Option<&[TypeExpr]> = resolved_enum
+                let field_tys: Option<Vec<TypeExpr>> = resolved_enum
+                    .as_ref()
                     .and_then(|ed| ed.variants.iter().find(|v| v.name == *variant))
-                    .map(|v| v.fields.as_slice());
+                    .map(|v| v.fields.clone());
                 for (i, p) in fields.iter().enumerate() {
-                    let sub_ty = field_tys.and_then(|fs| fs.get(i)).map(|fty| {
-                        if subst.is_empty() {
-                            fty.clone()
-                        } else {
-                            subst_type(fty, &subst)
-                        }
-                    });
+                    let sub_ty = field_tys
+                        .as_ref()
+                        .and_then(|fs| fs.get(i))
+                        .map(|fty| {
+                            if subst.is_empty() {
+                                fty.clone()
+                            } else {
+                                subst_type(fty, &subst)
+                            }
+                        });
                     self.bind_pattern_vars(
                         p,
                         sub_ty.as_ref(),
                         env,
                         is_secret,
-                        locality,
+                        scrut_mode,
+                        None,
+                        None,
+                        None,
                         recorded_bindings,
                         fn_meta,
                     );
@@ -7101,6 +8908,8 @@ impl Checker {
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
+                        uniqueness_state: UniquenessState::Aliased(Span::default()),
+                        alias_root: None,
                     },
                 );
                 self.check_prop0_expr(pred, &r_env, "refinement predicate");
@@ -7651,6 +9460,8 @@ impl Checker {
                         is_consumed: false,
                         is_secret: false,
                         declared_secret: false,
+                        uniqueness_state: UniquenessState::Aliased(Span::default()),
+                        alias_root: None,
                     },
                 );
                 self.collect_expr_effects_inner(&Expr::Block(body.clone()), &inner_env, out);
@@ -7879,11 +9690,21 @@ impl Checker {
             .map(|w| format!("witness {} := {}", w.name, w.expr))
             .collect();
 
-        // 3. Derive `lexical_discharge_proved` from the actual checked source function AST!
+        // 3. Derive `lexical_discharge_proved` and truthful `low_mode` from the actual checked source function AST!
         let mut mode_boundaries = Vec::with_capacity(zoom.mode_rules.len());
         for m in &zoom.mode_rules {
+            let mut effective_low_mode = m.low_mode;
             let lexical_discharge_proved = if let Some(ref fn_meta) = fn_meta_opt {
-                if !fn_meta.bindings.contains_key(&m.binding) {
+                if let Some(actual_b) = fn_meta.bindings.get(&m.binding) {
+                    // Anti-laundering (CertiKOS / Asymmetric Mode Collapse): a `once` or grade-1
+                    // binding in the source function cannot be declared as `many` (`unique -> pure`)
+                    // in a zoom rule to bypass lexical discharge verification!
+                    if actual_b.mode.linearity == Linearity::Once
+                        || matches!(actual_b.grade, Grade::One)
+                    {
+                        effective_low_mode.linearity = Linearity::Once;
+                    }
+                } else {
                     self.emit(
                         "E-Zoom-UnboundVar",
                         format!(
@@ -7900,7 +9721,7 @@ impl Checker {
             };
             mode_boundaries.push(ModeBoundary {
                 name: m.binding.clone(),
-                low_mode: m.low_mode,
+                low_mode: effective_low_mode,
                 high_mode: m.high_mode,
                 lexical_discharge_proved,
             });
@@ -9427,6 +11248,8 @@ struct ExprInfo {
     universe: Universe,
     mode: Mode,
     cap_effect: Option<String>,
+    contains_cap: Option<String>,
+    tuple_elem_modes: Option<Vec<Mode>>,
     is_secret: bool,
 }
 
@@ -9437,6 +11260,8 @@ impl ExprInfo {
             universe: Universe::Exec,
             mode: Mode::global_shared(),
             cap_effect: None,
+            contains_cap: None,
+            tuple_elem_modes: None,
             is_secret: false,
         }
     }
@@ -9447,6 +11272,8 @@ impl ExprInfo {
             universe: Universe::Exec,
             mode: Mode::global_shared(),
             cap_effect: None,
+            contains_cap: None,
+            tuple_elem_modes: None,
             is_secret: false,
         }
     }
@@ -9962,6 +11789,15 @@ fn collect_free_vars_block(
     if let Some(tail) = &block.tail_expr {
         collect_free_vars(tail, &mut inner_bound, out);
     }
+}
+
+/// Identity of one arithmetic expression node for [`CheckReport::proven_no_overflow`]: source
+/// position plus rendered text. Nested operations that share a start position (`a + b + c`)
+/// render differently, and a node rewritten after checking (e.g. comptime folding) no longer
+/// matches, which safely falls back to the trapping form.
+pub fn no_overflow_key(expr: &Expr) -> String {
+    let sp = expr.span();
+    format!("{}:{}:{expr}", sp.line, sp.col)
 }
 
 #[cfg(test)]

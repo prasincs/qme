@@ -25,7 +25,7 @@ fn eval_a(i: { v: Nat | v < 1000000000 }, j: { v: Nat | v < 1000000000 }) -> Flo
 }
 
 // Computes `out = A * u` in-place using a `unique` destination array.
-fn eval_a_times_u(n: { v: Nat | v < 1000000000 }, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+fn eval_a_times_u(n: { v: Nat | v < 1000000000 }, u: local Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
   let mut dst: unique Array<Float, n> = out;
   for i in 0..n {
     let mut sum: Float = 0.0;
@@ -38,7 +38,7 @@ fn eval_a_times_u(n: { v: Nat | v < 1000000000 }, u: Array<Float, n>, out: uniqu
 }
 
 // Computes `out = A^T * u` in-place using a `unique` destination array.
-fn eval_at_times_u(n: { v: Nat | v < 1000000000 }, u: Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
+fn eval_at_times_u(n: { v: Nat | v < 1000000000 }, u: local Array<Float, n>, out: unique Array<Float, n>) -> unique Array<Float, n> {
   let mut dst: unique Array<Float, n> = out;
   for i in 0..n {
     let mut sum: Float = 0.0;

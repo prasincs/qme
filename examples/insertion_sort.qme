@@ -40,7 +40,7 @@ fn insertion_sort(arr: unique Array<Int, n>, n: Nat) -> unique Array<Int, n> {
   return buf;
 }
 
-fn check_sorted(arr: unique Array<Int, n>, n: Nat) -> Bool {
+fn check_sorted(arr: local Array<Int, n>, n: Nat) -> Bool {
   let mut ok: Bool = true;
   for i in 0..n {
     if i + 1 < n && arr[i] > arr[i + 1] {

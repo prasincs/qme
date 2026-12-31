@@ -41,6 +41,137 @@ pub struct CompileOptions {
     pub entry: Option<String>,
     pub no_std: bool,
     pub target_wasm32: bool,
+    /// Integer overflow behaviour of compiled code (`--overflow trap|wrap`, default `trap`).
+    pub overflow: qme_core::codegen_rust::OverflowMode,
+    /// Allow compiling `extern fn` declarations to recording test doubles (`--mock-externs`).
+    pub mock_externs: bool,
+    /// `wasm32` host interface: functions to export under their own names (`--export a,b`).
+    /// When non-empty, `extern fn` declarations become validated host imports.
+    pub exports: Vec<String>,
+}
+
+/// Assembles the complete crate source of a host-driven `wasm32` module: the checked,
+/// Grade-0-erased user module (under `#[forbid(unsafe_code)]`, with `extern fn` lowered to
+/// host imports) plus the validated boundary glue for `opts.exports`.
+pub fn wasm_host_crate_source(source: &str, opts: &CompileOptions) -> Result<String, String> {
+    use qme_core::codegen_rust::ExternLinkage;
+    use qme_core::runtime_tcb::wasm_host::{HostGlueOptions, emit_host_glue};
+
+    let codegen_opts = RustCodegenOptions {
+        int_width: opts.int_width,
+        fold_comptime: true,
+        emit_forbid_unsafe: true,
+        overflow: opts.overflow,
+        extern_linkage: ExternLinkage::HostImport,
+    };
+    let emitted = if opts.no_std {
+        emit_rust_no_std_from_source(source, &codegen_opts)?
+    } else {
+        emit_rust_from_source(source, &codegen_opts)?
+    };
+    let program =
+        parse_program(source).map_err(|e| format!("parse error at {}: {}", e.span, e.message))?;
+    let glue = emit_host_glue(
+        &program,
+        &HostGlueOptions {
+            int_width: opts.int_width,
+            exports: opts.exports.clone(),
+            user_module: "__qme_mod".to_string(),
+            import_module: "env".to_string(),
+        },
+    )?;
+    if opts.no_std {
+        return Ok(emit_wasm_no_std_crate(&[("__qme_mod", emitted.rust_source.as_str())], &glue));
+    }
+    let mut s = String::from(
+        "#![allow(dead_code, unused_variables, unused_parens, unused_mut, unreachable_code, non_camel_case_types, clippy::all)]\n#[forbid(unsafe_code)]\npub mod __qme_mod {\n",
+    );
+    for line in emitted.rust_source.lines() {
+        let t = line.trim();
+        if t == "#![forbid(unsafe_code)]" || t.starts_with("#![allow(") {
+            continue;
+        }
+        s.push_str("    ");
+        s.push_str(line);
+        s.push('\n');
+    }
+    s.push_str("}\n\n");
+    s.push_str(&glue);
+    Ok(s)
+}
+
+/// Compiles a complete crate source to a size-optimized `wasm32-unknown-unknown` cdylib.
+fn compile_wasm_cdylib(crate_src: &str, bin_out: &Path, stem: &str) -> Result<(), String> {
+    ensure_parent_dir(bin_out)?;
+    let seq = COMPILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_rs = std::env::temp_dir().join(format!("qme_wasm_compile_{stem}_{pid}_{seq}.rs"));
+    fs::write(&tmp_rs, crate_src)
+        .map_err(|e| format!("failed to write temp Wasm Rust `{}`: {e}", tmp_rs.display()))?;
+    let output = Command::new("rustc")
+        .args([
+            "--target=wasm32-unknown-unknown",
+            "--crate-type=cdylib",
+            "-C",
+            "opt-level=z",
+            "-C",
+            "lto=fat",
+            "-C",
+            "panic=abort",
+            "-C",
+            "strip=symbols",
+            "--edition=2024",
+        ])
+        .arg("-o")
+        .arg(bin_out)
+        .arg(&tmp_rs)
+        .output();
+    let _ = fs::remove_file(&tmp_rs);
+    let output = output.map_err(|e| format!("failed to spawn `rustc` for wasm32: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc wasm32 failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// `extern fn` has no real linkage yet: the Rust backend lowers it to a recording test double
+/// whose `Bool` result is guessed from the function's *name* (so `verify_signature` answers
+/// `true`). Compiling that into a user-facing binary must be an explicit choice.
+pub fn reject_unlinked_externs(source: &str, mock_externs: bool) -> Result<(), String> {
+    match qme_core::lang::parse_program(source) {
+        Ok(program) => reject_unlinked_externs_in(&program, mock_externs),
+        Err(_) => Ok(()), // parse errors are reported by the normal check path
+    }
+}
+
+/// [`reject_unlinked_externs`] for an already-parsed program.
+pub fn reject_unlinked_externs_in(
+    program: &qme_core::lang::ast::Program,
+    mock_externs: bool,
+) -> Result<(), String> {
+    if mock_externs {
+        return Ok(());
+    }
+    let names: Vec<&str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            qme_core::lang::ast::Item::ExternFn(ef) => Some(ef.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "E-Extern-Unlinked: `extern fn` {} has no host implementation; the compiled backend would substitute a test double that returns a default value (`Bool` results default to `true` unless the name contains `fail`/`err`/`cancel`/`abort`). Pass `--mock-externs` to compile with test doubles anyway",
+        names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+    ))
 }
 
 impl Default for CompileOptions {
@@ -52,6 +183,9 @@ impl Default for CompileOptions {
             entry: None,
             no_std: false,
             target_wasm32: false,
+            overflow: qme_core::codegen_rust::OverflowMode::Trap,
+            mock_externs: false,
+            exports: Vec::new(),
         }
     }
 }
@@ -171,10 +305,14 @@ fn print_debug_zoom(report: &CheckReport) {
         );
     }
     if !report.verified_edges.is_empty() || !report.verified_chains.is_empty() {
-        println!("\n--- Opt-In Explicit Verified Semantic Zoom (Prop_0) ---");
+        println!(
+            "\n--- Opt-In Explicit Semantic Zoom Contracts (Prop_0 — {}) ---",
+            qme_core::zoom::ZOOM_CONTRACT_CAVEAT
+        );
         for ve in &report.verified_edges {
             println!(
-                "  [VERIFIED {}] {} ({} <= {})",
+                "  [{} {}] {} ({} <= {})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 ve.badge(),
                 ve.edge().name,
                 ve.edge().source_layer,
@@ -183,7 +321,8 @@ fn print_debug_zoom(report: &CheckReport) {
         }
         for vc in &report.verified_chains {
             println!(
-                "  [VERIFIED CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                "  [{} CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 vc.composite_badge(),
                 vc.edges().len(),
                 vc.used_ts_lift_under_live()
@@ -405,10 +544,38 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
     let source = fs::read_to_string(path)
         .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
     let title = path.display().to_string();
+    if !opts.exports.is_empty() {
+        if !opts.target_wasm32 {
+            return Err("`--export` requires `--target wasm32`".to_string());
+        }
+        if opts.mock_externs {
+            return Err(
+                "`--mock-externs` cannot be combined with `--export`: host builds link `extern fn` to real imports".to_string(),
+            );
+        }
+        let Some(bin_out) = &opts.out_bin else {
+            return Err("`--export` requires an output path (`-o <out.wasm>`)".to_string());
+        };
+        println!("=== Core-QME Compile: {title} ===");
+        let crate_src = wasm_host_crate_source(&source, opts)?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("qme_wasm");
+        compile_wasm_cdylib(&crate_src, bin_out, stem)?;
+        let wasm_len = fs::metadata(bin_out).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "[WASM] Compiled {} host-interface `wasm32-unknown-unknown` cdylib to {} ({wasm_len} bytes, exports={})",
+            if opts.no_std { "#![no_std]" } else { "std" },
+            bin_out.display(),
+            opts.exports.join(",")
+        );
+        return Ok(true);
+    }
+    reject_unlinked_externs(&source, opts.mock_externs)?;
     let codegen_opts = RustCodegenOptions {
         int_width: opts.int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: opts.overflow,
+        extern_linkage: Default::default(),
     };
     let width_label = match opts.int_width {
         IntWidth::I64 => "i64",
@@ -515,41 +682,8 @@ pub fn run_compile_file(path: &Path, opts: &CompileOptions) -> Result<bool, Stri
                 s
             };
 
-            ensure_parent_dir(bin_out)?;
-            let seq = COMPILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("qme_wasm");
-            let tmp_rs = std::env::temp_dir().join(format!("qme_wasm_compile_{stem}_{pid}_{seq}.rs"));
-            fs::write(&tmp_rs, &crate_src)
-                .map_err(|e| format!("failed to write temp Wasm Rust `{}`: {e}", tmp_rs.display()))?;
-            let output = Command::new("rustc")
-                .args([
-                    "--target=wasm32-unknown-unknown",
-                    "--crate-type=cdylib",
-                    "-C",
-                    "opt-level=z",
-                    "-C",
-                    "lto=fat",
-                    "-C",
-                    "panic=abort",
-                    "-C",
-                    "strip=symbols",
-                    "--edition=2024",
-                ])
-                .arg("-o")
-                .arg(bin_out)
-                .arg(&tmp_rs)
-                .output();
-            let _ = fs::remove_file(&tmp_rs);
-            let output = output.map_err(|e| format!("failed to spawn `rustc` for wasm32: {e}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "rustc wasm32 failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ));
-            }
+            compile_wasm_cdylib(&crate_src, bin_out, stem)?;
             let wasm_len = fs::metadata(bin_out).map(|m| m.len()).unwrap_or(0);
             println!(
                 "[WASM] Compiled {} `wasm32-unknown-unknown` cdylib to {} ({wasm_len} bytes, export=qme_entry -> {}())",

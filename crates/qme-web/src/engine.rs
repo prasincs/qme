@@ -204,6 +204,8 @@ pub fn emit_rust_erased(source: &str, int_width: IntWidth) -> Result<EmitRustOut
         int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: qme_core::codegen_rust::OverflowMode::Trap,
+        extern_linkage: Default::default(),
     };
     let emitted = emit_rust_from_source(source, &opts)?;
     Ok(EmitRustOutcome {

@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 use qme_core::codegen_rust::{
-    IntWidth, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
+    IntWidth, OverflowMode, RustCodegenOptions, emit_rust_binary_source, emit_rust_from_source,
 };
 use qme_core::lang::{
     CheckReport, Item, Program, TypeKind, build_fn_tables, check_program, check_source,
@@ -71,9 +71,9 @@ fn print_help(bin_name: &str) {
     println!("Usage:");
     println!("  {bin_name} check <file.qme> [--erase] [--eval] [--zoom] [--viz-html <out.html>]");
     println!("                                      Parse & type/mode/QTT/SMT check with caret diagnostics");
-    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128]");
+    println!("  {bin_name} run <file.qme> [--backend eval|cranelift|rust] [--opt-level none|speed|speed_and_size] [--entry <fn>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Compile or evaluate and execute a `.qme` entrypoint");
-    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128]");
+    println!("  {bin_name} build <file.qme> [--backend cranelift|rust] [--target native|wasm32] [--no-std] [--export <fn,fn,...>] [--opt-level none|speed|speed_and_size] [--entry <fn>] [-o|--out <bin>] [--emit-rust <out.rs>] [--emit-obj <out.o>] [--int-width i64|i128] [--overflow trap|wrap] [--mock-externs]");
     println!("                                      Build a Grade-0-erased native ELF or wasm32 binary (alias for `compile`)");
     println!("  {bin_name} test [<dir>]             Run `.qme` examples & adversarial soundness suite (alias for `suite`)");
     println!("  {bin_name} viz <file.qme> [-o|--out <out.html>]");
@@ -139,10 +139,14 @@ fn print_debug_zoom(report: &CheckReport) {
         );
     }
     if !report.verified_edges.is_empty() || !report.verified_chains.is_empty() {
-        println!("\n--- Opt-In Explicit Verified Semantic Zoom (Prop_0) ---");
+        println!(
+            "\n--- Opt-In Explicit Semantic Zoom Contracts (Prop_0 — {}) ---",
+            qme_core::zoom::ZOOM_CONTRACT_CAVEAT
+        );
         for ve in &report.verified_edges {
             println!(
-                "  [VERIFIED {}] {} ({} <= {})",
+                "  [{} {}] {} ({} <= {})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 ve.badge(),
                 ve.edge().name,
                 ve.edge().source_layer,
@@ -151,7 +155,8 @@ fn print_debug_zoom(report: &CheckReport) {
         }
         for vc in &report.verified_chains {
             println!(
-                "  [VERIFIED CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                "  [{} CHAIN {}] {} edge(s) (ts_lifts_under_live={})",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 vc.composite_badge(),
                 vc.edges().len(),
                 vc.used_ts_lift_under_live()
@@ -334,6 +339,7 @@ fn run_compile_cranelift_cli(
     opt_level: String,
     emit_obj: Option<PathBuf>,
     out_bin: Option<PathBuf>,
+    safety: CompileSafetyFlags,
 ) -> Result<bool, String> {
     let _ = validate_opt_level(&opt_level)?;
     let source = fs::read_to_string(file_path)
@@ -363,6 +369,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: false,
             opt_level: opt_level.clone(),
+            overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -391,6 +398,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: true,
             opt_level: opt_level.clone(),
+            overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let art = compile_to_native_binary(&source, &opts, bin_path)?;
@@ -418,6 +426,7 @@ fn run_compile_cranelift_cli(
             entry,
             emit_main: false,
             opt_level: opt_level.clone(),
+            overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
         let obj = compile_to_object(&source, &opts)?;
@@ -473,7 +482,9 @@ fn compile_rust_binary_quiet(
     entry: Option<&str>,
     int_width: IntWidth,
     bin_out: &Path,
+    safety: CompileSafetyFlags,
 ) -> Result<(), String> {
+    qme_harness::playground::reject_unlinked_externs_in(program, safety.mock_externs)?;
     let entry_fn = select_entry_fn(program, entry)?;
     let has_qme_main = program
         .items
@@ -484,6 +495,8 @@ fn compile_rust_binary_quiet(
         int_width,
         fold_comptime: true,
         emit_forbid_unsafe: true,
+        overflow: safety.overflow(),
+        extern_linkage: Default::default(),
     };
 
     let bin_emitted = if !has_qme_main {
@@ -542,6 +555,7 @@ fn run_qme_file_cli(
     entry: Option<String>,
     int_width: IntWidth,
     opt_level: String,
+    safety: CompileSafetyFlags,
 ) -> Result<ExitCode, String> {
     let source = fs::read_to_string(file_path)
         .map_err(|e| format!("failed to read `{}`: {e}", file_path.display()))?;
@@ -583,7 +597,8 @@ fn run_qme_file_cli(
             let opts = CraneliftOptions {
                 entry,
                 opt_level,
-                ..CraneliftOptions::default()
+                overflow_trap: safety.overflow() == OverflowMode::Trap,
+            ..CraneliftOptions::default()
             };
             let res = compile_and_run_cranelift_with_opts(&source, &opts, &[])?;
             if !res.stdout.is_empty() {
@@ -609,6 +624,7 @@ fn run_qme_file_cli(
                 entry.as_deref(),
                 int_width,
                 &tmp_bin,
+                safety,
             )?;
             let out = Command::new(&tmp_bin).output();
             let _ = fs::remove_file(&tmp_bin);
@@ -626,6 +642,47 @@ fn run_qme_file_cli(
             }
         }
         _ => unreachable!(),
+    }
+}
+
+/// Safety-relevant flags of the compiling subcommands (`run`, `build`, `compile`).
+#[derive(Debug, Clone, Copy, Default)]
+struct CompileSafetyFlags {
+    overflow: Option<OverflowMode>,
+    mock_externs: bool,
+}
+
+impl CompileSafetyFlags {
+    /// Consumes `--overflow trap|wrap` or `--mock-externs` at `args[i]`, returning how many
+    /// arguments were taken (`0` if `args[i]` is neither). Repeating `--overflow` is an error.
+    fn take(&mut self, bin_name: &str, args: &[String], i: usize) -> Result<usize, String> {
+        match args[i].as_str() {
+            "--mock-externs" => {
+                self.mock_externs = true;
+                Ok(1)
+            }
+            "--overflow" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "`--overflow` requires `trap` or `wrap`".to_string())?;
+                let mode = OverflowMode::parse(value)?;
+                if self.overflow.is_some() {
+                    return Err("`--overflow` given more than once".to_string());
+                }
+                if mode == OverflowMode::Wrap {
+                    eprintln!(
+                        "{bin_name} warning: `--overflow wrap` disables integer overflow traps; SMT-discharged `proof`/refinement facts are NOT guaranteed to hold in this binary (ADR-030)"
+                    );
+                }
+                self.overflow = Some(mode);
+                Ok(2)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    fn overflow(self) -> OverflowMode {
+        self.overflow.unwrap_or_default()
     }
 }
 
@@ -758,8 +815,20 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             let mut opt_level = "speed".to_string();
             let mut emit_obj: Option<PathBuf> = None;
             let mut opts = CompileOptions::default();
+            let mut safety = CompileSafetyFlags::default();
             let mut i = 1usize;
             while i < args.len() {
+                match safety.take(bin_name, &args, i) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        i += n;
+                        continue;
+                    }
+                    Err(err) => {
+                        eprintln!("{bin_name} error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 match args[i].as_str() {
                     "--backend" => {
                         let Some(b) = args.get(i + 1) else {
@@ -850,6 +919,17 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         opts.no_std = true;
                         i += 1;
                     }
+                    "--export" => {
+                        let Some(list) = args.get(i + 1) else {
+                            eprintln!(
+                                "{bin_name} error: `--export` requires a comma-separated list of function names"
+                            );
+                            return ExitCode::FAILURE;
+                        };
+                        opts.exports
+                            .extend(list.split(',').filter(|n| !n.is_empty()).map(str::to_string));
+                        i += 2;
+                    }
                     "--target" => {
                         let Some(target) = args.get(i + 1) else {
                             eprintln!("{bin_name} error: `--target` requires `native` or `wasm32`");
@@ -900,6 +980,7 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                     opt_level,
                     emit_obj,
                     opts.out_bin,
+                    safety,
                 ) {
                     Ok(true) => ExitCode::SUCCESS,
                     Ok(false) => ExitCode::FAILURE,
@@ -941,6 +1022,8 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
+                opts.overflow = safety.overflow();
+                opts.mock_externs = safety.mock_externs;
                 match run_compile_file(&file_path, &opts) {
                     Ok(true) => ExitCode::SUCCESS,
                     Ok(false) => ExitCode::FAILURE,
@@ -957,8 +1040,20 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             let mut opt_level = "speed".to_string();
             let mut entry: Option<String> = None;
             let mut int_width = IntWidth::I64;
+            let mut safety = CompileSafetyFlags::default();
             let mut i = 1usize;
             while i < args.len() {
+                match safety.take(bin_name, &args, i) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        i += n;
+                        continue;
+                    }
+                    Err(err) => {
+                        eprintln!("{bin_name} error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
                 match args[i].as_str() {
                     "--backend" => {
                         let Some(b) = args.get(i + 1) else {
@@ -1029,7 +1124,7 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 eprintln!("{bin_name} error: `run` requires a `.qme` file path");
                 return ExitCode::FAILURE;
             };
-            match run_qme_file_cli(&file_path, &backend, entry, int_width, opt_level) {
+            match run_qme_file_cli(&file_path, &backend, entry, int_width, opt_level, safety) {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("{bin_name} run error: {err}");

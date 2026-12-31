@@ -35,10 +35,10 @@ comptime fn null_node() -> Int { return -1; }
 comptime fn hdr_size() -> Nat { return 3; }
 comptime fn node_stride() -> Nat { return 4; }
 
-fn node_key(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx]; }
-fn node_left(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 1]; }
-fn node_right(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 2]; }
-fn node_parent(a: unique Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 3]; }
+fn node_key(a: local Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx]; }
+fn node_left(a: local Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 1]; }
+fn node_right(a: local Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 2]; }
+fn node_parent(a: local Array<Int, m>, idx: Int) -> Int { return a[3 + 4 * idx + 3]; }
 
 fn set_left(a: unique Array<Int, m>, idx: Int, child: Int) -> unique Array<Int, m> {
   return a.set_inplace(3 + 4 * idx + 1, child);
@@ -299,7 +299,7 @@ fn splay_delete(a: unique Array<Int, m>, key: Int) -> unique Array<Int, m> {
 }
 
 // Iterative in-order traversal using an explicit stack array (returns `[count, k_0, k_1, ...]`).
-fn splay_inorder(a: unique Array<Int, m>) -> unique Array<Int, r> {
+fn splay_inorder(a: local Array<Int, m>) -> unique Array<Int, r> {
   let cap: Int = a[2];
   let mut stack: unique Array<Int, cap> = Array::fill(cap + 1, -1);
   let mut sp: Int = 0;

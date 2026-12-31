@@ -455,3 +455,94 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Every `pub fn` wrapper preserves the exact original Rust ABI; disabling any pass in `RustEmitter::new` reverts cleanly to owned `Vec<T>` emission with zero AST, checker, or frozen-spec changes.
 
+---
+
+## ADR-030: Integer Overflow Traps by Default, With Kernel-Proven Trap Elision
+- **Decision ID & Status:** `ADR-030` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `qme-smt` discharges `proof { assert ...; }`, refinement, and bounds obligations over mathematical integers, and `eval.rs` aborts on overflow, but both compiled backends emitted wrapping machine arithmetic. A kernel-discharged fact could therefore be false in a compiled binary (`examples/adversarial/40_smt_fact_vs_overflow.qme`: `let y = x + 1; proof { assert y > x; }` returned `y <= x` at `x = i64::MAX`), and `fe25519_mul.qme` silently computed garbage at the default 64-bit width. Resolution:
+  1. **Trap by default.** `Exec` integer `+`/`-`/`*`/unary `-` abort with `qme runtime error: integer overflow` in the Rust backend (a checked-arithmetic prelude in the emitted source, independent of `rustc` flags) and the Cranelift backend (`*_overflow` + exit `101`). A compiled program either agrees with the solver or stops.
+  2. **Proofs buy the speed back.** For each such operation the checker asks `qme-smt` to kernel-verify `-2^62 <= result <= 2^62` from the facts valid at that point (`CheckReport::proven_no_overflow`); backends drop the trap for exactly those nodes. No proofs are recorded for code evaluated later or repeatedly relative to the facts in scope (closure, `lazy`, `thunk`, handler-clause, and `defer` cleanup bodies; `while` guards).
+  3. **No gate runs unchecked.** Gate 3, the Wasm benchmarks, and the browser showcase all build in the trapping profile. `sieve_of_eratosthenes.qme` earns its ratio with an `n <= 2^30` refinement and a `p < n` guard that make the hot-loop add provable. `--overflow wrap` remains as an explicit, warned opt-out that no gate or test baseline uses.
+  - Measured cost without a proof: `1.24x` (Rust itself with `-C overflow-checks=on`) to `1.29x` on the sieve; with the proof: parity with wrapping Rust.
+  - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
+- **Assumptions / Backtrack Triggers:**
+  1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller that violates one can still drive a proven-in-range operation out of range. Wasm exports built with `--export` validate them at the boundary (`ADR-032`); a native test harness calling emitted Rust directly, and the legacy single `qme_entry` export, do not.
+  2. Not yet covered: `<<` shifting bits out, narrowing `as` coercions between fixed-width types, and streams' synthesized accumulators (always trapping, never elided).
+  3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
+- **Backtrack / Migration Path:**
+  - Elision is an optimization layered on trapping: clearing `proven_no_overflow` restores check-everything behaviour without touching soundness. `OverflowMode` and `--overflow` are additive.
+
+---
+
+## ADR-031: Labels Claim Only What Was Checked (`CONTRACT-CHECKED` Zoom, Recursion-Aware `AUTO` Badge, No Silent `extern fn` Mocks)
+- **Decision ID & Status:** `ADR-031` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Three surfaces overstated what the toolchain had established:
+  1. **`zoom` edges printed `[VERIFIED TS]`** for any structurally valid contract. `examples/adversarial/41_zoom_contract_is_not_a_refinement_proof.qme` (`not_sort` is `n + 1`, with `invariant n == n`) passed and was labelled verified. The checker validates layer resolution, `Prop_0` purity and scoping of `invariant`/`witness`, badge composition, `once` discharge, and context-local handlers; it does not prove refinement, and `proofs/SemanticZoom/` is hand-written rather than derived from `.qme` source. CLI and HTML now print `CONTRACT-CHECKED <badge>` with the caveat "structure checked; refinement proof is not machine-linked to this source" (`qme_core::zoom::ZOOM_CONTRACT_STATUS`). This narrows `ADR-012`'s "upgraded to `VERIFIED`" wording to edges that are actually tied to a kernel-checked theorem, which no tool does yet.
+  2. **`AUTO [TS]` ignored recursion.** `fn spin(n) { spin(n) }` has no loop and was badged terminating. `AUTO [TI — WARNING: unbounded loop or recursion (here or in a callee), unproven]` now applies to every function on a call cycle (self or mutual) and, propagated across the call graph to a fixed point, to every function that calls a `TI` function. A `proof { decreases ...; }` clause does **not** lift a recursive `TI`: the checker does not yet verify recursive descent, so `fn spin(n: Nat) { proof { decreases n; } spin(n) }` would otherwise earn `TS`. (`decreases` on `while`/`loop` is likewise syntactic, and still accepted there as before.)
+  3. **`extern fn` compiled to a name-guessing stub.** The Rust backend lowers `extern fn` to a recording test double whose `Bool` result defaults to `true` unless the name contains `fail`/`err`/`cancel`/`abort`, so `extern fn verify_signature(..) -> Bool` answered `true` in a compiled binary while `eval` rejected the program. `qme run`/`qme build` now fail with `E-Extern-Unlinked` unless `--mock-externs` is passed. `--mock-externs` and `--overflow` are parsed by the `run`/`build`/`compile` subcommands only; other subcommands reject them, and repeating `--overflow` is an error. Library callers (`emit_rust_binary_source`, used by oracle tests and Gate 3 with explicit `__qme_extern_*` controls) are unchanged.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to restore a `VERIFIED` label: a `zoom` edge names a Lean theorem in `proofs/` whose statement is generated from, or checked against, the `.qme` layers and Gate 2 accepts it.
+  2. All recursion is flagged `TI`, including structural recursion over ADTs and recursion with a `decreases` clause. Trigger to restore `TS`: the checker SMT-verifies the measure decreases at every recursive call (or a structural-descent check lands).
+  3. `--mock-externs` goes away for a target once `extern fn` has real linkage there (Wasm host imports first).
+- **Backtrack / Migration Path:**
+  - All three are presentation or CLI-policy changes outside frozen `specs/`; the `CheckReport` fields `verified_edges`/`verified_chains` keep their names for API stability.
+
+---
+
+## ADR-032: Wasm Host Interface — Named Exports, Real `extern fn` Imports, and a Validated Scalar Boundary
+- **Decision ID & Status:** `ADR-032` — **Accepted (Reversible; first increment)**
+- **Context & Tradeoff:** A compiled `.qme` Wasm module exposed one scalar `qme_entry()` and was instantiated with zero imports, and `extern fn` lowered to a test double (`ADR-031`), so no interactive browser program could be written. `qme build --target wasm32 --export a,b -o out.wasm` now produces a host-driven module:
+  1. **Named exports.** Each listed function is exported under its own name. It must be non-generic, non-`comptime`, effect-free, and take and return only scalars.
+  2. **Real imports.** With `--export`, every `extern fn` becomes a Wasm import from module `env` (`RustCodegenOptions::extern_linkage = HostImport`); the user module forwards to a generated `__qme_host` shim. `--mock-externs` is rejected in this mode.
+  3. **Validated boundary.** The checker assumes declared types hold; a host is unchecked. Generated glue (`qme_core::runtime_tcb::wasm_host`) therefore validates every untrusted value before `.qme` code sees it — export parameters and import results — and traps (`unreachable`) on violation: `Nat` and unsigned types must fit their range, `Bool` must be `0` or `1`, and each `{ x: T | pred }` refinement is evaluated in checked `i128` arithmetic. This closes `ADR-030` assumption 1 for Wasm exports.
+  4. **ABI.** Integers cross as `i64`, `Bool` as `i32`, `Float` as `f64`. A result that does not fit `i64` (`Int` at `i128` width, large `U64`) traps instead of truncating.
+  5. **TCB.** The emitted user module stays under `#[forbid(unsafe_code)]`. The glue's only `unsafe` tokens are one `unsafe extern "C"` block (items declared `safe fn`, since scalar-only imports cannot break memory safety) and the `#[unsafe(export_name)]` attributes.
+  - Signatures the glue cannot validate fail the build: non-scalar types, refinements on non-integers, refinements mentioning other parameters or using operators beyond `+ - *`, comparisons and boolean connectives, grade-0 parameters, and `secret` results (which must be `declassify_ct`-ed explicitly).
+  - Validated by `examples/wasm_host_life.qme`, executed under `wasmi` against an independent reference, a hostile caller, and a host that lies about an import's result (`crates/qme-harness/tests/wasm_host_interface.rs`), on both `std` and `#![no_std]` profiles.
+  - Alternatives rejected: a linear-memory buffer ABI first (needs `unsafe` pointer glue and a layout contract before anything is usable); trusting the host's values (silently voids refinement-derived facts).
+- **Assumptions / Backtrack Triggers:**
+  1. State lives in the host for now (the example keeps its grid there and reads it through imports). Module-held state across calls, and passing arrays or structs, are the next increments.
+  2. `secret` values passed as arguments to an import leave the module unaudited; `extern fn` parameters are not yet checked for secrecy.
+  3. `i64` parameters require `BigInt` on the JavaScript side. Trigger to add an `i32`/`f64` convenience ABI: the browser demos find that awkward.
+  4. `wasmi` (pure Rust) is a dev-dependency of `qme-harness` only, built with `portable-dispatch` because its tail-call dispatch overflows the stack in unoptimised builds.
+- **Backtrack / Migration Path:**
+  - Strictly additive: without `--export`, `qme_entry` builds and `ExternLinkage::TestDouble` behave as before.
+
+---
+
+## ADR-033: Layout-Robust Gate 3 Sieve Measurement (Best-of-Layouts on Both Sides)
+- **Decision ID & Status:** `ADR-033` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Gate 3's `runtime_vs_rust_ratio` compares one QME binary against one hand-written Rust binary on a ~13 ms sieve loop. On some x86-64 CPUs that loop is bimodal with code alignment: instruction-for-instruction identical hot loops measured `13.3 ms` or `20–21 ms`, and which binary was slow flipped with unrelated edits to either side (changing only the harness's counting loop flipped the Rust baseline from slow to fast and QME from fast to slow). Observed single-layout ratios for the same emitted sieve: `0.598x` and `1.008x` in CI, `1.34x` in a CI benchmark, `1.52x` and `0.65x` locally. The frozen `1.05x` threshold was therefore being decided by layout luck, in either direction. No single alignment flag fixed every binary (`-x86-branches-within-32B-boundaries` and `-align-loops=64` each repaired some), and the root micro-architectural cause was not pinned down without hardware counters.
+  - **Resolution:** `gate3.rs` builds and times **both** sides under three layouts (default, `-align-loops=64`, `-x86-branches-within-32B-boundaries`) and represents each side by its fastest variant's median. The frozen threshold in `benchmarks/frozen/benchmark_targets.toml` is unchanged. Measured after the change: `0.994x–1.003x` across runs on the CPU that produced `1.52x`.
+  - Alternative rejected: applying one flag to both sides (still bimodal for some binaries); leaving it (random red or green).
+- **Assumptions / Backtrack Triggers:**
+  1. Taking each side's best layout measures code quality, not alignment; it cannot hide a real codegen regression, which slows every layout.
+  2. `native_codegen_bench` still measures a single layout and can show the same artifact in its informational `vs unchecked` column.
+  3. Trigger to revisit: hardware counters identify the cause, or a workload less sensitive to alignment replaces the sieve.
+- **Backtrack / Migration Path:**
+  - Reducing `SIEVE_LAYOUT_VARIANTS` to the default layout restores the previous single-layout measurement.
+
+---
+
+## ADR-034: Flow-Sensitive OxCaml Uniqueness, Borrowing, 3-Axis Submoding, Mode Crossing, & Cited Literature Soundness Closure
+- **Decision ID & Status:** `ADR-034` — **Accepted (Implemented in `checker.rs`, 82/82 `.qme` Suite + 10/10 Dedicated OxCaml/Literature Integration Tests; Follow-Up `checker/` Modularization Queued Post-PR #14)**
+- **Context & Tradeoff:** Auditing `crates/qme-core/src/lang/checker.rs` against the OxCaml Uniqueness & Modes Reference (`https://oxcaml.org/documentation/uniqueness/reference/`, `https://oxcaml.org/documentation/modes/reference/`, Lorenzen et al. ICFP 2024, Peters et al. 2026) and QME's other cited literature pillars revealed that `unique` had only been enforced for same-call aliasing and `set_inplace` receivers, leaving sequential double-unique moves, post-aliasing mutation, field-level projection trees, 3-axis submoding, `Cap<E>` escape, `LinearOneShot` handler clause purity, `Expr::Thunk` parity, and `zoom` `once` anti-laundering unenforced. To avoid file-split merge conflicts with open PR `#14` (`claude/optimistic-gates-nxkvuh`), all fixes land directly in `checker.rs` first, with a planned follow-up PR splitting `checker.rs` into domain submodules (`checker/{oxcaml_modes,effects_cfl,fire_triangle,smt_refinements,zoom,types,...}.rs`) once PR `#14` merges:
+  1. **OxCaml Uniqueness + Borrowing + Mode Crossing (`UniquenessState`, `check_submode`, `apply_path_uniqueness_use`):**
+     - Tracks per-binding and per-field projection trees (`FreshUnique`, `Aliased(Span)`, `Consumed(Span)`, `PartialFields(BTreeMap<String, UniquenessState>)`) with OxCaml's dual MAY-consume/MAY-alias branch join across `if`/`else` and `match`, syntactic alias tracking for immutable `unique` renames (`let x = r`), independent element modes when matching tuple literals `match (u, a)`, loop outer-unique consumption rejection without reassignment, and `once`-closure consumption of captured `unique` bindings.
+     - Implements **OxCaml Borrowing**: passing a `unique` binding to a `local` (`aliased, many, local`) parameter borrows read-only access without escaping, allowing multiple simultaneous `local` borrows (`fe25519_mul(radix, a, a)`) and restoring `FreshUnique` to the caller upon return, while passing to a `global` `aliased` parameter permanently downgrades the binding to `Aliased` (two-phase initialization).
+     - Enforces full 3-axis `T-SubMode` (`unique <= aliased`, `many <= once`, `global <= local`) across `let`, `assign`, `field_assign`, `index_assign`, `call`, `return`, and `enum` constructors, plus immediate scalar & C-like unit-enum mode crossing (nominal structs and heap containers never cross).
+     - Updated 18 existing `.qme` examples whose read-only helper parameters were previously mis-annotated `unique` to honest OxCaml `local` borrows (and explicit `Array::clone` only where an in-place mutator is intentionally invoked inside a comparison loop).
+  2. **Effekt (OOPSLA 2020) & Blaze (POPL 2026) Second-Class `Cap<E>` Capability Secrecy (`E-Cap-Escape`):**
+     - `Cap<E>` parameters and `provide`-bound capabilities are intrinsically `Locality::Local` and cannot escape into `global` returns, assignments, enums, structs, tuples, closures, `lazy`, or `thunk` values while remaining freely passable downward to helpers and `local` closures.
+  3. **`F°_eff` Control-Flow Linearity (POPL 2024; Tang et al. Met) Handler-Clause Purity (`E-CFL-Violation`):**
+     - `LinearOneShot` handler clauses are statically prevented from invoking unhandled `AbortiveOneShot` or `Multishot` effects that could abort or duplicate their exact-once resumption.
+  4. **CBPV Fire Triangle (Levy 1999; Pédrot & Tabareau POPL 2020) `Expr::Thunk` Parity:**
+     - `Expr::Thunk` now shares full `Prop_0`/`Obs_0` Fire Triangle enforcement, `SmtFactEnv` invalidation, capture mode checks, and `Cap<E>` secrecy with `Expr::Lazy` and `Expr::Closure`.
+  5. **Verified Semantic Zoom Anti-Laundering (`E-Zoom-OnceCollapse`):**
+     - `check_zoom` cross-checks `collapse mode x: low_mode -> high_mode` against the actual declared mode/grade of `x` in `fn_meta.bindings`, blocking `unique -> pure` claims from laundering a `1 once` binding.
+- **Assumptions / Backtrack Triggers:**
+  1. Nominal `struct` types (even scalar-only ones like `struct Token { id: Int }`) intentionally do NOT cross uniqueness or locality so user-defined handles and region-borrowed records remain sound under both axes; immediate register primitives (`Unit`, `Bool`, `Int`, `Nat`, `Float`, `U8`/`U32`/`U64`/`I64`/`Usize`, `Char`) and C-like unit-variant enums cross both axes.
+  2. Once PR `#14` merges, follow up immediately with the pure refactor PR decomposing `checker.rs` into literature-aligned submodules (`checker/mod.rs` + domain modules) with zero behavioral change.
+- **Backtrack / Migration Path:**
+  - All changes are strictly additive static soundness checks in `qme-core::lang::checker`; `specs/SHA256SUMS` (`7/7 OK`), runtime/codegen ABIs, and `ADR-029` safe Rust optimizations remain unchanged.
+

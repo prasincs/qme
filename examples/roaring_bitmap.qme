@@ -71,7 +71,7 @@ fn max_int(a: Int, b: Int) -> Int {
 // 2. Membership Queries & Dynamic Representation Conversions
 // ============================================================================
 
-fn roaring_contains(c: unique Array<Int, n>, x: Int) -> Bool {
+fn roaring_contains(c: local Array<Int, n>, x: Int) -> Bool {
   if x < 0 || x >= chunk_size() {
     return false;
   }
@@ -125,7 +125,7 @@ fn roaring_contains(c: unique Array<Int, n>, x: Int) -> Bool {
 }
 
 // Convert any container into a BitmapContainer `[1, card, w0, w1, w2, w3]`.
-fn to_bitmap(c: unique Array<Int, n>) -> unique Array<Int, 6> {
+fn to_bitmap(c: local Array<Int, n>) -> unique Array<Int, 6> {
   let kind: Int = c[0];
   if kind == 1 {
     let mut out: unique Array<Int, 6> = Array::fill(6, 0);
@@ -170,7 +170,7 @@ fn to_bitmap(c: unique Array<Int, n>) -> unique Array<Int, 6> {
 }
 
 // Convert BitmapContainer -> ArrayContainer when sparse (`card <= max_array_card()`).
-fn bitmap_to_array(bm: unique Array<Int, 6>) -> unique Array<Int, n> {
+fn bitmap_to_array(bm: local Array<Int, 6>) -> unique Array<Int, n> {
   let card: Int = bm[1];
   let mut arr: unique Array<Int, n> = Array::fill(2 + card, 0);
   arr = arr.set_inplace(0, 0);
@@ -191,7 +191,7 @@ fn bitmap_to_array(bm: unique Array<Int, 6>) -> unique Array<Int, n> {
 }
 
 // Convert BitmapContainer -> RunContainer (canonical maximal non-adjacent RLE intervals).
-fn bitmap_to_runs(bm: unique Array<Int, 6>) -> unique Array<Int, n> {
+fn bitmap_to_runs(bm: local Array<Int, 6>) -> unique Array<Int, n> {
   // First pass: count maximal contiguous runs
   let mut n_runs: Nat = 0;
   let mut in_run: Bool = false;
@@ -237,7 +237,7 @@ fn bitmap_to_runs(bm: unique Array<Int, 6>) -> unique Array<Int, n> {
 //   Array cost  = 2 * card bytes (only if card <= max_array_card())
 //   Bitmap cost = bitmap_words() * 8 = 32 bytes
 //   Run cost    = 4 * n_runs bytes
-fn roaring_run_optimize(c: unique Array<Int, n>) -> unique Array<Int, m> {
+fn roaring_run_optimize(c: local Array<Int, n>) -> unique Array<Int, m> {
   let bm: unique Array<Int, 6> = to_bitmap(c);
   let card: Int = bm[1];
   let runs: unique Array<Int, r> = bitmap_to_runs(bm);
@@ -265,7 +265,7 @@ fn roaring_run_optimize(c: unique Array<Int, n>) -> unique Array<Int, m> {
 // ============================================================================
 
 // Array n Array: O(|A| + |B|) two-pointer sorted merge -> ArrayContainer.
-fn and_array_array(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Array<Int, nc> {
+fn and_array_array(a: local Array<Int, na>, b: local Array<Int, nb>) -> unique Array<Int, nc> {
   let la: Int = a[1];
   let lb: Int = b[1];
   let cap: Int = min_int(la, lb);
@@ -296,7 +296,7 @@ fn and_array_array(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique
 }
 
 // Array n Bitmap: O(|A|) bit-probe -> always sparse ArrayContainer!
-fn and_array_bitmap(arr: unique Array<Int, na>, bm: unique Array<Int, 6>) -> unique Array<Int, nc> {
+fn and_array_bitmap(arr: local Array<Int, na>, bm: local Array<Int, 6>) -> unique Array<Int, nc> {
   let la: Int = arr[1];
   let mut tmp: unique Array<Int, la> = Array::fill(la, 0);
   let mut out_len: Nat = 0;
@@ -317,7 +317,7 @@ fn and_array_bitmap(arr: unique Array<Int, na>, bm: unique Array<Int, 6>) -> uni
 }
 
 // Array n Run: O(|A| + |R|) two-pointer cursor -> ArrayContainer.
-fn and_array_run(arr: unique Array<Int, na>, run: unique Array<Int, nr>) -> unique Array<Int, nc> {
+fn and_array_run(arr: local Array<Int, na>, run: local Array<Int, nr>) -> unique Array<Int, nc> {
   let la: Int = arr[1];
   let nr_runs: Int = run[1];
   let mut tmp: unique Array<Int, la> = Array::fill(la, 0);
@@ -351,7 +351,7 @@ fn and_array_run(arr: unique Array<Int, na>, run: unique Array<Int, nr>) -> uniq
 }
 
 // Bitmap n Bitmap: SIMD/wordwise AND + dynamic demotion to ArrayContainer if sparse!
-fn and_bitmap_bitmap(a: unique Array<Int, 6>, b: unique Array<Int, 6>) -> unique Array<Int, nc> {
+fn and_bitmap_bitmap(a: local Array<Int, 6>, b: local Array<Int, 6>) -> unique Array<Int, nc> {
   let mut bm: unique Array<Int, 6> = Array::fill(6, 0);
   bm = bm.set_inplace(0, 1);
   let mut card: Int = 0;
@@ -369,7 +369,7 @@ fn and_bitmap_bitmap(a: unique Array<Int, 6>, b: unique Array<Int, 6>) -> unique
 }
 
 // Run n Run: O(|R1| + |R2|) interval overlap sweep -> RunContainer!
-fn and_run_run(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Array<Int, nc> {
+fn and_run_run(a: local Array<Int, na>, b: local Array<Int, nb>) -> unique Array<Int, nc> {
   let ra: Int = a[1];
   let rb: Int = b[1];
   let max_out: Int = ra + rb;
@@ -404,13 +404,13 @@ fn and_run_run(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Arr
 }
 
 // Run n Bitmap: wordwise mask over run intervals + dynamic demotion!
-fn and_run_bitmap(run: unique Array<Int, nr>, bm: unique Array<Int, 6>) -> unique Array<Int, nc> {
+fn and_run_bitmap(run: local Array<Int, nr>, bm: local Array<Int, 6>) -> unique Array<Int, nc> {
   let run_bm: unique Array<Int, 6> = to_bitmap(run);
   return and_bitmap_bitmap(run_bm, bm);
 }
 
 // Full 3x3 cross-container intersection dispatcher!
-fn roaring_and(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Array<Int, nc> {
+fn roaring_and(a: local Array<Int, na>, b: local Array<Int, nb>) -> unique Array<Int, nc> {
   let ka: Int = a[0];
   let kb: Int = b[0];
   obs { #probe(ka, kb); }
@@ -432,7 +432,7 @@ fn roaring_and(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Arr
 }
 
 // Full 3x3 cross-container union dispatcher with dynamic promotion (`Array -> Bitmap`)!
-fn roaring_or(a: unique Array<Int, na>, b: unique Array<Int, nb>) -> unique Array<Int, nc> {
+fn roaring_or(a: local Array<Int, na>, b: local Array<Int, nb>) -> unique Array<Int, nc> {
   let ka: Int = a[0];
   let kb: Int = b[0];
   obs { #probe(ka, kb); }

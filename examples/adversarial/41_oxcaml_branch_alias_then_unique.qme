@@ -1,0 +1,18 @@
+// expect-error: E-Mode-UniqueViolation
+// Adversarial 41 (OxCaml Uniqueness Reference): Aliasing a `unique` binding globally in
+// one `if` branch makes its post-branch state MAY-aliased, forbidding subsequent unique use.
+
+fn share_global(buf: Array<Int, 4>) -> Int {
+  return buf[0];
+}
+
+fn consume_unique(buf: unique Array<Int, 4>) -> Int {
+  return buf[0];
+}
+
+fn bad_branch_alias_then_unique(cond: Bool, buf: unique Array<Int, 4>) -> Int {
+  if cond {
+    let _ = share_global(buf);
+  }
+  return consume_unique(buf);
+}

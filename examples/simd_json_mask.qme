@@ -33,7 +33,7 @@ comptime fn is_structural_byte(b: Int) -> Bool {
 
 // Returns a bitmask where bit `i` is 1 iff `bytes[i]` is a structural JSON token OUTSIDE strings.
 // Handles arbitrarily nested backslash runs (`\"` escaped quote vs `\\"` unescaped quote!).
-fn scan_json_scalar_dfa(bytes: unique Array<Int, n>) -> Int {
+fn scan_json_scalar_dfa(bytes: local Array<Int, n>) -> Int {
   let n: Nat = bytes.len();
   let mut in_string: Bool = false;
   let mut escaped: Bool = false;
@@ -107,7 +107,7 @@ fn find_escaped_mask(bs_mask: Int, chunk_mask: Int) -> Int {
 }
 
 // Full `simdjson` Stage-1 bit-parallel structural scanner (zero branches on input bytes!).
-fn scan_json_simd_bitmask(bytes: unique Array<Int, n>) -> Int {
+fn scan_json_simd_bitmask(bytes: local Array<Int, n>) -> Int {
   let n: Nat = bytes.len();
   let chunk_mask: Int = (1 << n) - 1;
 
