@@ -289,10 +289,9 @@ fn gf256_mul_bs(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Arra
   return p;
 }
 
-// Bitsliced Constant-Time SubBytes across ALL `16 * blocks` bytes simultaneously!
-// Zero lookup tables, zero secret branches — pure Itoh-Tsujii GF(2^8) circuit + affine map!
-fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
-  // Itoh-Tsujii chain: x^254 using ONLY 4 bitsliced muls + 7 linear squarings!
+// Bitsliced GF(2^8) inversion x^254 across all lanes (0 -> 0), shared by SubBytes and InvSubBytes.
+// Itoh-Tsujii chain using ONLY 4 bitsliced muls + 7 linear squarings.
+fn gf256_inv_bs(a: unique Array<Int, 8>) -> unique Array<Int, 8> {
   let x2: unique Array<Int, 8> = gf256_sq_bs(a);
   let x3: unique Array<Int, 8> = gf256_mul_bs(x2, a);
   let x6: unique Array<Int, 8> = gf256_sq_bs(x3);
@@ -303,7 +302,13 @@ fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> 
   let x63: unique Array<Int, 8> = gf256_mul_bs(x60, x3);
   let x126: unique Array<Int, 8> = gf256_sq_bs(x63);
   let x127: unique Array<Int, 8> = gf256_mul_bs(x126, a);
-  let s: unique Array<Int, 8> = gf256_sq_bs(x127);
+  return gf256_sq_bs(x127);
+}
+
+// Bitsliced Constant-Time SubBytes across ALL `16 * blocks` bytes simultaneously!
+// Zero lookup tables, zero secret branches — pure GF(2^8) inversion circuit + affine map!
+fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
+  let s: unique Array<Int, 8> = gf256_inv_bs(a);
 
   // Bitsliced AES affine transform: out[i] = s[i] ^ s[i-1] ^ s[i-2] ^ s[i-3] ^ s[i-4] ^ c[i]
   // Constant 0x63 = 0b0110_0011 -> invert planes 0, 1, 5, 6 via `^ all_ones`
@@ -317,6 +322,21 @@ fn sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> 
   out = out.set_inplace(6, s[6] ^ s[5] ^ s[4] ^ s[3] ^ s[2] ^ all_ones);
   out = out.set_inplace(7, s[7] ^ s[6] ^ s[5] ^ s[4] ^ s[3]);
   return out;
+}
+
+// Bitsliced Constant-Time InvSubBytes: inverse affine map, then GF(2^8) inversion.
+//   t[i] = a[i-1] ^ a[i-3] ^ a[i-6] ^ d[i]   (indices mod 8, d = 0x05 -> invert planes 0 and 2)
+fn inv_sub_bytes_bs(a: unique Array<Int, 8>, all_ones: Int) -> unique Array<Int, 8> {
+  let mut t: unique Array<Int, 8> = Array::fill(8, 0);
+  t = t.set_inplace(0, a[7] ^ a[5] ^ a[2] ^ all_ones);
+  t = t.set_inplace(1, a[0] ^ a[6] ^ a[3]);
+  t = t.set_inplace(2, a[1] ^ a[7] ^ a[4] ^ all_ones);
+  t = t.set_inplace(3, a[2] ^ a[0] ^ a[5]);
+  t = t.set_inplace(4, a[3] ^ a[1] ^ a[6]);
+  t = t.set_inplace(5, a[4] ^ a[2] ^ a[7]);
+  t = t.set_inplace(6, a[5] ^ a[3] ^ a[0]);
+  t = t.set_inplace(7, a[6] ^ a[4] ^ a[1]);
+  return gf256_inv_bs(t);
 }
 
 // Replicates a 16-bit lane mask across all `blocks` parallel blocks (comptime helper).
@@ -353,6 +373,29 @@ fn shift_rows_bs(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int,
   return out;
 }
 
+// Inverse ShiftRows on a single bit-plane: new[col][row] = old[(col - row) % 4][row].
+//   row 1 (bits 1,5,9,13):  bits 1,5,9 shift left 4; bit 13 shifts right 12
+//   row 2 (bits 2,6,10,14): self-inverse (same as ShiftRows)
+//   row 3 (bits 3,7,11,15): bits 7,11,15 shift right 4; bit 3 shifts left 12
+fn inv_shift_rows_plane(p: Int, blocks: Nat) -> Int {
+  let r0: Int = p & repeat_mask16(0x1111, blocks);
+  let r1: Int = ((p & repeat_mask16(0x0222, blocks)) << 4)
+              | ((p & repeat_mask16(0x2000, blocks)) >> 12);
+  let r2: Int = ((p & repeat_mask16(0x4400, blocks)) >> 8)
+              | ((p & repeat_mask16(0x0044, blocks)) << 8);
+  let r3: Int = ((p & repeat_mask16(0x8880, blocks)) >> 4)
+              | ((p & repeat_mask16(0x0008, blocks)) << 12);
+  return r0 | r1 | r2 | r3;
+}
+
+fn inv_shift_rows_bs(planes: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+  let mut out: unique Array<Int, 8> = Array::fill(8, 0);
+  for b in 0..8 {
+    out = out.set_inplace(b, inv_shift_rows_plane(planes[b], blocks));
+  }
+  return out;
+}
+
 // Rotate each 4-bit column inside a bit-plane by 1 row upward: new[row] = old[(row + 1) % 4].
 fn rot_col1_plane(p: Int, blocks: Nat) -> Int {
   let m_hi: Int = repeat_mask16(0xEEEE, blocks);
@@ -365,6 +408,21 @@ fn rot_col2_plane(p: Int, blocks: Nat) -> Int {
   let m_hi: Int = repeat_mask16(0xCCCC, blocks);
   let m_lo: Int = repeat_mask16(0x3333, blocks);
   return ((p & m_hi) >> 2) | ((p & m_lo) << 2);
+}
+
+// Bitsliced xtime (multiply every lane byte by 0x02): 4 XORs!
+fn xtime_bs(d: unique Array<Int, 8>) -> unique Array<Int, 8> {
+  let hi: Int = d[7];
+  let mut xt: unique Array<Int, 8> = Array::fill(8, 0);
+  xt = xt.set_inplace(0, hi);
+  xt = xt.set_inplace(1, d[0] ^ hi);
+  xt = xt.set_inplace(2, d[1]);
+  xt = xt.set_inplace(3, d[2] ^ hi);
+  xt = xt.set_inplace(4, d[3] ^ hi);
+  xt = xt.set_inplace(5, d[4]);
+  xt = xt.set_inplace(6, d[5]);
+  xt = xt.set_inplace(7, d[6]);
+  return xt;
 }
 
 // Bitsliced MixColumns across ALL `blocks` simultaneously!
@@ -386,23 +444,28 @@ fn mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> 
     d = d.set_inplace(b, s[b] ^ p1);
   }
 
-  // Bitsliced xtime(d): 4 XORs!
-  let hi: Int = d[7];
-  let mut xt: unique Array<Int, 8> = Array::fill(8, 0);
-  xt = xt.set_inplace(0, hi);
-  xt = xt.set_inplace(1, d[0] ^ hi);
-  xt = xt.set_inplace(2, d[1]);
-  xt = xt.set_inplace(3, d[2] ^ hi);
-  xt = xt.set_inplace(4, d[3] ^ hi);
-  xt = xt.set_inplace(5, d[4]);
-  xt = xt.set_inplace(6, d[5]);
-  xt = xt.set_inplace(7, d[6]);
+  let xt: unique Array<Int, 8> = xtime_bs(d);
 
   let mut out: unique Array<Int, 8> = Array::fill(8, 0);
   for b in 0..8 {
     out = out.set_inplace(b, r1[b] ^ r2[b] ^ r3[b] ^ xt[b]);
   }
   return out;
+}
+
+// Bitsliced InvMixColumns, factored as MixColumns after a column pre-multiplication:
+//   inv_mc(s) = mc(s ^ xtime(xtime(s ^ rot_col2(s)))).
+fn inv_mix_columns_bs(s: unique Array<Int, 8>, blocks: Nat) -> unique Array<Int, 8> {
+  let mut d: unique Array<Int, 8> = Array::fill(8, 0);
+  for b in 0..8 {
+    d = d.set_inplace(b, s[b] ^ rot_col2_plane(s[b], blocks));
+  }
+  let q: unique Array<Int, 8> = xtime_bs(xtime_bs(d));
+  let mut t: unique Array<Int, 8> = Array::fill(8, 0);
+  for b in 0..8 {
+    t = t.set_inplace(b, s[b] ^ q[b]);
+  }
+  return mix_columns_bs(t, blocks);
 }
 
 fn xor_planes(a: unique Array<Int, 8>, b: unique Array<Int, 8>) -> unique Array<Int, 8> {
@@ -437,6 +500,33 @@ fn aes256_encrypt_bitsliced_ct(
   }
 
   obs { #probe(blocks, state[0]); }
+  return bitslice_unpack(state, blocks);
+}
+
+// Complete Constant-Time Bitsliced AES-256 Decryption (FIPS-197 InvCipher) for `blocks` blocks.
+fn aes256_decrypt_bitsliced_ct(
+  key: unique Array<Int, 32>,
+  ct: unique Array<Int, n>,
+  blocks: Nat,
+) -> unique Array<Int, n> {
+  let rk: unique Array<Int, 240> = aes256_expand_key(key);
+  let all_ones: Int = (1 << (16 * blocks)) - 1;
+  let mut state: unique Array<Int, 8> = bitslice_pack(ct, blocks);
+
+  // Initial AddRoundKey (round 14)
+  state = xor_planes(state, bitslice_broadcast_rk(rk, 14, blocks));
+
+  // Rounds 13..0 (public round index ONLY — zero secret-dependent control flow!)
+  for i in 1..15 {
+    let round: Nat = 14 - i;
+    state = inv_shift_rows_bs(state, blocks);
+    state = inv_sub_bytes_bs(state, all_ones);
+    state = xor_planes(state, bitslice_broadcast_rk(rk, round, blocks));
+    if round > 0 {
+      state = inv_mix_columns_bs(state, blocks);
+    }
+  }
+
   return bitslice_unpack(state, blocks);
 }
 

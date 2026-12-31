@@ -1,5 +1,5 @@
 // QME Post-Quantum Crypto / DSP Example: Reduction-Polymorphic Negacyclic NTT
-// Domain: Signal Processing & Lattice Cryptography (Kyber/ML-KEM Z_q[X]/(X^N + 1))
+// Domain: Signal Processing & Lattice Cryptography (rings Z_q[X]/(X^N + 1))
 //
 // Validates Axis A (Representation / Modular-Reduction Polymorphism):
 // - ONE Cooley-Tukey / Gentleman-Sande butterfly implementation (`ntt_forward`, `ntt_inverse`, `poly_mul_ntt`)
@@ -8,6 +8,8 @@
 //     * `Reduction::Barrett`    : division-free Barrett reduction via `carry_split(x * mu, k)`
 //     * `Reduction::Montgomery` : division-free Montgomery reduction via `carry_split` (AVX2/NEON/RVV target)
 // - ZERO hardcoded shifts or target intrinsics; `carry_split` lowers to `vpmulhw` (AVX2) or `vmulh` (RVV 1.0).
+// Sections 1-3 are a complete negacyclic NTT (needs 2N | q - 1, so N <= 128 for q = 3329); section 4
+// is Kyber's incomplete NTT for N = 256, with the signed reductions of the reference code.
 
 spec NegacyclicNttSpec {
   predicate valid_ntt_params(q: Int, n: Nat, psi: Int) :=
@@ -124,16 +126,39 @@ enum Reduction {
   Montgomery(Nat, Int, Int),  // (r, q_inv, r2_mod_q)
 }
 
+// Bit length of q: the reduction constants below are sized from it.
+comptime fn bit_len(q: Int) -> Nat {
+  let mut bits: Nat = 0;
+  let mut v: Int = q;
+  while v > 0 {
+    proof { decreases v; }
+    v = v / 2;
+    bits = bits + 1;
+  }
+  return bits;
+}
+
 // Decodes the integer selector of the public `poly_mul_ntt` entry point (0 = plain, 1 = Barrett,
 // 2 = Montgomery). The refinement rejects any other value, so the last arm is Montgomery only.
+// Barrett needs q^2 <= 2^k and Montgomery needs q < 2^r; k = 28 and r = 16 cover q < 2^14 (which
+// includes Kyber), and larger moduli get wider constants.
 fn reduction_for(q: Int, red_mode: { m: Int | m >= 0 && m <= 2 }) -> Reduction {
   if red_mode == 0 {
     return Reduction::Plain;
   }
+  let bits: Nat = bit_len(q);
   if red_mode == 1 {
-    return Reduction::Barrett(28, barrett_mu(q, 28));
+    let mut k: Nat = 28;
+    if 2 * bits > k {
+      k = 2 * bits;
+    }
+    return Reduction::Barrett(k, barrett_mu(q, k));
   }
-  return Reduction::Montgomery(16, montgomery_q_inv(q, 16), montgomery_r2(q, 16));
+  let mut r: Nat = 16;
+  if bits > r {
+    r = bits;
+  }
+  return Reduction::Montgomery(r, montgomery_q_inv(q, r), montgomery_r2(q, r));
 }
 
 // Single polymorphic modular multiplication dispatched on the `Reduction` strategy.
@@ -297,6 +322,150 @@ fn poly_mul_ntt(
     fc = fc.set_inplace(i, mod_mul_poly(fa[i], fb[i], q, red));
   }
   return ntt_inverse(fc, q, psi, log_n, red);
+}
+
+// ============================================================================
+// 4. ML-KEM / Kyber NTT (n = 256, q = 3329, zeta = 17)
+// ============================================================================
+// Port of `ref/reduce.c` and `ref/ntt.c` of https://github.com/pq-crystals/kyber. 3329 has no 512-th
+// root of unity, so the NTT stops after 7 layers and multiplication ends in 128 degree-2 products.
+// Coefficients are signed representatives; inputs must satisfy |c| < q, which keeps every
+// intermediate value inside the reference's `int16_t`. This is the ring arithmetic only, not ML-KEM.
+
+// a * 2^-16 mod q in (-q, q), for -q * 2^15 <= a < q * 2^15 (`montgomery_reduce`, QINV = -3327).
+fn kyber_montgomery_reduce(a: Int) -> Int {
+  // `t = (int16_t)((int16_t)a * QINV)`: the signed low 16 bits of the product.
+  let mut t: Int = mod_norm(mod_norm(a, 65536) * (0 - 3327), 65536);
+  if t >= 32768 {
+    t = t - 65536;
+  }
+  return (a - t * 3329) >> 16;
+}
+
+// Centered representative of a mod q, for any 16-bit a (`barrett_reduce`, v = (2^26 + q/2) / q).
+fn kyber_barrett_reduce(a: Int) -> Int {
+  let t: Int = (20159 * a + 33554432) >> 26;
+  return a - t * 3329;
+}
+
+fn kyber_fqmul(a: Int, b: Int) -> Int {
+  return kyber_montgomery_reduce(a * b);
+}
+
+// zetas[i] = 17^brv7(i) * 2^16 mod q, centered: the table of `ntt.c`.
+fn kyber_zetas() -> unique Array<Int, 128> {
+  let mut z: unique Array<Int, 128> = Array::fill(128, 0);
+  for i in 0..128 {
+    let mut v: Int = (mod_pow(17, bit_reverse(i, 7), 3329) * 65536) % 3329;
+    if v > 1664 {
+      v = v - 3329;
+    }
+    z = z.set_inplace(i, v);
+  }
+  return z;
+}
+
+// Forward NTT: standard order in, bit-reversed order out (`ntt`).
+fn kyber_ntt(p: unique Array<Int, 256>) -> unique Array<Int, 256> {
+  let zetas: unique Array<Int, 128> = kyber_zetas();
+  let mut r: unique Array<Int, 256> = p;
+  let mut k: Int = 1;
+  let mut len: Int = 128;
+  while len >= 2 {
+    proof { decreases len; }
+    let mut start: Int = 0;
+    while start < 256 {
+      proof { decreases 256 - start; }
+      let zeta: Int = zetas[k];
+      k = k + 1;
+      for j in start..start + len {
+        let t: Int = kyber_fqmul(zeta, r[j + len]);
+        let u: Int = r[j];
+        r = r.set_inplace(j + len, u - t);
+        r = r.set_inplace(j, u + t);
+      }
+      start = start + 2 * len;
+    }
+    len = len / 2;
+  }
+  return r;
+}
+
+// Inverse NTT, also multiplying by the Montgomery factor 2^16 (`invntt`, f = 2^32 / 128 mod q).
+fn kyber_invntt_tomont(p: unique Array<Int, 256>) -> unique Array<Int, 256> {
+  let zetas: unique Array<Int, 128> = kyber_zetas();
+  let mut r: unique Array<Int, 256> = p;
+  let mut k: Int = 127;
+  let mut len: Int = 2;
+  while len <= 128 {
+    proof { decreases 257 - len; }
+    let mut start: Int = 0;
+    while start < 256 {
+      proof { decreases 256 - start; }
+      let zeta: Int = zetas[k];
+      k = k - 1;
+      for j in start..start + len {
+        let t: Int = r[j];
+        let v: Int = r[j + len];
+        r = r.set_inplace(j, kyber_barrett_reduce(t + v));
+        r = r.set_inplace(j + len, kyber_fqmul(zeta, v - t));
+      }
+      start = start + 2 * len;
+    }
+    len = len * 2;
+  }
+  for j in 0..256 {
+    r = r.set_inplace(j, kyber_fqmul(r[j], 1441));
+  }
+  return r;
+}
+
+// Barrett-reduces every coefficient (`poly_reduce`).
+fn kyber_poly_reduce(p: unique Array<Int, 256>) -> unique Array<Int, 256> {
+  let mut r: unique Array<Int, 256> = p;
+  for j in 0..256 {
+    r = r.set_inplace(j, kyber_barrett_reduce(r[j]));
+  }
+  return r;
+}
+
+// (a0 + a1 X)(b0 + b1 X) mod (X^2 - zeta), times 2^-16 (`basemul`).
+fn kyber_basemul(a0: Int, a1: Int, b0: Int, b1: Int, zeta: Int) -> (Int, Int) {
+  let r0: Int = kyber_fqmul(kyber_fqmul(a1, b1), zeta) + kyber_fqmul(a0, b0);
+  let r1: Int = kyber_fqmul(a0, b1) + kyber_fqmul(a1, b0);
+  return (r0, r1);
+}
+
+// Product of two polynomials in the NTT domain (`poly_basemul_montgomery`).
+fn kyber_poly_basemul(
+  a: unique Array<Int, 256>,
+  b: unique Array<Int, 256>,
+) -> unique Array<Int, 256> {
+  let zetas: unique Array<Int, 128> = kyber_zetas();
+  let mut r: unique Array<Int, 256> = Array::fill(256, 0);
+  for i in 0..64 {
+    for half in 0..2 {
+      let at: Int = 4 * i + 2 * half;
+      let mut zeta: Int = zetas[64 + i];
+      if half == 1 {
+        zeta = 0 - zeta;
+      }
+      let c: (Int, Int) = kyber_basemul(a[at], a[at + 1], b[at], b[at + 1], zeta);
+      r = r.set_inplace(at, c.0);
+      r = r.set_inplace(at + 1, c.1);
+    }
+  }
+  return r;
+}
+
+// a * b in Z_q[X]/(X^256 + 1): the 2^-16 from `basemul` cancels the 2^16 from the inverse NTT.
+fn kyber_poly_mul(
+  a: unique Array<Int, 256>,
+  b: unique Array<Int, 256>,
+) -> unique Array<Int, 256> {
+  let fa: unique Array<Int, 256> = kyber_poly_reduce(kyber_ntt(a));
+  let fb: unique Array<Int, 256> = kyber_poly_reduce(kyber_ntt(b));
+  return kyber_invntt_tomont(kyber_poly_basemul(fa, fb));
 }
 
 // Zero-arg demo on real Kyber prime q = 3329 (N = 8, psi = 17^16 mod 3329 = 2642):
