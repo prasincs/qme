@@ -9024,8 +9024,11 @@ impl Checker {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn expr_mentions_impure_lazy(&self, expr: &Expr, env: &BTreeMap<String, Binding>) -> bool {
         match expr {
+            Expr::Unit(_) | Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _)
+            | Expr::Str(_, _) => false,
             Expr::Var(name, _) => env
                 .get(name)
                 .and_then(|b| self.lazy_purity_by_binding.get(&b.id))
@@ -9054,7 +9057,11 @@ impl Checker {
                 self.expr_mentions_impure_lazy(receiver, env)
                     || args.iter().any(|a| self.expr_mentions_impure_lazy(a, env))
             }
-            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
+            Expr::Tuple(args, _)
+            | Expr::ArrayLit(args, _)
+            | Expr::Perform { args, .. }
+            | Expr::ObsProbe { args, .. }
+            | Expr::ObsDiagram { args, .. } => {
                 args.iter().any(|a| self.expr_mentions_impure_lazy(a, env))
             }
             Expr::StructLit { fields, base, .. } => {
@@ -9075,51 +9082,174 @@ impl Checker {
                             || self.expr_mentions_impure_lazy(&a.body, env)
                     })
             }
-            _ => false,
+            Expr::Block(b) | Expr::Region { body: b, .. } => {
+                self.block_mentions_impure_lazy(b, env)
+            }
+            Expr::Provide { clauses, body, .. } => {
+                clauses
+                    .iter()
+                    .any(|c| self.block_mentions_impure_lazy(&c.body, env))
+                    || self.block_mentions_impure_lazy(body, env)
+            }
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn block_mentions_impure_lazy(&self, block: &Block, env: &BTreeMap<String, Binding>) -> bool {
+        let in_stmts = block.stmts.iter().any(|s| match s {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::FieldAssign { value, .. }
+            | Stmt::Return { value, .. }
+            | Stmt::Expr { expr: value, .. } => self.expr_mentions_impure_lazy(value, env),
+            Stmt::IndexAssign { index, value, .. } => {
+                self.expr_mentions_impure_lazy(index, env)
+                    || self.expr_mentions_impure_lazy(value, env)
+            }
+            Stmt::Defer { cleanup, body, .. } => {
+                self.expr_mentions_impure_lazy(cleanup, env)
+                    || self.block_mentions_impure_lazy(body, env)
+            }
+            Stmt::For {
+                start, end, body, ..
+            } => {
+                self.expr_mentions_impure_lazy(start, env)
+                    || self.expr_mentions_impure_lazy(end, env)
+                    || self.block_mentions_impure_lazy(body, env)
+            }
+            Stmt::While { cond, body, .. } => {
+                self.expr_mentions_impure_lazy(cond, env)
+                    || self.block_mentions_impure_lazy(body, env)
+            }
+            Stmt::Loop { body, .. } => self.block_mentions_impure_lazy(body, env),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr_mentions_impure_lazy(cond, env)
+                    || self.block_mentions_impure_lazy(then_block, env)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| self.block_mentions_impure_lazy(eb, env))
+            }
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::ObsBlock { .. } => false,
+        });
+        in_stmts
+            || block
+                .tail_expr
+                .as_deref()
+                .is_some_and(|t| self.expr_mentions_impure_lazy(t, env))
+    }
+
     /// Computes `(unhandled_effects, is_impure_io)` carried by a `Lazy<T>` expression or binding.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn expr_lazy_purity(
         &self,
         expr: &Expr,
         env: &BTreeMap<String, Binding>,
     ) -> (BTreeSet<String>, bool) {
+        let mut effs = BTreeSet::new();
+        let mut impure_io = false;
+        let mut merge = |(e, io): (BTreeSet<String>, bool)| {
+            effs.extend(e);
+            impure_io |= io;
+        };
         match expr {
+            Expr::Unit(_)
+            | Expr::Int(_, _)
+            | Expr::Float(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _)
+            | Expr::ObsProbe { .. }
+            | Expr::ObsDiagram { .. } => {}
             Expr::Lazy { body, .. } => {
-                let mut effs = BTreeSet::new();
-                let mut impure_io = expr_calls_impure_io(body, &self.impure_io_fns);
+                impure_io = expr_calls_impure_io(body, &self.impure_io_fns);
                 let handled = BTreeSet::new();
                 self.collect_unhandled_effects_expr(body, env, &handled, &mut effs, &mut impure_io);
-                (effs, impure_io)
             }
-            Expr::Var(name, _) => env
-                .get(name)
-                .and_then(|b| self.lazy_purity_by_binding.get(&b.id))
-                .cloned()
-                .unwrap_or_default(),
-            Expr::Call { callee, .. } => self
-                .fn_ret_lazy_purity
-                .get(callee)
-                .cloned()
-                .unwrap_or_default(),
-            Expr::Block(b) | Expr::Region { body: b, .. } | Expr::Provide { body: b, .. } => {
-                self.block_lazy_purity(b, env)
-            }
-            Expr::Match { arms, .. } => {
-                let mut effs = BTreeSet::new();
-                let mut impure_io = false;
-                for a in arms {
-                    let (ae, aio) = self.expr_lazy_purity(&a.body, env);
-                    effs.extend(ae);
-                    impure_io |= aio;
+            Expr::Var(name, _) => {
+                if let Some(p) = env
+                    .get(name)
+                    .and_then(|b| self.lazy_purity_by_binding.get(&b.id))
+                    .cloned()
+                {
+                    merge(p);
                 }
-                (effs, impure_io)
             }
-            _ => (BTreeSet::new(), false),
+            Expr::Call { callee, args, .. } => {
+                if let Some(p) = self.fn_ret_lazy_purity.get(callee).cloned() {
+                    merge(p);
+                }
+                for a in args {
+                    merge(self.expr_lazy_purity(a, env));
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                merge(self.expr_lazy_purity(receiver, env));
+                for a in args {
+                    merge(self.expr_lazy_purity(a, env));
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+                merge(self.expr_lazy_purity(lhs, env));
+                merge(self.expr_lazy_purity(rhs, env));
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Field { base: operand, .. }
+            | Expr::Closure { body: operand, .. }
+            | Expr::Thunk { body: operand, .. }
+            | Expr::Forall { body: operand, .. }
+            | Expr::Exists { body: operand, .. } => {
+                merge(self.expr_lazy_purity(operand, env));
+            }
+            Expr::Index { base, index, .. } => {
+                merge(self.expr_lazy_purity(base, env));
+                merge(self.expr_lazy_purity(index, env));
+            }
+            Expr::Tuple(args, _) | Expr::ArrayLit(args, _) | Expr::Perform { args, .. } => {
+                for a in args {
+                    merge(self.expr_lazy_purity(a, env));
+                }
+            }
+            Expr::StructLit { fields, base, .. } => {
+                if let Some(b) = base.as_deref() {
+                    merge(self.expr_lazy_purity(b, env));
+                }
+                for (_, v) in fields {
+                    merge(self.expr_lazy_purity(v, env));
+                }
+            }
+            Expr::Block(b) | Expr::Region { body: b, .. } => {
+                merge(self.block_lazy_purity(b, env));
+            }
+            Expr::Provide { clauses, body, .. } => {
+                for c in clauses {
+                    merge(self.block_lazy_purity(&c.body, env));
+                }
+                merge(self.block_lazy_purity(body, env));
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                merge(self.expr_lazy_purity(scrutinee, env));
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        merge(self.expr_lazy_purity(g, env));
+                    }
+                    merge(self.expr_lazy_purity(&a.body, env));
+                }
+            }
         }
+        (effs, impure_io)
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn block_lazy_purity(
         &self,
         block: &Block,
@@ -9127,39 +9257,62 @@ impl Checker {
     ) -> (BTreeSet<String>, bool) {
         let mut effs = BTreeSet::new();
         let mut impure_io = false;
+        let mut merge = |(e, io): (BTreeSet<String>, bool)| {
+            effs.extend(e);
+            impure_io |= io;
+        };
         for s in &block.stmts {
             match s {
-                Stmt::Return { value, .. } => {
-                    let (ve, vio) = self.expr_lazy_purity(value, env);
-                    effs.extend(ve);
-                    impure_io |= vio;
+                Stmt::Let { value, .. }
+                | Stmt::LetTuple { value, .. }
+                | Stmt::Assign { value, .. }
+                | Stmt::FieldAssign { value, .. }
+                | Stmt::Return { value, .. }
+                | Stmt::Expr { expr: value, .. } => {
+                    merge(self.expr_lazy_purity(value, env));
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    merge(self.expr_lazy_purity(index, env));
+                    merge(self.expr_lazy_purity(value, env));
                 }
                 Stmt::If {
+                    cond,
                     then_block,
                     else_block,
                     ..
                 } => {
-                    let (te, tio) = self.block_lazy_purity(then_block, env);
-                    effs.extend(te);
-                    impure_io |= tio;
+                    merge(self.expr_lazy_purity(cond, env));
+                    merge(self.block_lazy_purity(then_block, env));
                     if let Some(eb) = else_block {
-                        let (ee, eio) = self.block_lazy_purity(eb, env);
-                        effs.extend(ee);
-                        impure_io |= eio;
+                        merge(self.block_lazy_purity(eb, env));
                     }
                 }
-                Stmt::Defer { body, .. } => {
-                    let (be, bio) = self.block_lazy_purity(body, env);
-                    effs.extend(be);
-                    impure_io |= bio;
+                Stmt::Defer { cleanup, body, .. } => {
+                    merge(self.expr_lazy_purity(cleanup, env));
+                    merge(self.block_lazy_purity(body, env));
                 }
-                _ => {}
+                Stmt::For {
+                    start, end, body, ..
+                } => {
+                    merge(self.expr_lazy_purity(start, env));
+                    merge(self.expr_lazy_purity(end, env));
+                    merge(self.block_lazy_purity(body, env));
+                }
+                Stmt::While { cond, body, .. } => {
+                    merge(self.expr_lazy_purity(cond, env));
+                    merge(self.block_lazy_purity(body, env));
+                }
+                Stmt::Loop { body, .. } => {
+                    merge(self.block_lazy_purity(body, env));
+                }
+                Stmt::Break { .. }
+                | Stmt::Continue { .. }
+                | Stmt::ProofBlock { .. }
+                | Stmt::ObsBlock { .. } => {}
             }
         }
         if let Some(tail) = &block.tail_expr {
-            let (te, tio) = self.expr_lazy_purity(tail, env);
-            effs.extend(te);
-            impure_io |= tio;
+            merge(self.expr_lazy_purity(tail, env));
         }
         (effs, impure_io)
     }
@@ -10293,8 +10446,17 @@ fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
     out
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. } => {}
         Expr::Block(b) | Expr::Region { body: b, .. } => {
             collect_assigned_vars_block_inner(b, out);
         }
@@ -10323,7 +10485,9 @@ fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
         | Expr::Thunk { body: operand, .. }
-        | Expr::Lazy { body: operand, .. } => {
+        | Expr::Lazy { body: operand, .. }
+        | Expr::Forall { body: operand, .. }
+        | Expr::Exists { body: operand, .. } => {
             collect_assigned_vars_expr(operand, out);
         }
         Expr::Index { base, index, .. } => {
@@ -10352,10 +10516,10 @@ fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
                 collect_assigned_vars_expr(v, out);
             }
         }
-        _ => {}
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) {
     for stmt in &block.stmts {
         match stmt {
@@ -10415,7 +10579,10 @@ fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) 
                     collect_assigned_vars_block_inner(eb, out);
                 }
             }
-            _ => {}
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::ObsBlock { .. } => {}
         }
     }
     if let Some(ref tail) = block.tail_expr {
@@ -10425,6 +10592,7 @@ fn collect_assigned_vars_block_inner(block: &Block, out: &mut BTreeSet<String>) 
 
 type VarAssignList<'a> = Vec<(&'a Expr, BTreeMap<String, &'a Expr>)>;
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_var_assigns_in_expr<'a>(
     expr: &'a Expr,
     var: &str,
@@ -10433,6 +10601,14 @@ fn collect_var_assigns_in_expr<'a>(
     assigns: &mut VarAssignList<'a>,
 ) {
     match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. } => {}
         Expr::Block(b) | Expr::Region { body: b, .. } => {
             let mut sub_defs = let_defs.clone();
             collect_var_assigns_in_block(b, var, assigned, &mut sub_defs, assigns);
@@ -10473,7 +10649,9 @@ fn collect_var_assigns_in_expr<'a>(
         | Expr::Field { base: operand, .. }
         | Expr::Closure { body: operand, .. }
         | Expr::Thunk { body: operand, .. }
-        | Expr::Lazy { body: operand, .. } => {
+        | Expr::Lazy { body: operand, .. }
+        | Expr::Forall { body: operand, .. }
+        | Expr::Exists { body: operand, .. } => {
             collect_var_assigns_in_expr(operand, var, assigned, let_defs, assigns);
         }
         Expr::Index { base, index, .. } => {
@@ -10502,10 +10680,10 @@ fn collect_var_assigns_in_expr<'a>(
                 collect_var_assigns_in_expr(v, var, assigned, let_defs, assigns);
             }
         }
-        _ => {}
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_var_assigns_in_block<'a>(
     block: &'a Block,
     var: &str,
@@ -10547,7 +10725,10 @@ fn collect_var_assigns_in_block<'a>(
                 collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
                 let_defs.remove(target);
             }
-            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::ProofBlock { .. }
+            | Stmt::ObsBlock { .. } => {}
             Stmt::IndexAssign { index, value, .. } => {
                 collect_var_assigns_in_expr(index, var, assigned, let_defs, assigns);
                 collect_var_assigns_in_expr(value, var, assigned, let_defs, assigns);
@@ -10599,7 +10780,6 @@ fn collect_var_assigns_in_block<'a>(
                     collect_var_assigns_in_block(eb, var, assigned, &mut else_defs, assigns);
                 }
             }
-            _ => {}
         }
     }
     if let Some(ref tail) = block.tail_expr {

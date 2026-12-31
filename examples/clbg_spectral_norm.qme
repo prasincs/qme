@@ -6,7 +6,7 @@
 // - Zero-allocation `unique Array<Float, n>` scratch buffer reuse across 10 power iterations
 // - Zero-overhead Grade-0 `obs { #probe(...); }` observational probes (erased before MIR/codegen)
 // - Live-evaluable `demo_spectral_norm_20()`, `spectral_norm(100) == 1.274219991`, and official CLBG `spectral_norm(5500) == 1.274224153`
-// - Verified `TS` Semantic Zoom edge collapsing `unique` scratch buffers into `SpectralNormSpec`
+// - CONTRACT-CHECKED [TS] Semantic Zoom edge collapsing `unique` scratch buffers into `SpectralNormSpec`
 
 spec SpectralNormSpec {
   predicate valid_dim(n: Nat) := n >= 1;
@@ -17,7 +17,7 @@ spec SpectralNormSpec {
 
 // Evaluates element A[i, j] = 1 / ((i + j) * (i + j + 1) / 2 + i + 1).
 // Matrix indices are refined `{ v: Nat | v < 1000000000 }` (matching `blood-benchmarks` `MAX_N`),
-// allowing QME to statically prove both non-negativity (`/ 2` -> `>> 1`) and zero `i64` overflow!
+// enabling non-negativity (`/ 2` -> `>> 1`) and checked-i128 interval overflow elision in `codegen_rust.rs`!
 fn eval_a(i: { v: Nat | v < 1000000000 }, j: { v: Nat | v < 1000000000 }) -> Float {
   let ij: Nat = i + j;
   let denom: Nat = (ij * (ij + 1)) / 2 + i + 1;

@@ -1245,6 +1245,7 @@ fn block_may_alloc(
         .is_some_and(|e| expr_may_alloc(e, alloc_fns, fn_sigs))
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn stmt_may_alloc(
     stmt: &Stmt,
     alloc_fns: &BTreeSet<String>,
@@ -1254,6 +1255,7 @@ fn stmt_may_alloc(
         Stmt::Let { value, .. }
         | Stmt::LetTuple { value, .. }
         | Stmt::Assign { value, .. }
+        | Stmt::FieldAssign { value, .. }
         | Stmt::Return { value, .. } => expr_may_alloc(value, alloc_fns, fn_sigs),
         Stmt::IndexAssign { index, value, .. } => {
             expr_may_alloc(index, alloc_fns, fn_sigs) || expr_may_alloc(value, alloc_fns, fn_sigs)
@@ -1280,21 +1282,42 @@ fn stmt_may_alloc(
                 || expr_may_alloc(end, alloc_fns, fn_sigs)
                 || block_may_alloc(body, alloc_fns, fn_sigs)
         }
-        Stmt::Loop { body, .. } | Stmt::Defer { body, .. } => {
-            block_may_alloc(body, alloc_fns, fn_sigs)
+        Stmt::Defer { cleanup, body, .. } => {
+            expr_may_alloc(cleanup, alloc_fns, fn_sigs) || block_may_alloc(body, alloc_fns, fn_sigs)
         }
+        Stmt::Loop { body, .. } => block_may_alloc(body, alloc_fns, fn_sigs),
         Stmt::Expr { expr, .. } => expr_may_alloc(expr, alloc_fns, fn_sigs),
-        _ => false,
+        Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::ProofBlock { .. }
+        | Stmt::ObsBlock { .. } => false,
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn expr_may_alloc(
     expr: &Expr,
     alloc_fns: &BTreeSet<String>,
     fn_sigs: &BTreeMap<String, FnSigInfo>,
 ) -> bool {
     match expr {
-        Expr::ArrayLit(..) => true,
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. }
+        | Expr::DefEq { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => false,
+        Expr::ArrayLit(..)
+        | Expr::StructLit { .. }
+        | Expr::Closure { .. }
+        | Expr::Thunk { .. }
+        | Expr::Lazy { .. }
+        | Expr::Perform { .. } => true,
         Expr::Call { callee, args, .. } => {
             if matches!(callee.as_str(), "Array::fill" | "Array::clone") {
                 return true;
@@ -1322,7 +1345,23 @@ fn expr_may_alloc(
         }
         Expr::Tuple(elems, _) => elems.iter().any(|e| expr_may_alloc(e, alloc_fns, fn_sigs)),
         Expr::Region { body, .. } | Expr::Block(body) => block_may_alloc(body, alloc_fns, fn_sigs),
-        _ => false,
+        Expr::Provide { clauses, body, .. } => {
+            clauses
+                .iter()
+                .any(|c| block_may_alloc(&c.body, alloc_fns, fn_sigs))
+                || block_may_alloc(body, alloc_fns, fn_sigs)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_may_alloc(scrutinee, alloc_fns, fn_sigs)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_may_alloc(g, alloc_fns, fn_sigs))
+                        || expr_may_alloc(&arm.body, alloc_fns, fn_sigs)
+                })
+        }
     }
 }
 
@@ -1343,16 +1382,27 @@ fn block_assigns_any(block: &Block, outer_array_vars: &BTreeSet<String>) -> bool
         .is_some_and(|e| expr_assigns_any(e, outer_array_vars))
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn stmt_assigns_any(stmt: &Stmt, outer_array_vars: &BTreeSet<String>) -> bool {
     match stmt {
         Stmt::Assign { name, value, .. } => {
             outer_array_vars.contains(name) || expr_assigns_any(value, outer_array_vars)
         }
+        Stmt::FieldAssign { target, value, .. } => {
+            outer_array_vars.contains(target) || expr_assigns_any(value, outer_array_vars)
+        }
         Stmt::Let { value, .. }
         | Stmt::LetTuple { value, .. }
         | Stmt::Return { value, .. } => expr_assigns_any(value, outer_array_vars),
-        Stmt::IndexAssign { index, value, .. } => {
-            expr_assigns_any(index, outer_array_vars) || expr_assigns_any(value, outer_array_vars)
+        Stmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            outer_array_vars.contains(target)
+                || expr_assigns_any(index, outer_array_vars)
+                || expr_assigns_any(value, outer_array_vars)
         }
         Stmt::If {
             cond,
@@ -1376,21 +1426,40 @@ fn stmt_assigns_any(stmt: &Stmt, outer_array_vars: &BTreeSet<String>) -> bool {
                 || expr_assigns_any(end, outer_array_vars)
                 || block_assigns_any(body, outer_array_vars)
         }
-        Stmt::Loop { body, .. } | Stmt::Defer { body, .. } => {
-            block_assigns_any(body, outer_array_vars)
+        Stmt::Defer { cleanup, body, .. } => {
+            expr_assigns_any(cleanup, outer_array_vars)
+                || block_assigns_any(body, outer_array_vars)
         }
+        Stmt::Loop { body, .. } => block_assigns_any(body, outer_array_vars),
         Stmt::Expr { expr, .. } => expr_assigns_any(expr, outer_array_vars),
-        _ => false,
+        Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::ProofBlock { .. }
+        | Stmt::ObsBlock { .. } => false,
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn expr_assigns_any(expr: &Expr, outer_array_vars: &BTreeSet<String>) -> bool {
     match expr {
+        Expr::Unit(_)
+        | Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::ObsProbe { .. }
+        | Expr::ObsDiagram { .. }
+        | Expr::DefEq { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => false,
         Expr::Binary { lhs, rhs, .. } => {
             expr_assigns_any(lhs, outer_array_vars) || expr_assigns_any(rhs, outer_array_vars)
         }
         Expr::Unary { operand, .. } => expr_assigns_any(operand, outer_array_vars),
-        Expr::Call { args, .. } => args.iter().any(|a| expr_assigns_any(a, outer_array_vars)),
+        Expr::Call { args, .. } | Expr::Perform { args, .. } => {
+            args.iter().any(|a| expr_assigns_any(a, outer_array_vars))
+        }
         Expr::MethodCall { receiver, args, .. } => {
             expr_assigns_any(receiver, outer_array_vars)
                 || args.iter().any(|a| expr_assigns_any(a, outer_array_vars))
@@ -1402,8 +1471,22 @@ fn expr_assigns_any(expr: &Expr, outer_array_vars: &BTreeSet<String>) -> bool {
         Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => {
             elems.iter().any(|e| expr_assigns_any(e, outer_array_vars))
         }
-        Expr::Region { body, .. } | Expr::Block(body) | Expr::Provide { body, .. } => {
-            block_assigns_any(body, outer_array_vars)
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref()
+                .is_some_and(|b| expr_assigns_any(b, outer_array_vars))
+                || fields
+                    .iter()
+                    .any(|(_, e)| expr_assigns_any(e, outer_array_vars))
+        }
+        Expr::Closure { body, .. } | Expr::Thunk { body, .. } | Expr::Lazy { body, .. } => {
+            expr_assigns_any(body, outer_array_vars)
+        }
+        Expr::Region { body, .. } | Expr::Block(body) => block_assigns_any(body, outer_array_vars),
+        Expr::Provide { clauses, body, .. } => {
+            clauses
+                .iter()
+                .any(|c| block_assigns_any(&c.body, outer_array_vars))
+                || block_assigns_any(body, outer_array_vars)
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -1416,7 +1499,6 @@ fn expr_assigns_any(expr: &Expr, outer_array_vars: &BTreeSet<String>) -> bool {
                         || expr_assigns_any(&arm.body, outer_array_vars)
                 })
         }
-        _ => false,
     }
 }
 

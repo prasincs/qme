@@ -968,8 +968,8 @@ fn unbounded(a: Int) -> Int {
             .expect("emit")
             .rust_source;
         // `a + 1` is proven; `(a + 1) + b` starts at the same position but is not.
-        assert!(rs.contains("__qme_add(((a) + (1_i64)), b)"), "{rs}");
-        assert!(rs.contains("((((3_i64) * (a))) - (7_i64))"), "{rs}");
+        assert!(rs.contains("__qme_add(((a).wrapping_add(1_i64)), b)"), "{rs}");
+        assert!(rs.contains("((((3_i64).wrapping_mul(a))).wrapping_sub(7_i64))"), "{rs}");
         assert!(rs.contains("pub fn unbounded(a: i64) -> i64 {\n    __qme_add(a, 1_i64)"), "{rs}");
     }
 
