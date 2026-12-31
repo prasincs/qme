@@ -50,6 +50,14 @@ fn eval_both(
     v_orig
 }
 
+fn unit_variant(enum_name: &str, variant: &str) -> EvalValue {
+    EvalValue::Enum {
+        enum_name: enum_name.to_string(),
+        variant: variant.to_string(),
+        fields: Vec::new(),
+    }
+}
+
 fn to_qme_array(xs: &[i128]) -> EvalValue {
     EvalValue::Array(xs.iter().copied().map(EvalValue::Int).collect())
 }
@@ -421,7 +429,7 @@ proptest! {
             }
         }
 
-        for sr in 0i128..=2 {
+        for (sr, sr_name) in [(0i128, "Arith"), (1, "Tropical"), (2, "Boolean")] {
             let zero = if sr == 1 { inf } else { 0 };
             let dense: Vec<i128> = adj
                 .iter()
@@ -438,14 +446,14 @@ proptest! {
                 &orig,
                 &erased,
                 "spmv_dense",
-                vec![EvalValue::Int(sr), EvalValue::Int(n as i128), to_qme_array(&dense), to_qme_array(&x_sr)],
+                vec![unit_variant("Semiring", sr_name), EvalValue::Int(n as i128), to_qme_array(&dense), to_qme_array(&x_sr)],
             ));
             let yc = expect_int_array(eval_both(
                 &orig,
                 &erased,
                 "spmv_csr",
                 vec![
-                    EvalValue::Int(sr),
+                    unit_variant("Semiring", sr_name),
                     EvalValue::Int(n as i128),
                     to_qme_array(&row_ptr),
                     to_qme_array(&col_idx),
@@ -458,7 +466,7 @@ proptest! {
                 &erased,
                 "spmv_ellpack",
                 vec![
-                    EvalValue::Int(sr),
+                    unit_variant("Semiring", sr_name),
                     EvalValue::Int(n as i128),
                     EvalValue::Int(ell_w as i128),
                     to_qme_array(&ell_cols),
@@ -476,18 +484,18 @@ proptest! {
         xs in prop::collection::vec(-1000i128..1000, 8..=8),
     ) {
         let (orig, erased) = load_example_qme("scan_and_bitonic.qme");
-        for monoid in 0i128..=2 {
+        for monoid in ["Sum", "Max", "Xor"] {
             let seq = expect_int_array(eval_both(
                 &orig,
                 &erased,
                 "scan_sequential",
-                vec![EvalValue::Int(monoid), to_qme_array(&xs)],
+                vec![unit_variant("Monoid", monoid), to_qme_array(&xs)],
             ));
             let blelloch = expect_int_array(eval_both(
                 &orig,
                 &erased,
                 "scan_blelloch",
-                vec![EvalValue::Int(monoid), to_qme_array(&xs)],
+                vec![unit_variant("Monoid", monoid), to_qme_array(&xs)],
             ));
             prop_assert_eq!(blelloch, seq, "Blelloch != Sequential for monoid={}", monoid);
         }

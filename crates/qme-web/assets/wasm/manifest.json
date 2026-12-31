@@ -1,7 +1,7 @@
 {
   "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "rustc_flags": "--edition=2021 --target=wasm32-unknown-unknown --crate-type=cdylib -C opt-level=z -C lto=fat -C panic=abort -C strip=symbols",
-  "combined_gzip_vs_rust_ratio": "1.083x std · 1.72x smaller (#![no_std])",
+  "combined_gzip_vs_rust_ratio": "1.086x std · 1.72x smaller (#![no_std])",
   "modules": [
     {
       "id": "sieve_of_eratosthenes",
@@ -69,11 +69,11 @@
       "description": "Full L0 ring-buffer + L1 owned seq + L2 colorless-async modal fibers with LIFO `defer` and 25 erased `obs` probes.",
       "erased_obs_stmts": 25,
       "folded_comptime_calls": 0,
-      "raw_bytes": 26019,
-      "gzip_bytes": 11139,
-      "code_section_bytes": 23184,
+      "raw_bytes": 25991,
+      "gzip_bytes": 11120,
+      "code_section_bytes": 23156,
       "rust_gzip_ref_bytes": null,
-      "sha256_hex": "21da7339a76030344df15624893e4f8aab8719156931c2294d149cd0b1256a85"
+      "sha256_hex": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76"
     },
     {
       "id": "effect_handler_bench",
@@ -104,7 +104,7 @@
       "expected_note": "2 objs, 2 arrs, 12 strings, 4 numbers -> 2324 * iters",
       "description": "Real JSON structural parser using `unique` stack buffers and register cursors matching safe Rust within 0.95x-1.07x.",
       "erased_obs_stmts": 1,
-      "folded_comptime_calls": 0,
+      "folded_comptime_calls": 31,
       "raw_bytes": 15992,
       "gzip_bytes": 6729,
       "code_section_bytes": 14551,
@@ -118,15 +118,15 @@
     "with_obs_wasm": "async_channel_l3.wasm",
     "without_obs_wasm": "async_channel_l3_no_obs.wasm",
     "erased_obs_stmts": 25,
-    "with_obs_raw_bytes": 26019,
-    "without_obs_raw_bytes": 26019,
-    "with_obs_gzip_bytes": 11139,
-    "without_obs_gzip_bytes": 11139,
+    "with_obs_raw_bytes": 25991,
+    "without_obs_raw_bytes": 25991,
+    "with_obs_gzip_bytes": 11120,
+    "without_obs_gzip_bytes": 11120,
     "raw_diff_bytes": 0,
     "gzip_diff_bytes": 0,
-    "with_obs_sha256": "21da7339a76030344df15624893e4f8aab8719156931c2294d149cd0b1256a85",
-    "without_obs_sha256": "21da7339a76030344df15624893e4f8aab8719156931c2294d149cd0b1256a85",
+    "with_obs_sha256": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76",
+    "without_obs_sha256": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76",
     "sha256_identical": true,
-    "wasm_bench_full_l0_l1_l2_bytes": 28034
+    "wasm_bench_full_l0_l1_l2_bytes": 28006
   }
 }

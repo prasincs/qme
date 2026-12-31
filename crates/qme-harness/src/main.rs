@@ -686,6 +686,20 @@ impl CompileSafetyFlags {
     }
 }
 
+/// Returns the value following the flag at `args[i]`, or prints `requirement` as a CLI error.
+fn flag_value<'a>(
+    bin_name: &str,
+    args: &'a [String],
+    i: usize,
+    requirement: &str,
+) -> Option<&'a String> {
+    let value = args.get(i + 1);
+    if value.is_none() {
+        eprintln!("{bin_name} error: {requirement}");
+    }
+    value
+}
+
 /// Shared CLI dispatch entrypoint invoked by both `qme` and `qme-harness`.
 pub fn run_cli(bin_name: &str) -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -720,8 +734,9 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 1;
                     }
                     "--viz-html" => {
-                        let Some(out) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--viz-html` requires an output path");
+                        let Some(out) =
+                            flag_value(bin_name, &args, i, "`--viz-html` requires an output path")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         opts.viz_html = Some(PathBuf::from(out));
@@ -763,10 +778,12 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "-o" | "--out" => {
-                        let Some(out) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `-o`/`--out` requires an output `.html` path"
-                            );
+                        let Some(out) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`-o`/`--out` requires an output `.html` path",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         out_path = Some(PathBuf::from(out));
@@ -831,10 +848,12 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 }
                 match args[i].as_str() {
                     "--backend" => {
-                        let Some(b) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--backend` requires `rust` or `cranelift`"
-                            );
+                        let Some(b) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--backend` requires `rust` or `cranelift`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         if b != "rust" && b != "cranelift" {
@@ -847,10 +866,12 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--opt-level" => {
-                        let Some(level) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--opt-level` requires `none`, `speed`, or `speed_and_size`"
-                            );
+                        let Some(level) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--opt-level` requires `none`, `speed`, or `speed_and_size`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         if let Err(err) = validate_opt_level(level) {
@@ -861,38 +882,48 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--emit-rust" => {
-                        let Some(out) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--emit-rust` requires an output `.rs` path"
-                            );
+                        let Some(out) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--emit-rust` requires an output `.rs` path",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         opts.emit_rust = Some(PathBuf::from(out));
                         i += 2;
                     }
                     "--emit-obj" => {
-                        let Some(out) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--emit-obj` requires an output `.o` path"
-                            );
+                        let Some(out) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--emit-obj` requires an output `.o` path",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         emit_obj = Some(PathBuf::from(out));
                         i += 2;
                     }
                     "--out" | "-o" => {
-                        let Some(out) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `-o`/`--out` requires an output binary path"
-                            );
+                        let Some(out) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`-o`/`--out` requires an output binary path",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         opts.out_bin = Some(PathBuf::from(out));
                         i += 2;
                     }
                     "--int-width" => {
-                        let Some(width) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--int-width` requires `i64` or `i128`");
+                        let Some(width) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--int-width` requires `i64` or `i128`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         opts.int_width = match width.as_str() {
@@ -908,8 +939,9 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--entry" => {
-                        let Some(fn_name) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--entry` requires a function name");
+                        let Some(fn_name) =
+                            flag_value(bin_name, &args, i, "`--entry` requires a function name")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         opts.entry = Some(fn_name.clone());
@@ -920,10 +952,12 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 1;
                     }
                     "--export" => {
-                        let Some(list) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--export` requires a comma-separated list of function names"
-                            );
+                        let Some(list) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--export` requires a comma-separated list of function names",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         opts.exports
@@ -931,8 +965,12 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--target" => {
-                        let Some(target) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--target` requires `native` or `wasm32`");
+                        let Some(target) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--target` requires `native` or `wasm32`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         match target.as_str() {
@@ -1056,20 +1094,24 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 }
                 match args[i].as_str() {
                     "--backend" => {
-                        let Some(b) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--backend` requires `eval`, `cranelift`, or `rust`"
-                            );
+                        let Some(b) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--backend` requires `eval`, `cranelift`, or `rust`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         backend = b.clone();
                         i += 2;
                     }
                     "--opt-level" => {
-                        let Some(level) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--opt-level` requires `none`, `speed`, or `speed_and_size`"
-                            );
+                        let Some(level) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--opt-level` requires `none`, `speed`, or `speed_and_size`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         if let Err(err) = validate_opt_level(level) {
@@ -1080,16 +1122,21 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--entry" => {
-                        let Some(fn_name) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--entry` requires a function name");
+                        let Some(fn_name) =
+                            flag_value(bin_name, &args, i, "`--entry` requires a function name")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         entry = Some(fn_name.clone());
                         i += 2;
                     }
                     "--int-width" => {
-                        let Some(width) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--int-width` requires `i64` or `i128`");
+                        let Some(width) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--int-width` requires `i64` or `i128`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         int_width = match width.as_str() {
@@ -1219,8 +1266,8 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                 let mut i = 3usize;
                 while i < args.len() {
                     if args[i] == "--prompt" {
-                        let Some(text) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--prompt` requires text");
+                        let Some(text) = flag_value(bin_name, &args, i, "`--prompt` requires text")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         prompt_text = Some(text.as_str());
@@ -1250,26 +1297,30 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
             while i < args.len() {
                 match args[i].as_str() {
                     "--record-jsonl" => {
-                        let Some(path) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--record-jsonl` requires a file path");
+                        let Some(path) =
+                            flag_value(bin_name, &args, i, "`--record-jsonl` requires a file path")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         opts.record_jsonl = Some(PathBuf::from(path));
                         i += 2;
                     }
                     "--label" => {
-                        let Some(label) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--label` requires a run label");
+                        let Some(label) =
+                            flag_value(bin_name, &args, i, "`--label` requires a run label")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         opts.label = Some(label.clone());
                         i += 2;
                     }
                     "--decision" => {
-                        let Some(dec) = args.get(i + 1) else {
-                            eprintln!(
-                                "{bin_name} error: `--decision` requires `KEEP` or `DISCARD`"
-                            );
+                        let Some(dec) = flag_value(
+                            bin_name,
+                            &args,
+                            i,
+                            "`--decision` requires `KEEP` or `DISCARD`",
+                        ) else {
                             return ExitCode::FAILURE;
                         };
                         if dec != "KEEP" && dec != "DISCARD" {
@@ -1282,8 +1333,9 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                         i += 2;
                     }
                     "--scorecard" => {
-                        let Some(path) = args.get(i + 1) else {
-                            eprintln!("{bin_name} error: `--scorecard` requires a file path");
+                        let Some(path) =
+                            flag_value(bin_name, &args, i, "`--scorecard` requires a file path")
+                        else {
                             return ExitCode::FAILURE;
                         };
                         opts.scorecard = Some(PathBuf::from(path));

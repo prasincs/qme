@@ -3,10 +3,10 @@
 //
 // Validates Axis A (Representation / Modular-Reduction Polymorphism):
 // - ONE Cooley-Tukey / Gentleman-Sande butterfly implementation (`ntt_forward`, `ntt_inverse`, `poly_mul_ntt`)
-// - Parameterized over `comptime` modular reduction strategy:
-//     * `RED_EXACT = 0`      : algebraic `((x % q) + q) % q` reference
-//     * `RED_BARRETT = 1`    : division-free Barrett reduction via `carry_split(x * mu, k)`
-//     * `RED_MONTGOMERY = 2` : division-free Montgomery reduction via `carry_split` (AVX2/NEON/RVV target)
+// - Parameterized over a `Reduction` strategy whose variants carry their own constants:
+//     * `Reduction::Plain`      : algebraic `((x % q) + q) % q` reference
+//     * `Reduction::Barrett`    : division-free Barrett reduction via `carry_split(x * mu, k)`
+//     * `Reduction::Montgomery` : division-free Montgomery reduction via `carry_split` (AVX2/NEON/RVV target)
 // - ZERO hardcoded shifts or target intrinsics; `carry_split` lowers to `vpmulhw` (AVX2) or `vmulh` (RVV 1.0).
 
 spec NegacyclicNttSpec {
@@ -117,29 +117,37 @@ fn reduce_montgomery(t: Int, q: Int, r: Nat, q_inv: Int) -> Int {
   return u;
 }
 
-// Single polymorphic modular multiplication dispatched on `comptime` `red_mode`:
-//   0 = Exact algebraic `%`
-//   1 = Barrett (division-free)
-//   2 = Montgomery (division-free, matches AVX2/NEON/RVV Kyber kernels)
-fn mod_mul_poly(
-  a: Int,
-  b: Int,
-  q: Int,
-  red_mode: Int,
-  k_or_r: Nat,
-  aux: Int,
-  r2_mod_q: Int,
-) -> Int {
-  let prod: Int = a * b;
+// Reduction strategy. Each variant carries exactly the precomputed constants it needs.
+enum Reduction {
+  Plain,
+  Barrett(Nat, Int),          // (k, mu)
+  Montgomery(Nat, Int, Int),  // (r, q_inv, r2_mod_q)
+}
+
+// Decodes the integer selector of the public `poly_mul_ntt` entry point (0 = plain, 1 = Barrett,
+// 2 = Montgomery). The refinement rejects any other value, so the last arm is Montgomery only.
+fn reduction_for(q: Int, red_mode: { m: Int | m >= 0 && m <= 2 }) -> Reduction {
   if red_mode == 0 {
-    return mod_norm(prod, q);
+    return Reduction::Plain;
   }
   if red_mode == 1 {
-    return reduce_barrett(prod, q, k_or_r, aux);
+    return Reduction::Barrett(28, barrett_mu(q, 28));
   }
-  // Montgomery domain: multiply by R^2 to convert product back to standard residue
-  let mont_ab: Int = reduce_montgomery(prod, q, k_or_r, aux);
-  return reduce_montgomery(mont_ab * r2_mod_q, q, k_or_r, aux);
+  return Reduction::Montgomery(16, montgomery_q_inv(q, 16), montgomery_r2(q, 16));
+}
+
+// Single polymorphic modular multiplication dispatched on the `Reduction` strategy.
+fn mod_mul_poly(a: Int, b: Int, q: Int, red: Reduction) -> Int {
+  let prod: Int = a * b;
+  return match red {
+    Reduction::Plain => mod_norm(prod, q),
+    Reduction::Barrett(k, mu) => reduce_barrett(prod, q, k, mu),
+    Reduction::Montgomery(r, q_inv, r2_mod_q) => {
+      // Montgomery domain: multiply by R^2 to convert product back to standard residue
+      let mont_ab: Int = reduce_montgomery(prod, q, r, q_inv);
+      reduce_montgomery(mont_ab * r2_mod_q, q, r, q_inv)
+    }
+  };
 }
 
 // ============================================================================
@@ -162,10 +170,7 @@ fn ntt_forward(
   q: Int,
   psi: Int,
   log_n: Nat,
-  red_mode: Int,
-  k_or_r: Nat,
-  aux: Int,
-  r2_mod_q: Int,
+  red: Reduction,
 ) -> unique Array<Int, n> {
   let n: Nat = input.len();
   let mut a: unique Array<Int, n> = Array::fill(n, 0);
@@ -174,12 +179,12 @@ fn ntt_forward(
   let mut psi_pow: Int = 1;
   for i in 0..n {
     let br: Nat = bit_reverse(i, log_n);
-    let twisted: Int = mod_mul_poly(mod_norm(input[i], q), psi_pow, q, red_mode, k_or_r, aux, r2_mod_q);
+    let twisted: Int = mod_mul_poly(mod_norm(input[i], q), psi_pow, q, red);
     a = a.set_inplace(br, twisted);
-    psi_pow = mod_mul_poly(psi_pow, psi, q, red_mode, k_or_r, aux, r2_mod_q);
+    psi_pow = mod_mul_poly(psi_pow, psi, q, red);
   }
 
-  let root_w: Int = mod_mul_poly(psi, psi, q, red_mode, k_or_r, aux, r2_mod_q);
+  let root_w: Int = mod_mul_poly(psi, psi, q, red);
   let mut len: Int = 2;
   while len <= n {
     proof { decreases n + 1 - len; }
@@ -191,7 +196,7 @@ fn ntt_forward(
       let mut w: Int = 1;
       for j in 0..half {
         let u: Int = a[start + j];
-        let v: Int = mod_mul_poly(a[start + j + half], w, q, red_mode, k_or_r, aux, r2_mod_q);
+        let v: Int = mod_mul_poly(a[start + j + half], w, q, red);
         let mut s: Int = u + v;
         if s >= q {
           s = s - q;
@@ -202,14 +207,14 @@ fn ntt_forward(
         }
         a = a.set_inplace(start + j, s);
         a = a.set_inplace(start + j + half, d);
-        w = mod_mul_poly(w, wlen, q, red_mode, k_or_r, aux, r2_mod_q);
+        w = mod_mul_poly(w, wlen, q, red);
       }
       start = start + len;
     }
     len = len * 2;
   }
 
-  obs { #probe(n, q, red_mode); }
+  obs { #probe(n, q, red); }
   return a;
 }
 
@@ -219,10 +224,7 @@ fn ntt_inverse(
   q: Int,
   psi: Int,
   log_n: Nat,
-  red_mode: Int,
-  k_or_r: Nat,
-  aux: Int,
-  r2_mod_q: Int,
+  red: Reduction,
 ) -> unique Array<Int, n> {
   let n: Nat = spec_in.len();
   let mut a: unique Array<Int, n> = Array::fill(n, 0);
@@ -232,7 +234,7 @@ fn ntt_inverse(
   }
 
   let psi_inv: Int = mod_inv_prime(psi, q);
-  let omega_inv: Int = mod_mul_poly(psi_inv, psi_inv, q, red_mode, k_or_r, aux, r2_mod_q);
+  let omega_inv: Int = mod_mul_poly(psi_inv, psi_inv, q, red);
 
   let mut len: Int = 2;
   while len <= n {
@@ -245,7 +247,7 @@ fn ntt_inverse(
       let mut w: Int = 1;
       for j in 0..half {
         let u: Int = a[start + j];
-        let v: Int = mod_mul_poly(a[start + j + half], w, q, red_mode, k_or_r, aux, r2_mod_q);
+        let v: Int = mod_mul_poly(a[start + j + half], w, q, red);
         let mut s: Int = u + v;
         if s >= q {
           s = s - q;
@@ -256,7 +258,7 @@ fn ntt_inverse(
         }
         a = a.set_inplace(start + j, s);
         a = a.set_inplace(start + j + half, d);
-        w = mod_mul_poly(w, wlen, q, red_mode, k_or_r, aux, r2_mod_q);
+        w = mod_mul_poly(w, wlen, q, red);
       }
       start = start + len;
     }
@@ -267,10 +269,10 @@ fn ntt_inverse(
   let n_inv: Int = mod_inv_prime(n, q);
   let mut psi_inv_pow: Int = 1;
   for i in 0..n {
-    let scaled: Int = mod_mul_poly(a[i], n_inv, q, red_mode, k_or_r, aux, r2_mod_q);
-    let untwisted: Int = mod_mul_poly(scaled, psi_inv_pow, q, red_mode, k_or_r, aux, r2_mod_q);
+    let scaled: Int = mod_mul_poly(a[i], n_inv, q, red);
+    let untwisted: Int = mod_mul_poly(scaled, psi_inv_pow, q, red);
     a = a.set_inplace(i, untwisted);
-    psi_inv_pow = mod_mul_poly(psi_inv_pow, psi_inv, q, red_mode, k_or_r, aux, r2_mod_q);
+    psi_inv_pow = mod_mul_poly(psi_inv_pow, psi_inv, q, red);
   }
   return a;
 }
@@ -282,26 +284,19 @@ fn poly_mul_ntt(
   q: Int,
   psi: Int,
   log_n: Nat,
-  red_mode: Int,
+  red_mode: { m: Int | m >= 0 && m <= 2 },
 ) -> unique Array<Int, n> {
   let n: Nat = a.len();
   // Select comptime parameters for chosen modular reduction strategy
-  let mut k_or_r: Nat = 28;
-  let mut aux: Int = barrett_mu(q, 28);
-  let mut r2_mod_q: Int = 0;
-  if red_mode == 2 {
-    k_or_r = 16;
-    aux = montgomery_q_inv(q, 16);
-    r2_mod_q = montgomery_r2(q, 16);
-  }
+  let red: Reduction = reduction_for(q, red_mode);
 
-  let fa: unique Array<Int, n> = ntt_forward(a, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
-  let fb: unique Array<Int, n> = ntt_forward(b, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
+  let fa: unique Array<Int, n> = ntt_forward(a, q, psi, log_n, red);
+  let fb: unique Array<Int, n> = ntt_forward(b, q, psi, log_n, red);
   let mut fc: unique Array<Int, n> = Array::fill(n, 0);
   for i in 0..n {
-    fc = fc.set_inplace(i, mod_mul_poly(fa[i], fb[i], q, red_mode, k_or_r, aux, r2_mod_q));
+    fc = fc.set_inplace(i, mod_mul_poly(fa[i], fb[i], q, red));
   }
-  return ntt_inverse(fc, q, psi, log_n, red_mode, k_or_r, aux, r2_mod_q);
+  return ntt_inverse(fc, q, psi, log_n, red);
 }
 
 // Zero-arg demo on real Kyber prime q = 3329 (N = 8, psi = 17^16 mod 3329 = 2642):

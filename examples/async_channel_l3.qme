@@ -529,6 +529,17 @@ zoom_chain AsyncChannelFullChain <=[LIVE] {
 }
 
 // === TESTS & DEMO HARNESS (OUTSIDE L0 LOC) ===
+// Batch driver state machine, one transition per scheduler step:
+//   Producer -> Consumer  send the next item, or close the sender once all are sent
+//   Consumer -> Producer  receive an item, or park on an empty channel
+//   Consumer -> Done      EOF observed: the channel is closed and drained
+//   Done                  leave the batch loop
+enum DriverTurn {
+  Producer,
+  Consumer,
+  Done,
+}
+
 fn channel_l0_encode_item(idx: Nat) -> Int {
   return (idx + 1) * 10 + (idx % 7);
 }
@@ -540,87 +551,76 @@ fn channel_l0_run_batch(cap: Nat, n_items: Nat) -> (Int, Int, Bool) {
   let mut cons_idx: Nat = 0;
   let mut sent_sum: Int = 0;
   let mut recv_sum: Int = 0;
-  let mut tx_closed: Bool = false;
-  let mut eof_seen: Bool = false;
   let mut fifo_ok: Bool = true;
-  let mut turn: Nat = 0;
+  let mut turn: DriverTurn = DriverTurn::Producer;
   let max_steps: Nat = n_items * 6 + safe_cap * 4 + 16;
 
   for step in 0..max_steps {
-    if !eof_seen {
-      if turn == 0 {
+    match turn {
+      DriverTurn::Producer => {
         if prod_idx < n_items {
           let payload: Int = channel_l0_encode_item(prod_idx);
           let (ch1, act): (unique ChannelL0, FiberAction) = channel_l0_producer_step(ch, payload);
           ch = ch1;
-          let progressed: Bool = match act {
-            FiberAction::Sent(v) => v == payload,
+          match act {
+            FiberAction::Sent(v) => {
+              if v == payload {
+                sent_sum = sent_sum + payload;
+                prod_idx = prod_idx + 1;
+              }
+            }
             FiberAction::ParkedSender(v) => {
               if v != payload {
                 fifo_ok = false;
               }
-              false
             }
             FiberAction::ClosedSend(_) => {
               fifo_ok = false;
-              false
             }
-            _ => false,
+            _ => {}
           };
-          if progressed {
-            sent_sum = sent_sum + payload;
-            prod_idx = prod_idx + 1;
-          }
         } else {
-          if !tx_closed {
+          if !ch.closed {
             ch = channel_l0_close_tx(ch);
-            tx_closed = true;
           }
         }
-        turn = 1;
-      } else {
+        turn = DriverTurn::Consumer;
+      }
+      DriverTurn::Consumer => {
         let (ch2, act2): (unique ChannelL0, FiberAction) = channel_l0_consumer_step(ch);
         ch = ch2;
-        let mut got_item: Bool = false;
-        let mut got_val: Int = 0;
-        let mut saw_eof: Bool = false;
-        let tag: Int = match act2 {
+        turn = DriverTurn::Producer;
+        match act2 {
           FiberAction::Recvd(v) => {
-            got_val = v;
-            got_item = true;
-            1
+            if v != channel_l0_encode_item(cons_idx) {
+              fifo_ok = false;
+            }
+            recv_sum = recv_sum + v;
+            cons_idx = cons_idx + 1;
           }
-          FiberAction::ParkedReceiver => 0,
+          FiberAction::ParkedReceiver => {}
           FiberAction::Eof => {
-            saw_eof = true;
-            2
+            turn = DriverTurn::Done;
           }
-          _ => -1,
-        };
-        if got_item {
-          let expected: Int = channel_l0_encode_item(cons_idx);
-          if got_val != expected {
+          _ => {
             fifo_ok = false;
           }
-          recv_sum = recv_sum + got_val;
-          cons_idx = cons_idx + 1;
-        }
-        if saw_eof {
-          eof_seen = true;
-        }
-        if tag < 0 {
-          fifo_ok = false;
-        }
-        turn = 0;
+        };
       }
-      obs { #probe(step, prod_idx, cons_idx); }
-    }
+      DriverTurn::Done => {
+        break;
+      }
+    };
+    obs { #probe(step, prod_idx, cons_idx); }
   }
 
+  let eof_seen: Bool = match turn {
+    DriverTurn::Done => true,
+    _ => false,
+  };
   let st: ChannelStats = channel_l0_stats(ch);
   let all_ok: Bool = fifo_ok
     && eof_seen
-    && tx_closed
     && prod_idx == n_items
     && cons_idx == n_items
     && sent_sum == recv_sum

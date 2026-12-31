@@ -919,6 +919,17 @@ fn wave5_builtins_and_textmate_qtt_grade_precedence() {
     let src = "fn demo(n: Int) -> Int = range(0, n) |> filter(|x| x > 0) |> map(|x| x * 2) |> take(5) |> sum;\n";
     let _ = server.handle_message(&json!({
         "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "rootUri": "file:///ws" }
+    }));
+    let _ = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    }));
+    let _ = server.handle_message(&json!({
+        "jsonrpc": "2.0",
         "method": "textDocument/didOpen",
         "params": { "textDocument": { "uri": uri, "version": 1, "text": src } }
     }));
@@ -989,4 +1000,72 @@ fn lsp_utf8_emoji_comment_semantic_tokens_column_alignment() {
     );
 }
 
+/// Sends one request (with `id`) or, when `id` is `None`, one notification.
+fn send(server: &mut LspServer, id: Option<u64>, method: &str) -> Vec<Value> {
+    let mut msg = json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": { "textDocument": { "uri": "file:///ws/life.qme", "version": 1, "text": "" } }
+    });
+    if let Some(id) = id {
+        msg["id"] = json!(id);
+    }
+    server.handle_message(&msg)
+}
 
+#[test]
+fn lsp_request_before_initialize_is_server_not_initialized() {
+    let mut server = LspServer::new();
+    for method in ["textDocument/hover", "shutdown", "no/such/method"] {
+        let resp = send(&mut server, Some(1), method);
+        assert_eq!(resp.len(), 1, "{method}");
+        assert_eq!(resp[0]["id"], 1);
+        assert_eq!(resp[0]["error"]["code"], -32002, "{method}");
+    }
+    // Notifications are dropped, including `initialize`/`shutdown` sent without an id.
+    for method in ["textDocument/didOpen", "initialized", "initialize", "shutdown"] {
+        assert!(send(&mut server, None, method).is_empty(), "{method}");
+    }
+    assert!(!server.is_shutdown());
+    assert!(!server.should_exit());
+
+    // The server still initializes and serves normally afterwards.
+    let init = send(&mut server, Some(2), "initialize");
+    assert_eq!(init[0]["result"]["serverInfo"]["name"], "qme-lsp");
+    let open = send(&mut server, None, "textDocument/didOpen");
+    assert_eq!(open[0]["method"], "textDocument/publishDiagnostics");
+}
+
+#[test]
+fn lsp_request_after_shutdown_is_invalid_and_exit_is_honoured() {
+    let mut server = LspServer::new();
+    send(&mut server, Some(1), "initialize");
+    assert!(send(&mut server, Some(2), "shutdown")[0]["result"].is_null());
+
+    for method in ["textDocument/hover", "initialize", "shutdown"] {
+        let resp = send(&mut server, Some(3), method);
+        assert_eq!(resp.len(), 1, "{method}");
+        assert_eq!(resp[0]["error"]["code"], -32600, "{method}");
+    }
+    assert!(send(&mut server, None, "textDocument/didOpen").is_empty());
+    assert!(server.is_shutdown());
+    assert!(!server.should_exit());
+
+    assert!(send(&mut server, None, "exit").is_empty());
+    assert!(server.should_exit());
+    assert!(server.is_shutdown());
+}
+
+#[test]
+fn lsp_exit_without_shutdown_is_honoured_in_every_state() {
+    let mut server = LspServer::new();
+    assert!(send(&mut server, None, "exit").is_empty());
+    assert!(server.should_exit());
+    assert!(!server.is_shutdown());
+
+    let mut server = LspServer::new();
+    send(&mut server, Some(1), "initialize");
+    assert!(send(&mut server, None, "exit").is_empty());
+    assert!(server.should_exit());
+    assert!(!server.is_shutdown());
+}

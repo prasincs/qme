@@ -3,9 +3,9 @@
 //
 // Validates Axis A (Sparse Format + Algebraic Semiring Polymorphism):
 // - ONE semiring combine kernel (`sr_zero`, `sr_add`, `sr_mul`) supporting 3 algebraic semirings:
-//     * `SR_ARITH = 0`     : (+, *)    — classic SpMV / PageRank
-//     * `SR_TROPICAL = 1`  : (min, +)  — Bellman-Ford shortest-path relaxation
-//     * `SR_BOOLEAN = 2`   : (or, and) — BFS frontier reachability
+//     * `Semiring::Arith`    : (+, *)    — classic SpMV / PageRank
+//     * `Semiring::Tropical` : (min, +)  — Bellman-Ford shortest-path relaxation
+//     * `Semiring::Boolean`  : (or, and) — BFS frontier reachability
 // - Executed identically across 3 distinct storage representations:
 //     * `spmv_dense`   : Dense N x N adjacency matrix
 //     * `spmv_csr`     : Compressed Sparse Row (`row_ptr`, `col_idx`, `vals`)
@@ -17,62 +17,73 @@
 //   Tarjan SCC, Union-Find path compression) do NOT map to SIMD format polymorphism; in Core-QME
 //   they instead use Axis C (`unique` Perceus arena indices) + Axis B (`zoom` invariant proofs).
 
+enum Semiring {
+  Arith,     // (+, *)
+  Tropical,  // (min, +)
+  Boolean,   // (or, and)
+}
+
 spec GraphSemiringSpec {
   predicate valid_dims(n: Nat, x: Seq<Int>) :=
     n > 0 && x.len() == n;
 
-  op semiring_mv(sr: Int, n: Nat, x: Seq<Int>) -> Seq<Int>
+  op semiring_mv(sr: Semiring, n: Nat, x: Seq<Int>) -> Seq<Int>
     ensures res.len() == n;
 }
 
 // ============================================================================
-// 1. Pure `TS` `comptime` Semiring Algebra (0 = (+,*), 1 = (min,+), 2 = (or,and))
+// 1. Pure `TS` `comptime` Semiring Algebra
 // ============================================================================
 
 comptime fn inf_sentinel() -> Int {
   return 1000000000;
 }
 
-comptime fn sr_zero(sr: Int) -> Int {
-  if sr == 1 {
-    return inf_sentinel();
-  }
-  return 0;
+comptime fn sr_zero(sr: Semiring) -> Int {
+  return match sr {
+    Semiring::Arith => 0,
+    Semiring::Tropical => inf_sentinel(),
+    Semiring::Boolean => 0,
+  };
 }
 
-fn sr_add(sr: Int, a: Int, b: Int) -> Int {
-  if sr == 0 {
-    return a + b;
-  }
-  if sr == 1 {
-    if a < b {
-      return a;
+fn sr_add(sr: Semiring, a: Int, b: Int) -> Int {
+  return match sr {
+    Semiring::Arith => a + b,
+    Semiring::Tropical => {
+      if a < b {
+        return a;
+      }
+      return b;
     }
-    return b;
-  }
-  // Boolean semiring: logical OR on {0, 1}
-  if a != 0 || b != 0 {
-    return 1;
-  }
-  return 0;
+    Semiring::Boolean => {
+      // Logical OR on {0, 1}
+      if a != 0 || b != 0 {
+        return 1;
+      }
+      return 0;
+    }
+  };
 }
 
-fn sr_mul(sr: Int, edge_w: Int, x_val: Int) -> Int {
-  if sr == 0 {
-    return edge_w * x_val;
-  }
-  if sr == 1 {
-    let inf: Int = inf_sentinel();
-    if edge_w >= inf || x_val >= inf {
-      return inf;
+fn sr_mul(sr: Semiring, edge_w: Int, x_val: Int) -> Int {
+  return match sr {
+    Semiring::Arith => edge_w * x_val,
+    Semiring::Tropical => {
+      let inf: Int = inf_sentinel();
+      if edge_w >= inf || x_val >= inf {
+        return inf;
+      }
+      return edge_w + x_val;
     }
-    return edge_w + x_val;
-  }
-  // Boolean semiring: logical AND on {0, 1}
-  if edge_w != 0 && x_val != 0 {
-    return 1;
-  }
-  return 0;
+    Semiring::Boolean => {
+      // Logical AND on {0, 1}
+      if edge_w != 0 && x_val != 0 {
+        return 1;
+      }
+      return 0;
+    }
+  };
 }
 
 // ============================================================================
@@ -81,7 +92,7 @@ fn sr_mul(sr: Int, edge_w: Int, x_val: Int) -> Int {
 
 // Format 1: Dense N x N matrix (`no_edge` entries store `sr_zero(sr)`).
 fn spmv_dense(
-  sr: Int,
+  sr: Semiring,
   n: Nat,
   mat: unique Array<Int, nn>,
   x: unique Array<Int, n>,
@@ -101,7 +112,7 @@ fn spmv_dense(
 
 // Format 2: Compressed Sparse Row (CSR) — O(nnz), ideal for irregular power-law graphs.
 fn spmv_csr(
-  sr: Int,
+  sr: Semiring,
   n: Nat,
   row_ptr: unique Array<Int, np1>,
   col_idx: unique Array<Int, nnz>,
@@ -126,7 +137,7 @@ fn spmv_csr(
 
 // Format 3: ELLPACK (N x width, padded with col == -1) — regular stride for AVX2 / RVV 1.0 gathers!
 fn spmv_ellpack(
-  sr: Int,
+  sr: Semiring,
   n: Nat,
   width: Nat,
   ell_cols: unique Array<Int, nw>,
@@ -206,13 +217,13 @@ fn demo_graph_semiring_formats() -> (Bool, Bool) {
   x = x.set_inplace(2, 5);
   x = x.set_inplace(3, 9);
 
-  let yd0: unique Array<Int, 4> = spmv_dense(0, n, dense_arith, x);
-  let yc0: unique Array<Int, 4> = spmv_csr(0, n, row_ptr, col_idx, vals, x);
-  let ye0: unique Array<Int, 4> = spmv_ellpack(0, n, 2, ell_cols, ell_vals, x);
+  let yd0: unique Array<Int, 4> = spmv_dense(Semiring::Arith, n, dense_arith, x);
+  let yc0: unique Array<Int, 4> = spmv_csr(Semiring::Arith, n, row_ptr, col_idx, vals, x);
+  let ye0: unique Array<Int, 4> = spmv_ellpack(Semiring::Arith, n, 2, ell_cols, ell_vals, x);
 
-  let yd1: unique Array<Int, 4> = spmv_dense(1, n, dense_trop, x);
-  let yc1: unique Array<Int, 4> = spmv_csr(1, n, row_ptr, col_idx, vals, x);
-  let ye1: unique Array<Int, 4> = spmv_ellpack(1, n, 2, ell_cols, ell_vals, x);
+  let yd1: unique Array<Int, 4> = spmv_dense(Semiring::Tropical, n, dense_trop, x);
+  let yc1: unique Array<Int, 4> = spmv_csr(Semiring::Tropical, n, row_ptr, col_idx, vals, x);
+  let ye1: unique Array<Int, 4> = spmv_ellpack(Semiring::Tropical, n, 2, ell_cols, ell_vals, x);
 
   let mut ok_arith: Bool = true;
   let mut ok_trop: Bool = true;

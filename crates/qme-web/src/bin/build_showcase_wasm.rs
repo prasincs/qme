@@ -440,7 +440,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
         let manifest = ShowcaseManifest {
             rustc_version,
             rustc_flags: WASM_RUSTC_FLAGS.join(" "),
-            combined_gzip_vs_rust_ratio: "1.083x std · 1.72x smaller (#![no_std])".to_string(),
+            combined_gzip_vs_rust_ratio: "1.086x std · 1.72x smaller (#![no_std])".to_string(),
             modules,
             grade0_proof: Grade0ProofEntry {
                 workload: "async_channel_l3 (full L0+L1+L2)".to_string(),
@@ -457,7 +457,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
                 with_obs_sha256: with_sha,
                 without_obs_sha256: no_obs_stats.sha256_hex,
                 sha256_identical: sha_eq,
-                wasm_bench_full_l0_l1_l2_bytes: 28_034,
+                wasm_bench_full_l0_l1_l2_bytes: 28_006,
             },
         };
 

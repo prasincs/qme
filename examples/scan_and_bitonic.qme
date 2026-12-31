@@ -2,7 +2,7 @@
 // Domain: Data-Parallel Algorithms, GPU Warps, and SIMD Register Sorting Networks
 //
 // Validates Axis A (Topology Polymorphism):
-// 1. Exclusive Prefix-Scan parameterized over any associative monoid (`0=Sum`, `1=Max`, `2=Xor`):
+// 1. Exclusive Prefix-Scan parameterized over an associative `Monoid` (`Sum`, `Max`, `Xor`):
 //      - `scan_sequential`: O(n) sequential fold (scalar spec)
 //      - `scan_blelloch`  : O(n) work / O(log n) depth parallel Blelloch up-sweep + down-sweep tree!
 // 2. Data-Oblivious Bitonic Sorting Network (`bitonic_sort`):
@@ -14,11 +14,17 @@
 //   do NOT derive from a sorting network via horizontal scheduling — they instead share ONE
 //   Vertical `zoom` spec (`SortedPermutationSpec`), using Bitonic networks for small leaves.
 
+enum Monoid {
+  Sum,
+  Max,
+  Xor,
+}
+
 spec PrefixScanSpec {
   predicate power_of_two(n: Nat) :=
     n > 0 && (n & (n - 1)) == 0;
 
-  op exclusive_scan(monoid: Int, xs: Seq<Int>) -> Seq<Int>
+  op exclusive_scan(monoid: Monoid, xs: Seq<Int>) -> Seq<Int>
     ensures res.len() == xs.len();
 }
 
@@ -31,27 +37,28 @@ spec SortedPermutationSpec {
 }
 
 // ============================================================================
-// 1. Pure `TS` `comptime` Associative Monoid Descriptors (0=Sum, 1=Max, 2=Xor)
+// 1. Pure `TS` `comptime` Associative Monoid Descriptors
 // ============================================================================
 
-comptime fn monoid_id(m: Int) -> Int {
-  if m == 1 {
-    return -1000000000;
-  }
-  return 0;
+comptime fn monoid_id(m: Monoid) -> Int {
+  return match m {
+    Monoid::Sum => 0,
+    Monoid::Max => -1000000000,
+    Monoid::Xor => 0,
+  };
 }
 
-fn monoid_op(m: Int, a: Int, b: Int) -> Int {
-  if m == 0 {
-    return a + b;
-  }
-  if m == 1 {
-    if a > b {
-      return a;
+fn monoid_op(m: Monoid, a: Int, b: Int) -> Int {
+  return match m {
+    Monoid::Sum => a + b,
+    Monoid::Max => {
+      if a > b {
+        return a;
+      }
+      return b;
     }
-    return b;
-  }
-  return a ^ b;
+    Monoid::Xor => a ^ b,
+  };
 }
 
 // ============================================================================
@@ -59,7 +66,7 @@ fn monoid_op(m: Int, a: Int, b: Int) -> Int {
 // ============================================================================
 
 // Topology 1: Scalar sequential exclusive prefix scan.
-fn scan_sequential(monoid: Int, xs: unique Array<Int, n>) -> unique Array<Int, n> {
+fn scan_sequential(monoid: Monoid, xs: unique Array<Int, n>) -> unique Array<Int, n> {
   let n: Nat = xs.len();
   let mut out: unique Array<Int, n> = Array::fill(n, monoid_id(monoid));
   let mut acc: Int = monoid_id(monoid);
@@ -72,7 +79,7 @@ fn scan_sequential(monoid: Int, xs: unique Array<Int, n>) -> unique Array<Int, n
 
 // Topology 2: Blelloch parallel tree scan (up-sweep reduce + down-sweep distribute).
 // Every inner loop at stride `step` is 100% data-independent (GPU warp / RVV / AVX-512 friendly!).
-fn scan_blelloch(monoid: Int, xs: unique Array<Int, n>) -> unique Array<Int, n> {
+fn scan_blelloch(monoid: Monoid, xs: unique Array<Int, n>) -> unique Array<Int, n> {
   let n: Nat = xs.len();
   let mut buf: unique Array<Int, n> = xs;
   if n == 0 {
@@ -157,6 +164,18 @@ fn bitonic_sort(xs: unique Array<Int, n>) -> unique Array<Int, n> {
   return a;
 }
 
+fn scans_agree(monoid: Monoid, xs: unique Array<Int, 8>) -> Bool {
+  let s1: unique Array<Int, 8> = scan_sequential(monoid, xs);
+  let s2: unique Array<Int, 8> = scan_blelloch(monoid, xs);
+  let mut ok: Bool = true;
+  for i in 0..8 {
+    if s1[i] != s2[i] {
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 // Zero-arg demo: verifies Blelloch == Sequential across Sum/Max/Xor AND Bitonic sort ascending!
 fn demo_scan_and_bitonic() -> (Bool, Bool) {
   let mut xs: unique Array<Int, 8> = Array::fill(8, 0);
@@ -169,16 +188,10 @@ fn demo_scan_and_bitonic() -> (Bool, Bool) {
   xs = xs.set_inplace(6, 3);
   xs = xs.set_inplace(7, 4);
 
-  let mut scan_ok: Bool = true;
-  for m in 0..3 {
-    let s1: unique Array<Int, 8> = scan_sequential(m, xs);
-    let s2: unique Array<Int, 8> = scan_blelloch(m, xs);
-    for i in 0..8 {
-      if s1[i] != s2[i] {
-        scan_ok = false;
-      }
-    }
-  }
+  let sum_ok: Bool = scans_agree(Monoid::Sum, xs);
+  let max_ok: Bool = scans_agree(Monoid::Max, xs);
+  let xor_ok: Bool = scans_agree(Monoid::Xor, xs);
+  let scan_ok: Bool = sum_ok && max_ok && xor_ok;
 
   let sorted: unique Array<Int, 8> = bitonic_sort(xs);
   let mut sort_ok: Bool = true;

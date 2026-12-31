@@ -3,12 +3,18 @@
 //
 // Validates Axis A (Tree-Layout Polymorphism — ZERO `Box`, ZERO Pointers!):
 //   ONE logical `lower_bound(tree, target)` semantics across 3 radically different flat layouts:
-//     * `LAYOUT_SORTED    = 0`: standard sorted array (baseline)
-//     * `LAYOUT_EYTZINGER = 1`: 1-indexed Eytzinger BFS implicit binary tree (`left = 2*i, right = 2*i+1`)
+//     * `TreeLayout::Sorted`   : standard sorted array (baseline)
+//     * `TreeLayout::Eytzinger`: 1-indexed Eytzinger BFS implicit binary tree (`left = 2*i, right = 2*i+1`)
 //                               — branchless prefetch-friendly, 3-5x faster in L2/L3 cache!
-//     * `LAYOUT_BTREE4    = 2`: 4-ary SIMD flat B-Tree (4 contiguous keys per node `[k0,k1,k2,k3]`,
+//     * `TreeLayout::Btree4`   : 4-ary SIMD flat B-Tree (4 contiguous keys per node `[k0,k1,k2,k3]`,
 //                               child `c` at `5*node + 1 + c`) — 1 AVX2/NEON/RVV compare per level!
 //   All 3 layouts share ONE vertical `zoom` edge to `OrderedLookupSpec`!
+
+enum TreeLayout {
+  Sorted,
+  Eytzinger,
+  Btree4,
+}
 
 spec OrderedLookupSpec {
   predicate is_sorted(xs: Seq<Int>) :=
@@ -192,15 +198,13 @@ fn lower_bound_btree4(tree: unique Array<Int, cap>, n: Nat, target: Int) -> Int 
   return best;
 }
 
-// Unified layout-polymorphic lookup dispatcher (0=Sorted, 1=Eytzinger, 2=4-ary B-Tree).
-fn lookup_tree_poly(layout: Int, buf: unique Array<Int, m>, n: Nat, target: Int) -> Int {
-  if layout == 0 {
-    return lower_bound_sorted(buf, target);
-  }
-  if layout == 1 {
-    return lower_bound_eytzinger(buf, n, target);
-  }
-  return lower_bound_btree4(buf, n, target);
+// Unified layout-polymorphic lookup dispatcher.
+fn lookup_tree_poly(layout: TreeLayout, buf: unique Array<Int, m>, n: Nat, target: Int) -> Int {
+  return match layout {
+    TreeLayout::Sorted => lower_bound_sorted(buf, target),
+    TreeLayout::Eytzinger => lower_bound_eytzinger(buf, n, target),
+    TreeLayout::Btree4 => lower_bound_btree4(buf, n, target),
+  };
 }
 
 // Zero-arg demo: verifies Sorted == Eytzinger == 4-ary SIMD B-Tree across 25 sorted keys!
@@ -218,9 +222,9 @@ fn demo_boxless_tree_layouts() -> (Bool, Bool) {
   let mut eq_b4: Bool = true;
   for probe in 0..60 {
     let target: Int = probe * 2 - 25;
-    let r_sorted: Int = lookup_tree_poly(0, xs, n, target);
-    let r_eytz: Int = lookup_tree_poly(1, eytz, n, target);
-    let r_b4: Int = lookup_tree_poly(2, b4, n, target);
+    let r_sorted: Int = lookup_tree_poly(TreeLayout::Sorted, xs, n, target);
+    let r_eytz: Int = lookup_tree_poly(TreeLayout::Eytzinger, eytz, n, target);
+    let r_b4: Int = lookup_tree_poly(TreeLayout::Btree4, b4, n, target);
     if r_eytz != r_sorted {
       eq_eytz = false;
     }

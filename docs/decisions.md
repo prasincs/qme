@@ -523,3 +523,23 @@ Status legend:
 - **Backtrack / Migration Path:**
   - Reducing `SIEVE_LAYOUT_VARIANTS` to the default layout restores the previous single-layout measurement.
 
+
+---
+
+## ADR-034: Implicit State Machines Made Explicit (LSP Lifecycle, Example Selectors, Channel Driver, Gate 2 Retry)
+- **Decision ID & Status:** `ADR-034` — **Accepted (Reversible)**
+- **Context & Tradeoff:** A scan for state encoded in integers, booleans and counters found nine candidates. Seven are resolved here; behaviour is unchanged except where stated.
+  1. **Language-server lifecycle (`lsp.rs`) — behaviour change.** Three booleans (`initialized` was written but never read) became one `Lifecycle` enum enforced at the top of `handle_message`. The server previously answered requests before `initialize` and after `shutdown`; it now returns `-32002` (ServerNotInitialized) and `-32600` (InvalidRequest) respectively, drops stray notifications, and honours `exit` in every state. Still open: `exit` without a prior `shutdown` exits successfully, where the protocol asks for exit code `1`.
+  2. **`examples/roaring_bitmap.qme`:** the integer tag in element 0 of a flat array became `enum Container { ArrayC, BitmapC, RunC }` carrying only its own payload; 13 tag branches and the `2 +` offsets are gone. The file grew from 566 to 603 lines (per-variant helpers) and SMT discharges fell from 43 to 23.
+  3. **`examples/async_channel_l3.qme`:** the batch driver's `turn` counter, `tx_closed`/`eof_seen` flags and integer action tag became `enum DriverTurn { Producer, Consumer, Done }` with each `FiberAction` handled in its own arm. The driver is outside the counted L0 region; the zoom ratio (`29.38x`), 51 SMT discharges and badges are unchanged.
+  4. **`examples/{ntt_kyber,graph_semiring,scan_and_bitonic,tree_layout_poly}.qme`:** integer selectors became `Reduction`, `Semiring`, `Monoid` and `TreeLayout`. `Reduction`'s variants carry their own constants, replacing three mode-dependent parameters. `poly_mul_ntt` keeps an integer mode at its public entry (refined to `0..=2`, decoded once) because the Wasm benchmark calls it that way.
+  5. **`examples/blood_json_parser.qme`:** magic byte values and stack frame kinds became `comptime` constants that fold back to the same literals; the compiled parser function is unchanged.
+  6. **Gate 2 `--work-gib` retry (`gate2.rs`)** returns one `WorkGibRetryOutcome` instead of driving the loop with two booleans; **CLI flag parsing (`main.rs`)** shares one `flag_value` helper across 20 sites. Messages and exit codes are unchanged.
+  - No speed-up was measured for any of these; none was claimed.
+- **Found, not fixed here:**
+  1. `<<` wraps silently in compiled code: `roaring_bitmap.qme` computes `1 << 64` at the default 64-bit width and prints `(true, false, true)` where the evaluator prints `(true, true, true)`. This is the shift gap noted under `ADR-030`.
+  2. `qme check` does not enforce exhaustiveness for tuple matches over enums (`match (a, b)`); only `rustc` rejects a missing arm.
+  3. `blood_json_parser.qme` benchmarks at about `1.29x` hand-written Rust, against the `0.95x–1.07x` recorded in `ADR-026`. No test asserts it; the cause is unconfirmed.
+- **Deferred:** the checker's `Binding` lifecycle flags and its parallel scope stacks (candidates 6 and 7), which touch the soundness core and need their own change.
+- **Backtrack / Migration Path:**
+  - Each item is an independent, behaviour-preserving edit (the LSP change excepted) and can be reverted file by file.
