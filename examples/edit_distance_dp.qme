@@ -36,7 +36,7 @@ fn dp_cell(up: Int, left: Int, diag: Int, eq: Bool) -> Int {
 }
 
 // Schedule 1: Full (m+1) x (n+1) 2D table (O(m*n) space, sequential row-major).
-fn edit_distance_full_table(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+fn edit_distance_full_table(a: local Array<Int, m>, b: local Array<Int, n>) -> Int {
   let m: Nat = a.len();
   let n: Nat = b.len();
   let cols: Nat = n + 1;
@@ -62,7 +62,7 @@ fn edit_distance_full_table(a: unique Array<Int, m>, b: unique Array<Int, n>) ->
 }
 
 // Schedule 2: O(n) space rolling 2-row `unique` buffer (Perceus in-place reuse, zero allocation per row).
-fn edit_distance_rolling(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+fn edit_distance_rolling(a: local Array<Int, m>, b: local Array<Int, n>) -> Int {
   let m: Nat = a.len();
   let n: Nat = b.len();
   let cols: Nat = n + 1;
@@ -91,7 +91,7 @@ fn edit_distance_rolling(a: unique Array<Int, m>, b: unique Array<Int, n>) -> In
 
 // Schedule 3: Anti-diagonal wavefront schedule (`d = i + j`), directly vectorizable on AVX2/NEON/RVV!
 // Every inner iteration along anti-diagonal `d` reads ONLY diagonals `d - 1` and `d - 2` (zero hazards).
-fn edit_distance_wavefront(a: unique Array<Int, m>, b: unique Array<Int, n>) -> Int {
+fn edit_distance_wavefront(a: local Array<Int, m>, b: local Array<Int, n>) -> Int {
   let m: Nat = a.len();
   let n: Nat = b.len();
   let cols: Nat = n + 1;

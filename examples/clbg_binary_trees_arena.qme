@@ -49,9 +49,9 @@ fn make_tree_into(
 
 // Read-only recursive tree checksum: counts total nodes reachable from `id`.
 // Never mutates `arena` -> native backend lowers `arena` to zero-copy `&[TreeNode]`!
-fn check_tree(arena: unique Array<TreeNode, cap>, id: U32) -> Int {
+fn check_tree(arena: local Array<TreeNode, cap>, id: U32) -> Int {
   let none: U32 = 4294967295;
-  let node: TreeNode = arena[id];
+  let node: local TreeNode = arena[id];
   if node.left == none {
     return 1;
   }

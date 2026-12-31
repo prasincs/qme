@@ -87,7 +87,7 @@ fn init_solar_system() -> unique Array<Float, 35> {
 }
 
 // Computes exact mechanical energy (kinetic + gravitational potential) across all 5 bodies.
-fn energy(s: Array<Float, 35>) -> Float {
+fn energy(s: local Array<Float, 35>) -> Float {
   let mut e: Float = 0.0;
   for i in 0..5 {
     let vx: Float = s[15 + i];
