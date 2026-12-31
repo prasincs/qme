@@ -1,7 +1,7 @@
 {
   "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "rustc_flags": "--edition=2021 --target=wasm32-unknown-unknown --crate-type=cdylib -C opt-level=z -C lto=fat -C panic=abort -C strip=symbols",
-  "combined_gzip_vs_rust_ratio": "1.086x std · 1.72x smaller (#![no_std])",
+  "combined_gzip_vs_rust_ratio": "1.095x std · 1.69x smaller (#![no_std])",
   "modules": [
     {
       "id": "sieve_of_eratosthenes",
@@ -16,10 +16,10 @@
       "erased_obs_stmts": 1,
       "folded_comptime_calls": 0,
       "raw_bytes": 15704,
-      "gzip_bytes": 6481,
+      "gzip_bytes": 6483,
       "code_section_bytes": 14046,
       "rust_gzip_ref_bytes": 6431,
-      "sha256_hex": "2512eb1b2ef813a69ef16b1b3b85d197d293b12d1f03d86a3796df50711c96d5"
+      "sha256_hex": "e1777dce4e43a54d299099e22fa99b8b025efeda079c3a017e5a52096826bc77"
     },
     {
       "id": "fe25519_mul",
@@ -37,7 +37,7 @@
       "gzip_bytes": 9791,
       "code_section_bytes": 21127,
       "rust_gzip_ref_bytes": 9056,
-      "sha256_hex": "cff2df862212aa5b54b437ef541733e7ae2767d64e8f39aadc0cdf9934115fe4"
+      "sha256_hex": "26a5f463eb90832917a756cfb0e70b7f45d33cbc6a0a8a6b3b3a01f138717a92"
     },
     {
       "id": "aes256_consttime",
@@ -51,11 +51,11 @@
       "description": "8-plane bitsliced constant-time AES-256 with static `secret` branch/index/div taint enforcement.",
       "erased_obs_stmts": 2,
       "folded_comptime_calls": 0,
-      "raw_bytes": 26875,
-      "gzip_bytes": 10013,
-      "code_section_bytes": 22502,
+      "raw_bytes": 26879,
+      "gzip_bytes": 10037,
+      "code_section_bytes": 22504,
       "rust_gzip_ref_bytes": 10090,
-      "sha256_hex": "26a65c4e97ce0acb8b608ef9983426698940396edf69357ee43d8df9416fb963"
+      "sha256_hex": "53ed48a59f837a710f1eee58d0b2dcff2734e9e2369b98adb8049688338ca77f"
     },
     {
       "id": "async_channel_l3",
@@ -73,7 +73,7 @@
       "gzip_bytes": 11120,
       "code_section_bytes": 23156,
       "rust_gzip_ref_bytes": null,
-      "sha256_hex": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76"
+      "sha256_hex": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff"
     },
     {
       "id": "effect_handler_bench",
@@ -124,8 +124,8 @@
     "without_obs_gzip_bytes": 11120,
     "raw_diff_bytes": 0,
     "gzip_diff_bytes": 0,
-    "with_obs_sha256": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76",
-    "without_obs_sha256": "428458e9550015668b00113c7869689b11360e69930500c99e1bbe50dbebbb76",
+    "with_obs_sha256": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff",
+    "without_obs_sha256": "93066e4c286fcbeacddf964e8997d11b5b01d69dfa96ab0ae8da65e963aaabff",
     "sha256_identical": true,
     "wasm_bench_full_l0_l1_l2_bytes": 28006
   }

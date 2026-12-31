@@ -2624,6 +2624,38 @@ impl FnLowerer<'_, '_> {
             BinOp::BitAnd => Ok((common, ClVal::Scalar(self.builder.ins().band(li, ri)))),
             BinOp::BitOr => Ok((common, ClVal::Scalar(self.builder.ins().bor(li, ri)))),
             BinOp::BitXor => Ok((common, ClVal::Scalar(self.builder.ins().bxor(li, ri)))),
+            // `x << k` is `x * 2^k` and `x >> k` is floor division (as in `eval.rs` and the
+            // solver). Machine shifts mask the amount and drop bits, so: a negative amount
+            // traps, `<<` traps if any bit is lost, and `>>` past the width sign-fills.
+            BinOp::Shl | BinOp::Shr if self.overflow_trap => {
+                let ir_ty = self.builder.func.dfg.value_type(li);
+                let bits = i64::from(ir_ty.bits());
+                if !unsigned {
+                    let neg = self.builder.ins().icmp_imm_s(IntCC::SignedLessThan, ri, 0);
+                    self.emit_overflow_trap(neg)?;
+                }
+                let past = self.builder.ins().icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, ri, bits);
+                if matches!(op, BinOp::Shl) {
+                    self.emit_overflow_trap(past)?;
+                    let res = self.builder.ins().ishl(li, ri);
+                    let back = if unsigned {
+                        self.builder.ins().ushr(res, ri)
+                    } else {
+                        self.builder.ins().sshr(res, ri)
+                    };
+                    let lost = self.builder.ins().icmp(IntCC::NotEqual, back, li);
+                    self.emit_overflow_trap(lost)?;
+                    Ok((common, ClVal::Scalar(res)))
+                } else {
+                    let (shifted, fill) = if unsigned {
+                        (self.builder.ins().ushr(li, ri), self.builder.ins().iconst(ir_ty, 0))
+                    } else {
+                        (self.builder.ins().sshr(li, ri), self.builder.ins().sshr_imm_s(li, bits - 1))
+                    };
+                    let res = self.builder.ins().select(past, fill, shifted);
+                    Ok((common, ClVal::Scalar(res)))
+                }
+            }
             BinOp::Shl => Ok((common, ClVal::Scalar(self.builder.ins().ishl(li, ri)))),
             BinOp::Shr => {
                 let res = if unsigned {

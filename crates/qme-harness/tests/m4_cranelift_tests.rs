@@ -1021,3 +1021,37 @@ fn cranelift_adr030_integer_overflow_traps_instead_of_wrapping() {
     assert_eq!(run.exit_code, 0, "{}", run.stderr);
     assert_eq!(run.stdout.trim(), (i64::MAX - 3_037_000_499_i64 * 3_037_000_499).to_string());
 }
+
+/// ADR-030: Cranelift shifts follow mathematical semantics (`<<` traps on lost bits or an
+/// amount past the width, `>>` sign-fills) instead of masking the shift amount.
+#[test]
+fn cranelift_adr030_shifts_trap_or_sign_fill_instead_of_masking() {
+    let fns = "fn shl(x: Int, k: Int) -> Int { x << k }\nfn shr(x: Int, k: Int) -> Int { x >> k }\n";
+    for (name, body) in [
+        ("demo_shl64", "shl(1, 64)"),
+        ("demo_shl63", "shl(1, 63)"),
+        ("demo_shl_lost", "shl(3, 62)"),
+        ("demo_shl_neg", "shl(1, 0 - 1)"),
+        ("demo_shr_neg", "shr(1, 0 - 1)"),
+    ] {
+        let src = format!("{fns}fn {name}() -> Int {{\n  {body}\n}}\n");
+        let run = compile_and_run_cranelift(&src, Some(name)).expect("compile");
+        assert_eq!(run.signal, None, "{name}: {}", run.stderr);
+        assert_eq!(run.exit_code, 101, "{name}: stdout={} stderr={}", run.stdout, run.stderr);
+        assert!(run.stdout.trim().is_empty(), "{name}: no value may be observed");
+    }
+    for (name, body, expected) in [
+        ("demo_shl_ok", "shl(1, 62)", (1_i64 << 62).to_string()),
+        ("demo_shl_negval", "shl(0 - 1, 3)", "-8".to_string()),
+        ("demo_shr_floor", "shr(0 - 8, 1)", "-4".to_string()),
+        ("demo_shr_past", "shr(5, 64)", "0".to_string()),
+        ("demo_shr_past_neg", "shr(0 - 5, 64)", "-1".to_string()),
+        ("demo_shr_huge", "shr(5, 1000)", "0".to_string()),
+    ] {
+        let src = format!("{fns}fn {name}() -> Int {{\n  {body}\n}}\n");
+        let run = compile_and_run_cranelift(&src, Some(name)).expect("compile");
+        assert_eq!(run.exit_code, 0, "{name}: {}", run.stderr);
+        assert_eq!(run.stdout.trim(), expected, "{name}");
+    }
+}
+

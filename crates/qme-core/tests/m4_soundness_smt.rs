@@ -1006,4 +1006,76 @@ fn unbounded(a: Int) -> Int {
         assert!(proven(direct), "control: the same expression is provable outside a thunk");
         assert!(!proven(thunked), "range proofs must not be recorded inside `thunk(..)`");
     }
+
+    const SHIFT_SRC: &str = "fn shl(x: Int, k: Int) -> Int { x << k }\nfn shr(x: Int, k: Int) -> Int { x >> k }\n";
+
+    /// `x << k` is `x * 2^k` and `x >> k` is floor division. A machine shift masks its amount
+    /// (`1 << 64 == 1` on x86-64) and drops bits, so compiled code must trap or sign-fill.
+    #[test]
+    fn shifts_agree_with_mathematical_semantics_or_trap() {
+        let b = "std::hint::black_box";
+        let ok = compile_and_run_src(
+            SHIFT_SRC,
+            "shift_ok",
+            &format!(
+                "println!(\"{{}} {{}} {{}} {{}} {{}} {{}} {{}}\", shl({b}(1), 62), shl({b}(-1), 3), shl({b}(0), 63), shr({b}(-8), 1), shr({b}(5), 64), shr({b}(-5), 64), shr({b}(5), 1000));"
+            ),
+            OverflowMode::Trap,
+        );
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&ok.stdout).trim(),
+            format!("{} -8 0 -4 0 -1 0", 1_i64 << 62)
+        );
+        for (tag, call) in [
+            ("shl63", "shl(B(1), 63)"),
+            ("shl64", "shl(B(1), 64)"),
+            ("shl_lost", "shl(B(3), 62)"),
+            ("shl_neg_amt", "shl(B(1), -1)"),
+            ("shr_neg_amt", "shr(B(1), -1)"),
+        ] {
+            let body = format!("println!(\"{{}}\", {});", call.replace("B(", &format!("{b}(")));
+            let out = compile_and_run_src(SHIFT_SRC, tag, &body, OverflowMode::Trap);
+            assert!(!out.status.success() && out.stdout.is_empty(), "`{call}` must trap");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("integer overflow"), "{call}");
+        }
+    }
+
+    /// Regression: `roaring_bitmap.qme` computes `1 << 64`. At 64-bit width the compiled demo
+    /// used to print `(true, false, true)` (a silently wrong `runOptimize`); it must now abort,
+    /// and at 128-bit width it must agree with the evaluator.
+    #[test]
+    fn roaring_shift_past_width_aborts_at_i64_and_matches_eval_at_i128() {
+        use qme_core::codegen_rust::IntWidth;
+        let src = fs::read_to_string(repo_root().join("examples/roaring_bitmap.qme")).expect("read");
+        let run = |width: IntWidth, tag: &str| {
+            let opts = RustCodegenOptions { int_width: width, ..RustCodegenOptions::default() };
+            let emitted = emit_rust_binary_source(
+                &src,
+                "println!(\"{:?}\", demo_roaring_containers());",
+                &opts,
+            )
+            .expect("emit");
+            let dir = std::env::temp_dir().join(format!("qme_roar_{tag}_{}", std::process::id()));
+            fs::create_dir_all(&dir).expect("temp dir");
+            let (rs, bin) = (dir.join("m.rs"), dir.join("m"));
+            fs::write(&rs, &emitted.rust_source).expect("write rs");
+            let rustc = Command::new("rustc")
+                .args(["-C", "opt-level=3", "--edition=2024", "-o"])
+                .arg(&bin)
+                .arg(&rs)
+                .output()
+                .expect("spawn rustc");
+            assert!(rustc.status.success(), "rustc: {}", String::from_utf8_lossy(&rustc.stderr));
+            let out = Command::new(&bin).output().expect("run");
+            let _ = fs::remove_dir_all(&dir);
+            out
+        };
+        let narrow = run(IntWidth::I64, "i64");
+        assert!(!narrow.status.success() && narrow.stdout.is_empty(), "i64 must abort, not answer");
+        assert!(String::from_utf8_lossy(&narrow.stderr).contains("integer overflow"));
+        let wide = run(IntWidth::I128, "i128");
+        assert!(wide.status.success(), "{}", String::from_utf8_lossy(&wide.stderr));
+        assert_eq!(String::from_utf8_lossy(&wide.stdout).trim(), "(true, true, true)");
+    }
 }

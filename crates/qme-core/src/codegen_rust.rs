@@ -4065,6 +4065,11 @@ impl<'a> RustEmitter<'a> {
                         };
                         Ok(format!("{f}({l}, {r})"))
                     }
+                    // `x << k` means `x * 2^k` and `x >> k` means floor division: a machine
+                    // shift that loses bits or masks its amount would disagree with both
+                    // `eval.rs` and the solver, so it traps (or sign-fills) instead.
+                    BinOp::Shl if self.trap() => Ok(format!("__qme_shl({l}, {r})")),
+                    BinOp::Shr if self.trap() => Ok(format!("__qme_shr({l}, {r})")),
                     _ => Ok(format!("(({l}) {op} ({r}))")),
                 }
             }
@@ -9857,6 +9862,47 @@ fn __qme_sub<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qsub(b) }
 fn __qme_mul<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qmul(b) }
 #[inline(always)]
 fn __qme_neg<A: __QmeNeg>(a: A) -> A::Output { a.__qneg() }
+pub trait __QmeShift: Sized {
+    /// `self * 2^k` if it fits, else `None`.
+    fn __qshl(self, k: u32) -> Option<Self>;
+    /// `floor(self / 2^k)`; an amount past the width yields the sign fill (0 or -1).
+    fn __qshr(self, k: u32) -> Self;
+}
+macro_rules! __qme_shift_int {
+    ($($t:ty)*) => {$(
+        impl __QmeShift for $t {
+            #[inline(always)]
+            fn __qshl(self, k: u32) -> Option<$t> {
+                match self.checked_shl(k) {
+                    Some(r) if (r >> k) == self => Some(r),
+                    _ => None,
+                }
+            }
+            #[inline(always)]
+            fn __qshr(self, k: u32) -> $t {
+                match self.checked_shr(k) {
+                    Some(r) => r,
+                    None => (self >> (<$t>::BITS - 1)) >> 1,
+                }
+            }
+        }
+    )*};
+}
+__qme_shift_int!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
+#[inline(always)]
+fn __qme_shl<A: __QmeShift, B: TryInto<u32>>(a: A, b: B) -> A {
+    match b.try_into() {
+        Ok(k) => match a.__qshl(k) { Some(v) => v, None => __qme_overflow() },
+        Err(_) => __qme_overflow(),
+    }
+}
+#[inline(always)]
+fn __qme_shr<A: __QmeShift, B: TryInto<u32>>(a: A, b: B) -> A {
+    match b.try_into() {
+        Ok(k) => a.__qshr(k),
+        Err(_) => __qme_overflow(),
+    }
+}
 "#;
 
 #[cfg(test)]

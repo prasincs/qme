@@ -468,8 +468,9 @@ Status legend:
   - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
 - **Assumptions / Backtrack Triggers:**
   1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller that violates one can still drive a proven-in-range operation out of range. Wasm exports built with `--export` validate them at the boundary (`ADR-032`); a native test harness calling emitted Rust directly, and the legacy single `qme_entry` export, do not.
-  2. Not yet covered: `<<` shifting bits out, narrowing `as` coercions between fixed-width types, and streams' synthesized accumulators (always trapping, never elided).
-  3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
+  2. Shifts follow the same rule: `x << k` means `x * 2^k` and traps if a bit is lost or `k` is negative or past the width; `x >> k` is floor division and sign-fills past the width (machine shifts mask the amount, so `1 << 64` was `1`). `roaring_bitmap.qme` relied on that wrap at 64-bit width and printed a wrong result; it now aborts there and agrees with the evaluator at `--int-width i128`. Shift checks are never elided by range proofs yet.
+  3. Not yet covered: narrowing `as` coercions between fixed-width types. Streams' synthesized accumulators always trap and are never elided.
+  4. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
 - **Backtrack / Migration Path:**
   - Elision is an optimization layered on trapping: clearing `proven_no_overflow` restores check-everything behaviour without touching soundness. `OverflowMode` and `--overflow` are additive.
 
@@ -536,10 +537,11 @@ Status legend:
   5. **`examples/blood_json_parser.qme`:** magic byte values and stack frame kinds became `comptime` constants that fold back to the same literals; the compiled parser function is unchanged.
   6. **Gate 2 `--work-gib` retry (`gate2.rs`)** returns one `WorkGibRetryOutcome` instead of driving the loop with two booleans; **CLI flag parsing (`main.rs`)** shares one `flag_value` helper across 20 sites. Messages and exit codes are unchanged.
   - No speed-up was measured for any of these; none was claimed.
-- **Found, not fixed here:**
-  1. `<<` wraps silently in compiled code: `roaring_bitmap.qme` computes `1 << 64` at the default 64-bit width and prints `(true, false, true)` where the evaluator prints `(true, true, true)`. This is the shift gap noted under `ADR-030`.
+- **Assumptions / Backtrack Triggers:**
+  1. `<<` wrapped silently in compiled code: `roaring_bitmap.qme` computes `1 << 64` at the default 64-bit width and printed `(true, false, true)` where the evaluator prints `(true, true, true)`. Fixed in the following change (shifts now trap; see `ADR-030` assumption 2).
   2. `qme check` does not enforce exhaustiveness for tuple matches over enums (`match (a, b)`); only `rustc` rejects a missing arm.
   3. `blood_json_parser.qme` benchmarks at about `1.29x` hand-written Rust, against the `0.95x–1.07x` recorded in `ADR-026`. No test asserts it; the cause is unconfirmed.
-- **Deferred:** the checker's `Binding` lifecycle flags and its parallel scope stacks (candidates 6 and 7), which touch the soundness core and need their own change.
+  4. Deferred: the checker's `Binding` lifecycle flags and its parallel scope stacks (candidates 6 and 7), which touch the soundness core and need their own change.
+  5. Items 1–3 above were found by this work rather than assumed; 2 and 3 remain open. Trigger to revisit the enum conversions: a measured slowdown in any converted example.
 - **Backtrack / Migration Path:**
   - Each item is an independent, behaviour-preserving edit (the LSP change excepted) and can be reverted file by file.
