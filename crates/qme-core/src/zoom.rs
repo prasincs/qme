@@ -414,6 +414,19 @@ pub fn canonical_m3_channel_zoom_edges() -> Vec<ZoomEdge> {
     ]
 }
 
+/// Status label for an explicit `zoom` edge or chain that passed `qme check`.
+///
+/// The checker validates the contract's *structure*: layers resolve, `invariant`/`witness`
+/// terms are pure `Prop_0` over real bindings, badges compose without laundering, `once`
+/// handles are lexically discharged, and collapsed handlers are context-local. It does NOT
+/// prove that the source refines the target; that proof lives in `proofs/SemanticZoom/` and is
+/// not derived from the `.qme` source. The label therefore must not say `VERIFIED`.
+pub const ZOOM_CONTRACT_STATUS: &str = "CONTRACT-CHECKED";
+
+/// One-line caveat shown next to [`ZOOM_CONTRACT_STATUS`].
+pub const ZOOM_CONTRACT_CAVEAT: &str =
+    "structure checked; refinement proof is not machine-linked to this source";
+
 #[cfg(test)]
 mod tests {
     use super::*;

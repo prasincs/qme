@@ -1,0 +1,76 @@
+// QME Wasm host interface demo: one generation of a toroidal cellular automaton (B3/S23).
+//
+// The grid lives in the HOST (a browser canvas, a test harness). This module:
+//   - imports `host_cell` / `host_set_cell` as real Wasm imports (`extern fn`),
+//   - exports `life_step` and `life_neighbours` as Wasm functions (`--export`).
+//
+// Build:  qme build examples/wasm_host_life.qme --target wasm32 \
+//             --export life_step,life_neighbours -o life.wasm
+//
+// Every value that crosses the boundary is validated by generated glue before this code
+// sees it: `w`/`h` outside `1..=256` trap, and so does a host that answers `host_cell` with
+// anything other than 0 or 1. Inside, the checker can therefore rely on those refinements.
+
+extern fn host_cell(i: Nat) -> { c: Nat | c <= 1 };
+extern fn host_set_cell(i: Nat, alive: Bool);
+
+// Live neighbours of cell (x, y) on a w-by-h torus, read from a snapshot.
+fn neighbours_in(
+  w: { w: Nat | 1 <= w && w <= 256 },
+  h: { h: Nat | 1 <= h && h <= 256 },
+  cells: Array<Int, n>,
+  x: Nat,
+  y: Nat,
+) -> Int {
+  let left: Nat = (x + w - 1) % w;
+  let right: Nat = (x + 1) % w;
+  let up: Nat = (y + h - 1) % h;
+  let down: Nat = (y + 1) % h;
+  cells[up * w + left] + cells[up * w + x] + cells[up * w + right]
+    + cells[y * w + left] + cells[y * w + right]
+    + cells[down * w + left] + cells[down * w + x] + cells[down * w + right]
+}
+
+fn snapshot(
+  w: { w: Nat | 1 <= w && w <= 256 },
+  h: { h: Nat | 1 <= h && h <= 256 },
+) -> unique Array<Int, n> {
+  let n: Nat = w * h;
+  let mut cells: unique Array<Int, n> = Array::fill(n, 0);
+  for i in 0..n {
+    cells = cells.set_inplace(i, host_cell(i));
+  }
+  cells
+}
+
+// Exported: live-neighbour count of one cell (lets the host draw a heat map).
+fn life_neighbours(
+  w: { w: Nat | 1 <= w && w <= 256 },
+  h: { h: Nat | 1 <= h && h <= 256 },
+  x: Nat,
+  y: Nat,
+) -> Int {
+  let cells: unique Array<Int, n> = snapshot(w, h);
+  neighbours_in(w, h, cells, x % w, y % h)
+}
+
+// Exported: advance the host's grid by one generation; returns the new population.
+fn life_step(
+  w: { w: Nat | 1 <= w && w <= 256 },
+  h: { h: Nat | 1 <= h && h <= 256 },
+) -> Nat {
+  let cells: unique Array<Int, n> = snapshot(w, h);
+  let mut population: Nat = 0;
+  for y in 0..h {
+    for x in 0..w {
+      let around: Int = neighbours_in(w, h, cells, x, y);
+      let alive: Bool = cells[y * w + x] == 1;
+      let next: Bool = around == 3 || (alive && around == 2);
+      host_set_cell(y * w + x, next);
+      if next {
+        population = population + 1;
+      }
+    }
+  }
+  population
+}

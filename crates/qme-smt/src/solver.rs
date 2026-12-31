@@ -261,6 +261,19 @@ impl OxizSolver {
     /// - NEVER trusts an unverified `oxiz-solver` `Unsat`: any missing/failed/invalid
     ///   certificate downgrades fail-closed to [`SmtVerdict::Unknown`].
     pub fn solve_vc(&self, vc: &RefinementVc) -> SmtVerdict {
+        // `oxiz` is untrusted and computes over machine-word rationals: constants near
+        // `i64::MAX` make it panic on internal overflow. A solver crash is not a proof, so it
+        // downgrades fail-closed to `Unknown` instead of taking the checker down with it.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.solve_vc_inner(vc))) {
+            Ok(verdict) => verdict,
+            Err(_) => kernel::reject_unchecked_unsat(
+                SmtTelemetry::new(format!("oxiz-solver-{OXIZ_CRATE_VERSION}+farkas-kernel"), 0, 0),
+                "untrusted solver panicked (internal arithmetic overflow); no certificate",
+            ),
+        }
+    }
+
+    fn solve_vc_inner(&self, vc: &RefinementVc) -> SmtVerdict {
         let backend = format!("oxiz-solver-{OXIZ_CRATE_VERSION}+farkas-kernel");
         let obligations = match vc.obligations() {
             Ok(obls) if !obls.is_empty() => obls,

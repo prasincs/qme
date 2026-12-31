@@ -270,8 +270,10 @@ pub fn render_qme_report_html_with_options(
         for ch in &report.verified_chains {
             let _ = writeln!(
                 s,
-                "<p class=\"meta\"><span class=\"pill pill-ok\">VERIFIED CHAIN: {}</span> (ts_lifts_under_live = <code>{}</code>)</p>",
+                "<p class=\"meta\"><span class=\"pill pill-warn\">{} CHAIN: {}</span> {} (ts_lifts_under_live = <code>{}</code>)</p>",
+                qme_core::zoom::ZOOM_CONTRACT_STATUS,
                 escape_xml(&ch.composite_badge().to_string()),
+                qme_core::zoom::ZOOM_CONTRACT_CAVEAT,
                 ch.used_ts_lift_under_live()
             );
             s.push_str(&render_zoom_lattice_svg(ch.edges()));
@@ -352,7 +354,7 @@ pub fn render_qme_report_html_with_options(
     <section><h2>2. Inferred Debug Zoom (Obs_0 — Zero Boilerplate)</h2>{debug_zoom_html}</section>
     <section><h2>3. Ownership &amp; 3-Axis Mode Graph</h2>{mode_svg}{collapsed_shared_html}</section>
     <section><h2>4. Lexical Effect &amp; Control-Flow Linearity Tree</h2>{effect_svg}</section>
-    <section><h2>5. Opt-In Verified Semantic Zoom (Prop_0)</h2>{zoom_section}</section>
+    <section><h2>5. Opt-In Semantic Zoom Contracts (Prop_0)</h2>{zoom_section}</section>
     <section><h2>6. Checked Source</h2><pre>{source_esc}</pre></section>
   </main>
 </body>
