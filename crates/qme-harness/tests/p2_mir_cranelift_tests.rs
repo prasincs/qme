@@ -316,3 +316,236 @@ fn mir_loops_if_else_and_recursive_fib_match_eval() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "610");
 }
+
+#[test]
+fn mir_u8_nat_shift_right_ge_bit_width_returns_zero() {
+    use qme_core::codegen_rust::IntWidth;
+    use qme_core::mir::{MirBlock, MirFunction, MirModule, MirParam, MirType};
+    use qme_core::modes::Mode;
+    use qme_core::qtt::Grade;
+
+    let mir = MirModule {
+        int_width: IntWidth::I64,
+        structs: vec![],
+        enums: vec![],
+        functions: vec![MirFunction {
+            name: "u8_div_256".to_string(),
+            type_params: vec![],
+            params: vec![MirParam {
+                name: "x".to_string(),
+                ty: MirType::U8,
+                grade: Grade::Omega,
+                mode: Mode::global_shared(),
+            }],
+            ret_ty: MirType::U8,
+            body: MirBlock {
+                stmts: vec![MirStmt::Return {
+                    value: MirExpr::Binary {
+                        op: MirBinOp::NatShiftRight(8),
+                        overflow: None,
+                        lhs: Box::new(MirExpr::Var("x".to_string(), MirType::U8)),
+                        rhs: Box::new(MirExpr::Int(256, MirType::Int(IntWidth::I64))),
+                        ty: MirType::U8,
+                    },
+                }],
+                tail_expr: None,
+                ty: MirType::Unit,
+            },
+        }],
+    };
+
+    for x in [0, 1, 42, 127, 255] {
+        let res = run_mir_fn_i64(&mir, "u8_div_256", &[x]).expect("run u8_div_256");
+        assert_eq!(
+            res.exit_code, 0,
+            "u8_div_256({x}) exited {} stderr={}",
+            res.exit_code, res.stderr
+        );
+        assert_eq!(
+            res.value_i64,
+            Some(0),
+            "u8_div_256({x}) must return 0, got {:?}",
+            res.value_i64
+        );
+    }
+
+    // Also test end-to-end through `lower_checked` if `x: U8; x / 256` lowers directly.
+    let src = r#"
+        fn u8_div_256_src(x: U8) -> U8 {
+            return x / 256;
+        }
+    "#;
+    let (_prog, lowered_mir) = lower_checked(src);
+    for x in [1, 42, 255] {
+        let res = run_mir_fn_i64(&lowered_mir, "u8_div_256_src", &[x]).expect("run u8_div_256_src");
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            res.value_i64,
+            Some(0),
+            "u8_div_256_src({x}) must return 0, got {:?}",
+            res.value_i64
+        );
+    }
+}
+
+#[test]
+fn mir_diverging_if_condition_returns_cleanly() {
+    use qme_core::codegen_rust::IntWidth;
+    use qme_core::mir::{MirBlock, MirFunction, MirModule, MirType};
+
+    // Represents `if ({ return 7; }) { 1 } else { 2 }` returning 7 cleanly.
+    let mir = MirModule {
+        int_width: IntWidth::I64,
+        structs: vec![],
+        enums: vec![],
+        functions: vec![MirFunction {
+            name: "div_if_cond".to_string(),
+            type_params: vec![],
+            params: vec![],
+            ret_ty: MirType::Int(IntWidth::I64),
+            body: MirBlock {
+                stmts: vec![MirStmt::If {
+                    cond: MirExpr::Block(MirBlock {
+                        stmts: vec![MirStmt::Return {
+                            value: MirExpr::Int(7, MirType::Int(IntWidth::I64)),
+                        }],
+                        tail_expr: None,
+                        ty: MirType::Bool,
+                    }),
+                    then_block: MirBlock {
+                        stmts: vec![MirStmt::Return {
+                            value: MirExpr::Int(1, MirType::Int(IntWidth::I64)),
+                        }],
+                        tail_expr: None,
+                        ty: MirType::Unit,
+                    },
+                    else_block: Some(MirBlock {
+                        stmts: vec![MirStmt::Return {
+                            value: MirExpr::Int(2, MirType::Int(IntWidth::I64)),
+                        }],
+                        tail_expr: None,
+                        ty: MirType::Unit,
+                    }),
+                }],
+                tail_expr: None,
+                ty: MirType::Unit,
+            },
+        }],
+    };
+
+    let res = run_mir_fn_i64(&mir, "div_if_cond", &[]).expect("run div_if_cond");
+    assert_eq!(
+        res.exit_code, 0,
+        "div_if_cond exited {} stderr={}",
+        res.exit_code, res.stderr
+    );
+    assert_eq!(res.value_i64, Some(7));
+}
+
+#[test]
+fn mir_unsigned_literal_range_checks_and_widening() {
+    use qme_core::codegen_rust::IntWidth;
+    use qme_core::mir::{MirBlock, MirFunction, MirModule, MirParam, MirType};
+    use qme_core::modes::Mode;
+    use qme_core::qtt::Grade;
+
+    let make_ret_lit = |ty: MirType, val: i128| MirModule {
+        int_width: IntWidth::I64,
+        structs: vec![],
+        enums: vec![],
+        functions: vec![MirFunction {
+            name: "lit".to_string(),
+            type_params: vec![],
+            params: vec![],
+            ret_ty: ty.clone(),
+            body: MirBlock {
+                stmts: vec![MirStmt::Return {
+                    value: MirExpr::Int(val, ty),
+                }],
+                tail_expr: None,
+                ty: MirType::Unit,
+            },
+        }],
+    };
+
+    assert!(compile_mir_to_object(&make_ret_lit(MirType::U8, 256), &MirCraneliftOptions::default()).is_err());
+    assert!(compile_mir_to_object(&make_ret_lit(MirType::U8, -1), &MirCraneliftOptions::default()).is_err());
+    assert!(compile_mir_to_object(&make_ret_lit(MirType::U32, i128::from(u32::MAX) + 1), &MirCraneliftOptions::default()).is_err());
+    assert!(compile_mir_to_object(&make_ret_lit(MirType::U64, i128::from(u64::MAX) + 1), &MirCraneliftOptions::default()).is_err());
+    assert!(compile_mir_to_object(&make_ret_lit(MirType::U64, -1), &MirCraneliftOptions::default()).is_err());
+
+    // Comparison widening: 0u8 == 256i64 must widen 0u8 -> 0i64 (false), never truncate 256i64 -> 0u8!
+    let cmp_mir = MirModule {
+        int_width: IntWidth::I64,
+        structs: vec![],
+        enums: vec![],
+        functions: vec![MirFunction {
+            name: "u8_eq_256".to_string(),
+            type_params: vec![],
+            params: vec![MirParam {
+                name: "x".to_string(),
+                ty: MirType::U8,
+                grade: Grade::Omega,
+                mode: Mode::global_shared(),
+            }],
+            ret_ty: MirType::Bool,
+            body: MirBlock {
+                stmts: vec![MirStmt::Return {
+                    value: MirExpr::Binary {
+                        op: MirBinOp::Eq,
+                        overflow: None,
+                        lhs: Box::new(MirExpr::Var("x".to_string(), MirType::U8)),
+                        rhs: Box::new(MirExpr::Int(256, MirType::Int(IntWidth::I64))),
+                        ty: MirType::Bool,
+                    },
+                }],
+                tail_expr: None,
+                ty: MirType::Unit,
+            },
+        }],
+    };
+    let res = run_mir_fn_i64(&cmp_mir, "u8_eq_256", &[0]).expect("run u8_eq_256");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.value_i64, Some(0), "0u8 == 256i64 must be false (0)");
+
+    // Mixed U64 / I64 comparison cannot be widened losslessly in I64 -> must return Err.
+    let bad_cmp_mir = MirModule {
+        int_width: IntWidth::I64,
+        structs: vec![],
+        enums: vec![],
+        functions: vec![MirFunction {
+            name: "u64_lt_i64".to_string(),
+            type_params: vec![],
+            params: vec![
+                MirParam {
+                    name: "a".to_string(),
+                    ty: MirType::U64,
+                    grade: Grade::Omega,
+                    mode: Mode::global_shared(),
+                },
+                MirParam {
+                    name: "b".to_string(),
+                    ty: MirType::I64,
+                    grade: Grade::Omega,
+                    mode: Mode::global_shared(),
+                },
+            ],
+            ret_ty: MirType::Bool,
+            body: MirBlock {
+                stmts: vec![MirStmt::Return {
+                    value: MirExpr::Binary {
+                        op: MirBinOp::Lt,
+                        overflow: None,
+                        lhs: Box::new(MirExpr::Var("a".to_string(), MirType::U64)),
+                        rhs: Box::new(MirExpr::Var("b".to_string(), MirType::I64)),
+                        ty: MirType::Bool,
+                    },
+                }],
+                tail_expr: None,
+                ty: MirType::Unit,
+            },
+        }],
+    };
+    assert!(compile_mir_to_object(&bad_cmp_mir, &MirCraneliftOptions::default()).is_err());
+}
+

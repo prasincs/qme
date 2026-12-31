@@ -660,10 +660,11 @@ fn infers_string_vec_and_io_builtin_return_types() {
             print_str(joined);
             print_int(b);
             print_float(1.5);
+            print_bool(same);
             let v0: Vec<Int> = vec_new();
             let v1: Vec<Int> = vec_push(v0, 42);
             let v2: Vec<Int> = vec_set(v1, 0, 7);
-            let _len: Int = vec_len(v2);
+            let _len: Nat = vec_len(v2);
             let _elem: Int = vec_get(v2, 0);
             let (_v3, _popped) = vec_pop(v2);
             return ok_write && same;
@@ -698,6 +699,53 @@ fn infers_string_vec_and_io_builtin_return_types() {
     assert_eq!(find_let_val_ty("v0"), vec_int);
     assert_eq!(find_let_val_ty("v1"), vec_int);
     assert_eq!(find_let_val_ty("v2"), vec_int);
-    assert_eq!(find_let_val_ty("_len"), super::MirType::Int(mir.int_width));
+    assert_eq!(find_let_val_ty("_len"), super::MirType::Nat);
     assert_eq!(find_let_val_ty("_elem"), super::MirType::Int(mir.int_width));
+}
+
+#[test]
+fn vec_len_is_nat_print_bool_is_unit_and_non_vec_errors() {
+    let src = r#"
+        fn check_types(flag: Bool) -> Unit ! IO {
+            let pb: Unit = print_bool(flag);
+            let v: Vec<Int> = vec_new();
+            let _n: Nat = vec_len(v);
+            return pb;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse check_types");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower check_types");
+    let func = &mir.functions[0];
+    let find_let_val_ty = |name: &str| {
+        func.body
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                MirStmt::Let {
+                    name: n, value, ..
+                } if n == name => Some(value.ty()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing let `{name}`"))
+    };
+    assert_eq!(find_let_val_ty("pb"), super::MirType::Unit);
+    assert_eq!(find_let_val_ty("_n"), super::MirType::Nat);
+
+    for bad_call in [
+        "vec_push(1, 2)",
+        "vec_set(1, 0, 2)",
+        "vec_pop(1)",
+        "vec_get(1, 0)",
+    ] {
+        let bad_src = format!(
+            "fn bad() -> Int {{\n    let _x = {bad_call};\n    return 0;\n}}\n"
+        );
+        let bad_prog = parse_program(&bad_src).expect("parse bad_src");
+        let err = lower_program(&bad_prog, &BTreeSet::new())
+            .expect_err(&format!("expected {bad_call} to reject non-Vec argument"));
+        assert!(
+            matches!(err, MirLowerError::Unsupported { .. }),
+            "expected MirLowerError::Unsupported for {bad_call}, got {err:?}"
+        );
+    }
 }

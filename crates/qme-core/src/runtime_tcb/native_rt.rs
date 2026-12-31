@@ -73,8 +73,8 @@ fn tracked_bytes(len: i64, elem_size: i64) -> i64 {
 fn track_push(addr: usize, len: i64, elem_size: i64) {
     let mut state = lock_state();
     state.allocs.push(addr);
-    state.live_allocs += 1;
-    state.live_bytes += tracked_bytes(len, elem_size);
+    state.live_allocs = state.live_allocs.saturating_add(1);
+    state.live_bytes = state.live_bytes.saturating_add(tracked_bytes(len, elem_size));
     if state.live_bytes > state.peak_live_bytes {
         state.peak_live_bytes = state.live_bytes;
     }
@@ -104,13 +104,13 @@ fn free_batch(addrs: Vec<usize>) {
     for addr in addrs {
         if addr != 0 {
             let bytes = unsafe { free_header_unchecked(addr as *mut QmeArrayHeader) };
-            freed_allocs += 1;
-            freed_bytes += bytes;
+            freed_allocs = freed_allocs.saturating_add(1);
+            freed_bytes = freed_bytes.saturating_add(bytes);
         }
     }
     let mut state = lock_state();
-    state.live_allocs -= freed_allocs;
-    state.live_bytes -= freed_bytes;
+    state.live_allocs = state.live_allocs.saturating_sub(freed_allocs);
+    state.live_bytes = state.live_bytes.saturating_sub(freed_bytes);
 }
 
 fn i128_from_parts(lo: u64, hi: i64) -> i128 {
@@ -127,10 +127,43 @@ pub extern "C" fn qme_rt_array_free(ptr: *mut core::ffi::c_void) {
     if ptr.is_null() {
         return;
     }
-    let bytes = unsafe { free_header_unchecked(ptr as *mut QmeArrayHeader) };
-    let mut state = lock_state();
-    state.live_allocs -= 1;
-    state.live_bytes -= bytes;
+    let hdr_ptr = ptr as *mut QmeArrayHeader;
+    if !hdr_ptr.is_aligned() {
+        let _ = io::stdout().flush();
+        eprintln!("qme runtime error: array free on unaligned pointer");
+        exit(101);
+    }
+    let addr = hdr_ptr as usize;
+    let layout = {
+        let mut state = lock_state();
+        let idx = match state.allocs.iter().position(|&a| a == addr) {
+            Some(i) => i,
+            None => return,
+        };
+        let (len, elem_size) = unsafe {
+            let hdr = &*hdr_ptr;
+            (hdr.len, hdr.elem_size)
+        };
+        let bytes = tracked_bytes(len, elem_size);
+        let (_, layout) = match header_layout(len, elem_size) {
+            Some(v) => v,
+            None => {
+                let _ = io::stdout().flush();
+                eprintln!(
+                    "qme runtime error: corrupt array header during free (len={}, elem_size={})",
+                    len, elem_size
+                );
+                exit(101);
+            }
+        };
+        state.allocs.remove(idx);
+        state.live_allocs = state.live_allocs.saturating_sub(1);
+        state.live_bytes = state.live_bytes.saturating_sub(bytes);
+        layout
+    };
+    unsafe {
+        dealloc(hdr_ptr as *mut u8, layout);
+    }
 }
 
 #[no_mangle]
@@ -189,7 +222,17 @@ pub extern "C" fn qme_rt_scope_release_keep_many(
     let keep_slice: &[*mut core::ffi::c_void] = if keeps.is_null() || n_keeps <= 0 {
         &[]
     } else {
-        unsafe { slice::from_raw_parts(keeps, n_keeps as usize) }
+        let count = n_keeps as usize;
+        if !keeps.is_aligned()
+            || !count
+                .checked_mul(std::mem::size_of::<*mut core::ffi::c_void>())
+                .is_some_and(|b| b <= isize::MAX as usize)
+        {
+            let _ = io::stdout().flush();
+            eprintln!("qme runtime error: invalid keeps slice pointer or length");
+            exit(101);
+        }
+        unsafe { slice::from_raw_parts(keeps, count) }
     };
     let to_free = {
         let mut state = lock_state();
@@ -285,6 +328,14 @@ pub extern "C" fn qme_rt_div_overflow_panic() -> ! {
     exit(101);
 }
 
+fn validate_i128_out_ptrs(out_lo: *mut u64, out_hi: *mut i64) {
+    if out_lo.is_null() || out_hi.is_null() || !out_lo.is_aligned() || !out_hi.is_aligned() {
+        let _ = io::stdout().flush();
+        eprintln!("qme runtime error: invalid i128 output pointer (null or unaligned)");
+        exit(101);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn qme_rt_smul_i128_ovf(
     a_lo: u64,
@@ -294,6 +345,7 @@ pub extern "C" fn qme_rt_smul_i128_ovf(
     out_lo: *mut u64,
     out_hi: *mut i64,
 ) -> i8 {
+    validate_i128_out_ptrs(out_lo, out_hi);
     let a = i128_from_parts(a_lo, a_hi);
     let b = i128_from_parts(b_lo, b_hi);
     let (res, ovf) = a.overflowing_mul(b);
@@ -314,6 +366,7 @@ pub extern "C" fn qme_rt_sdiv_i128(
     out_lo: *mut u64,
     out_hi: *mut i64,
 ) {
+    validate_i128_out_ptrs(out_lo, out_hi);
     let a = i128_from_parts(a_lo, a_hi);
     let b = i128_from_parts(b_lo, b_hi);
     if b == 0 {
@@ -338,6 +391,7 @@ pub extern "C" fn qme_rt_srem_i128(
     out_lo: *mut u64,
     out_hi: *mut i64,
 ) {
+    validate_i128_out_ptrs(out_lo, out_hi);
     let a = i128_from_parts(a_lo, a_hi);
     let b = i128_from_parts(b_lo, b_hi);
     if b == 0 {
@@ -456,7 +510,13 @@ pub extern "C" fn qme_rt_array_clone(src_ptr: *mut core::ffi::c_void) -> *mut co
         eprintln!("qme runtime error: array clone on null pointer");
         exit(101);
     }
-    let src = unsafe { &*(src_ptr as *const QmeArrayHeader) };
+    let hdr_ptr = src_ptr as *const QmeArrayHeader;
+    if !hdr_ptr.is_aligned() {
+        let _ = io::stdout().flush();
+        eprintln!("qme runtime error: array clone on unaligned pointer");
+        exit(101);
+    }
+    let src = unsafe { &*hdr_ptr };
     let (total, layout) = match header_layout(src.len, src.elem_size) {
         Some(v) => v,
         None => {
@@ -514,7 +574,12 @@ pub extern "C" fn qme_rt_print_str(ptr: *const u8, len: i64) {
         eprintln!("qme runtime error: null string pointer (len {})", len);
         exit(101);
     }
-    let bytes = unsafe { slice::from_raw_parts(ptr, len as usize) };
+    let ulen = len as usize;
+    if ulen > isize::MAX as usize {
+        eprintln!("qme runtime error: string length exceeds isize::MAX ({})", len);
+        exit(101);
+    }
+    let bytes = unsafe { slice::from_raw_parts(ptr, ulen) };
     let _ = io::stdout().write_all(bytes);
 }
 
@@ -566,17 +631,18 @@ pub extern "C" fn qme_rt_str_eq(
     b_ptr: *const u8,
     b_len: i64,
 ) -> i8 {
-    if a_len != b_len {
+    if a_len < 0 || b_len < 0 || a_len != b_len {
         return 0;
     }
-    if a_len <= 0 {
+    if a_len == 0 && b_len == 0 {
         return 1;
     }
-    if a_ptr.is_null() || b_ptr.is_null() {
+    let ulen = a_len as usize;
+    if ulen > isize::MAX as usize || a_ptr.is_null() || b_ptr.is_null() {
         return 0;
     }
-    let a = unsafe { slice::from_raw_parts(a_ptr, a_len as usize) };
-    let b = unsafe { slice::from_raw_parts(b_ptr, b_len as usize) };
+    let a = unsafe { slice::from_raw_parts(a_ptr, ulen) };
+    let b = unsafe { slice::from_raw_parts(b_ptr, ulen) };
     if a == b { 1 } else { 0 }
 }
 "#;

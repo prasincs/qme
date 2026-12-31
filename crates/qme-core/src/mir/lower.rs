@@ -786,13 +786,13 @@ impl<'a> FnLowerer<'a> {
             Expr::Call {
                 callee,
                 args,
-                span: _,
+                span,
             } => {
                 let mut mir_args = Vec::with_capacity(args.len());
                 for a in args {
                     mir_args.push(self.lower_expr(a, env)?);
                 }
-                let ty = self.infer_call_ret_ty(callee, &mir_args);
+                let ty = self.infer_call_ret_ty(callee, &mir_args, *span)?;
                 Ok(MirExpr::Call {
                     callee: callee.clone(),
                     args: mir_args,
@@ -1191,16 +1191,21 @@ impl<'a> FnLowerer<'a> {
         MirOverflow::Trap
     }
 
-    fn infer_call_ret_ty(&self, callee: &str, args: &[MirExpr]) -> MirType {
+    fn infer_call_ret_ty(
+        &self,
+        callee: &str,
+        args: &[MirExpr],
+        span: Span,
+    ) -> Result<MirType, MirLowerError> {
         if let Some(ty) = self.fn_sigs.get(callee) {
-            return ty.clone();
+            return Ok(ty.clone());
         }
         if let Some((enum_name, _)) = callee.split_once("::")
             && self.enums.contains_key(enum_name)
         {
-            return MirType::Enum(enum_name.to_string());
+            return Ok(MirType::Enum(enum_name.to_string()));
         }
-        match callee {
+        let ty = match callee {
             "Array::fill" => {
                 let elem_ty = args
                     .get(1)
@@ -1237,38 +1242,52 @@ impl<'a> FnLowerer<'a> {
             "float_to_int" => MirType::Int(self.int_width),
             "read_file" | "str_slice" | "str_concat" => MirType::String,
             "write_file" | "str_eq" => MirType::Bool,
-            "str_len" | "str_byte_at" | "vec_len" => MirType::Int(self.int_width),
-            "print_str" | "print_int" | "print_float" => MirType::Unit,
+            "str_len" | "str_byte_at" => MirType::Int(self.int_width),
+            "vec_len" => MirType::Nat,
+            "print_str" | "print_int" | "print_float" | "print_bool" => MirType::Unit,
             "vec_new" => MirType::Vec(Box::new(MirType::Int(self.int_width))),
             "vec_push" => match args.first().map(MirExpr::ty) {
                 Some(ty @ MirType::Vec(_)) => ty,
-                _ => MirType::Vec(Box::new(
-                    args.get(1)
-                        .map(MirExpr::ty)
-                        .unwrap_or(MirType::Int(self.int_width)),
-                )),
+                other => {
+                    return Err(self.err_unsupported(
+                        span,
+                        &format!("vec_push expects Vec argument, got {other:?}"),
+                    ));
+                }
             },
             "vec_set" => match args.first().map(MirExpr::ty) {
                 Some(ty @ MirType::Vec(_)) => ty,
-                _ => MirType::Vec(Box::new(
-                    args.get(2)
-                        .map(MirExpr::ty)
-                        .unwrap_or(MirType::Int(self.int_width)),
-                )),
+                other => {
+                    return Err(self.err_unsupported(
+                        span,
+                        &format!("vec_set expects Vec argument, got {other:?}"),
+                    ));
+                }
             },
             "vec_pop" => {
                 let elem_ty = match args.first().map(MirExpr::ty) {
                     Some(MirType::Vec(elem)) => *elem,
-                    _ => MirType::Int(self.int_width),
+                    other => {
+                        return Err(self.err_unsupported(
+                            span,
+                            &format!("vec_pop expects Vec argument, got {other:?}"),
+                        ));
+                    }
                 };
                 MirType::Tuple(vec![MirType::Vec(Box::new(elem_ty.clone())), elem_ty])
             }
             "vec_get" => match args.first().map(MirExpr::ty) {
                 Some(MirType::Vec(elem)) => *elem,
-                _ => MirType::Int(self.int_width),
+                other => {
+                    return Err(self.err_unsupported(
+                        span,
+                        &format!("vec_get expects Vec argument, got {other:?}"),
+                    ));
+                }
             },
             _ => MirType::Int(self.int_width),
-        }
+        };
+        Ok(ty)
     }
 }
 

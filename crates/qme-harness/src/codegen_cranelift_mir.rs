@@ -629,12 +629,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 then_block,
                 else_block,
             } => {
-                let cond_val = self
-                    .compile_expr(cond)?
-                    .ok_or_else(|| "MIR `if` condition produced Unit".to_string())?;
+                let cond_opt = self.compile_expr(cond)?;
                 if self.terminated {
                     return Ok(());
                 }
+                let cond_val =
+                    cond_opt.ok_or_else(|| "MIR `if` condition produced Unit".to_string())?;
 
                 let then_bb = self.builder.create_block();
                 let else_bb = self.builder.create_block();
@@ -686,14 +686,18 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
                 self.builder.switch_to_block(header_bb);
                 self.terminated = false;
-                let cond_val = self
-                    .compile_expr(cond)?
-                    .ok_or_else(|| "MIR `while` condition produced Unit".to_string())?;
-                if !self.terminated {
-                    self.builder
-                        .ins()
-                        .brif(cond_val, body_bb, &[], exit_bb, &[]);
+                let cond_opt = self.compile_expr(cond)?;
+                if self.terminated {
+                    self.builder.seal_block(header_bb);
+                    self.builder.seal_block(body_bb);
+                    self.builder.seal_block(exit_bb);
+                    return Ok(());
                 }
+                let cond_val =
+                    cond_opt.ok_or_else(|| "MIR `while` condition produced Unit".to_string())?;
+                self.builder
+                    .ins()
+                    .brif(cond_val, body_bb, &[], exit_bb, &[]);
 
                 self.builder.switch_to_block(body_bb);
                 self.builder.seal_block(body_bb);
@@ -745,23 +749,26 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 body,
             } => {
                 let start_ty = start.ty();
+                let start_opt = self.compile_expr(start)?;
+                if self.terminated {
+                    return Ok(());
+                }
                 let loop_cl_ty = lower_mir_type(&start_ty, self.int_width)?
                     .ok_or_else(|| "MIR `for` start expression produced Unit".to_string())?;
-                let start_val = self
-                    .compile_expr(start)?
+                let start_val = start_opt
                     .ok_or_else(|| "MIR `for` start expression produced Unit".to_string())?;
-                let end_val = self
-                    .compile_expr(end)?
-                    .ok_or_else(|| "MIR `for` end expression produced Unit".to_string())?;
+                let end_opt = self.compile_expr(end)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let end_val =
+                    end_opt.ok_or_else(|| "MIR `for` end expression produced Unit".to_string())?;
                 let end_coerced = coerce_int_width(
                     &mut self.builder,
                     end_val,
                     &end.ty(),
                     &start_ty,
                 )?;
-                if self.terminated {
-                    return Ok(());
-                }
 
                 let idx_var = self.builder.declare_var(loop_cl_ty);
                 self.builder.def_var(idx_var, start_val);
@@ -859,7 +866,30 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let cl_ty = lower_mir_type(ty, self.int_width)?
                     .ok_or_else(|| format!("MIR integer literal cannot have type {ty:?}"))?;
                 let raw: i64 = match ty {
-                    MirType::U64 | MirType::Usize => (*v as u64) as i64,
+                    MirType::U8 => {
+                        let n = u8::try_from(*v).map_err(|_| {
+                            format!("MIR integer literal `{v}` out of range for type U8 (0..=255)")
+                        })?;
+                        i64::from(n)
+                    }
+                    MirType::U32 => {
+                        let n = u32::try_from(*v).map_err(|_| {
+                            format!(
+                                "MIR integer literal `{v}` out of range for type U32 (0..={})",
+                                u32::MAX
+                            )
+                        })?;
+                        i64::from(n)
+                    }
+                    MirType::U64 | MirType::Usize => {
+                        let n = u64::try_from(*v).map_err(|_| {
+                            format!(
+                                "MIR integer literal `{v}` out of range for type {ty:?} (0..={})",
+                                u64::MAX
+                            )
+                        })?;
+                        n as i64
+                    }
                     _ => i64::try_from(*v).map_err(|_| {
                         format!("MIR integer literal `{v}` out of 64-bit range for type {ty:?}")
                     })?,
@@ -927,9 +957,12 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         lhs: &MirExpr,
         rhs: &MirExpr,
     ) -> Result<Option<Value>, String> {
-        let lhs_val = self
-            .compile_expr(lhs)?
-            .ok_or_else(|| "MIR logical operator lhs produced Unit".to_string())?;
+        let lhs_opt = self.compile_expr(lhs)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        let lhs_val =
+            lhs_opt.ok_or_else(|| "MIR logical operator lhs produced Unit".to_string())?;
         let rhs_bb = self.builder.create_block();
         let short_bb = self.builder.create_block();
         let merge_bb = self.builder.create_block();
@@ -971,10 +1004,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         self.builder.switch_to_block(rhs_bb);
         self.builder.seal_block(rhs_bb);
         self.terminated = false;
-        let rhs_val = self
-            .compile_expr(rhs)?
-            .ok_or_else(|| "MIR logical operator rhs produced Unit".to_string())?;
+        let rhs_opt = self.compile_expr(rhs)?;
         if !self.terminated {
+            let rhs_val =
+                rhs_opt.ok_or_else(|| "MIR logical operator rhs produced Unit".to_string())?;
             let rhs_arg = cranelift_codegen::ir::BlockArg::Value(rhs_val);
             self.builder.ins().jump(merge_bb, &[rhs_arg]);
         }
@@ -999,27 +1032,36 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         let lhs_ty = lhs.ty();
         let rhs_ty = rhs.ty();
-        let lval = self
-            .compile_expr(lhs)?
-            .ok_or_else(|| format!("MIR binary op `{op:?}` lhs produced Unit"))?;
-        let rval = self
-            .compile_expr(rhs)?
-            .ok_or_else(|| format!("MIR binary op `{op:?}` rhs produced Unit"))?;
+        let lval_opt = self.compile_expr(lhs)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        let lval =
+            lval_opt.ok_or_else(|| format!("MIR binary op `{op:?}` lhs produced Unit"))?;
+        let rval_opt = self.compile_expr(rhs)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        let rval =
+            rval_opt.ok_or_else(|| format!("MIR binary op `{op:?}` rhs produced Unit"))?;
 
         // Strength-reduction ops: bare `ushr_imm` / `band_imm`.
         match op {
             MirBinOp::NatShiftRight(shift) => {
-                let res = if shift >= 64 {
-                    let cl_ty = lower_mir_type(ty, self.int_width)?
-                        .ok_or_else(|| "NatShiftRight result cannot be Unit".to_string())?;
+                let cl_ty = lower_mir_type(ty, self.int_width)?
+                    .ok_or_else(|| "NatShiftRight result cannot be Unit".to_string())?;
+                let l_coerced = coerce_int_width(&mut self.builder, lval, &lhs_ty, ty)?;
+                let cl_bits = cl_ty.bits();
+                let res = if shift >= cl_bits {
                     self.builder.ins().iconst(cl_ty, 0)
                 } else {
-                    self.builder.ins().ushr_imm_u(lval, i64::from(shift))
+                    self.builder.ins().ushr_imm_u(l_coerced, i64::from(shift))
                 };
                 return Ok(Some(res));
             }
             MirBinOp::NatBitAnd(mask) => {
-                let res = self.builder.ins().band_imm_u(lval, mask as i64);
+                let l_coerced = coerce_int_width(&mut self.builder, lval, &lhs_ty, ty)?;
+                let res = self.builder.ins().band_imm_u(l_coerced, mask as i64);
                 return Ok(Some(res));
             }
             _ => {}
@@ -1065,13 +1107,10 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 | MirBinOp::Gt
                 | MirBinOp::Ge
         ) {
-            let unsigned = is_unsigned_int(&lhs_ty);
-            let r_coerced = coerce_int_width(
-                &mut self.builder,
-                rval,
-                &rhs_ty,
-                &lhs_ty,
-            )?;
+            let (common_ty, common_cl, unsigned) =
+                common_int_type(&lhs_ty, &rhs_ty, self.int_width)?;
+            let l_coerced = widen_int_to(&mut self.builder, lval, &lhs_ty, &common_ty, common_cl)?;
+            let r_coerced = widen_int_to(&mut self.builder, rval, &rhs_ty, &common_ty, common_cl)?;
             let cc = match (op, unsigned) {
                 (MirBinOp::Eq, _) => IntCC::Equal,
                 (MirBinOp::Ne, _) => IntCC::NotEqual,
@@ -1085,27 +1124,44 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 (MirBinOp::Ge, true) => IntCC::UnsignedGreaterThanOrEqual,
                 _ => unreachable!(),
             };
-            return Ok(Some(self.builder.ins().icmp(cc, lval, r_coerced)));
+            return Ok(Some(self.builder.ins().icmp(cc, l_coerced, r_coerced)));
         }
 
         let cl_ty = lower_mir_type(ty, self.int_width)?
             .ok_or_else(|| format!("MIR binary op `{op:?}` result cannot be Unit"))?;
-        let unsigned = is_unsigned_int(ty);
-        let l_coerced = coerce_int_width(
-            &mut self.builder,
-            lval,
-            &lhs_ty,
-            ty,
-        )?;
-        let r_coerced = if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
-            rval
+        let (unsigned, l_coerced, r_coerced) = if matches!(op, MirBinOp::Shl | MirBinOp::Shr) {
+            let l_coerced = widen_int_to(&mut self.builder, lval, &lhs_ty, ty, cl_ty)?;
+            (is_unsigned_int(ty), l_coerced, rval)
         } else {
-            coerce_int_width(
-                &mut self.builder,
-                rval,
-                &rhs_ty,
-                ty,
-            )?
+            let (common_ty, common_cl, common_unsigned) =
+                common_int_type(&lhs_ty, &rhs_ty, self.int_width)?;
+            if common_cl.bits() > cl_ty.bits() {
+                return Err(format!(
+                    "MIR binary op `{op:?}` operands ({lhs_ty:?}, {rhs_ty:?}) require width {} which exceeds result type {ty:?} ({cl_ty})",
+                    common_cl.bits()
+                ));
+            }
+            let (target_ty, target_cl, target_unsigned) = if cl_ty.bits() > common_cl.bits() {
+                let target_unsigned = is_unsigned_int(ty);
+                if target_unsigned != common_unsigned {
+                    // Widening an unsigned narrower value into a signed wider type is lossless.
+                    if !common_unsigned && target_unsigned {
+                        return Err(format!(
+                            "cannot widen signed MIR operands ({lhs_ty:?}, {rhs_ty:?}) into unsigned result type {ty:?} without precision loss"
+                        ));
+                    }
+                }
+                (ty.clone(), cl_ty, target_unsigned)
+            } else if is_unsigned_int(ty) != common_unsigned {
+                return Err(format!(
+                    "cannot mix signed/unsigned MIR binary op `{op:?}` operands ({lhs_ty:?}, {rhs_ty:?}) with result type {ty:?} without precision loss"
+                ));
+            } else {
+                (common_ty, common_cl, common_unsigned)
+            };
+            let l_coerced = widen_int_to(&mut self.builder, lval, &lhs_ty, &target_ty, target_cl)?;
+            let r_coerced = widen_int_to(&mut self.builder, rval, &rhs_ty, &target_ty, target_cl)?;
+            (target_unsigned, l_coerced, r_coerced)
         };
 
         let needs_trap = !matches!(
@@ -1226,8 +1282,11 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         operand: &MirExpr,
         ty: &MirType,
     ) -> Result<Option<Value>, String> {
-        let val = self
-            .compile_expr(operand)?
+        let val_opt = self.compile_expr(operand)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        let val = val_opt
             .ok_or_else(|| format!("MIR unary op `{op:?}` operand produced Unit"))?;
         match op {
             MirUnOp::Not => {
@@ -1281,6 +1340,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         let mut call_args = Vec::with_capacity(args.len());
         for (arg, expected_ty) in args.iter().zip(&sig_info.param_tys) {
             let val = self.compile_expr(arg)?;
+            if self.terminated {
+                return Ok(None);
+            }
             if lower_mir_type(expected_ty, self.int_width)?.is_some() {
                 let raw = val.ok_or_else(|| {
                     format!("MIR call `{callee}` argument expected {expected_ty:?}, got Unit")
@@ -1317,6 +1379,77 @@ enum TrapKind {
     Overflow,
     DivZero,
     DivOverflow,
+}
+
+fn common_int_type(
+    lhs_ty: &MirType,
+    rhs_ty: &MirType,
+    int_width: IntWidth,
+) -> Result<(MirType, Type, bool), String> {
+    let lhs_cl = lower_mir_type(lhs_ty, int_width)?
+        .ok_or_else(|| format!("MIR integer op lhs cannot be Unit ({lhs_ty:?})"))?;
+    let rhs_cl = lower_mir_type(rhs_ty, int_width)?
+        .ok_or_else(|| format!("MIR integer op rhs cannot be Unit ({rhs_ty:?})"))?;
+    if !lhs_cl.is_int() || !rhs_cl.is_int() {
+        return Err(format!(
+            "expected integer MIR operands, got {lhs_ty:?} ({lhs_cl}) and {rhs_ty:?} ({rhs_cl})"
+        ));
+    }
+    let lhs_unsigned = is_unsigned_int(lhs_ty);
+    let rhs_unsigned = is_unsigned_int(rhs_ty);
+    let lhs_bits = lhs_cl.bits();
+    let rhs_bits = rhs_cl.bits();
+
+    if lhs_unsigned == rhs_unsigned {
+        if lhs_bits >= rhs_bits {
+            Ok((lhs_ty.clone(), lhs_cl, lhs_unsigned))
+        } else {
+            Ok((rhs_ty.clone(), rhs_cl, rhs_unsigned))
+        }
+    } else if matches!(lhs_ty, MirType::Bool) || matches!(rhs_ty, MirType::Bool) {
+        Err(format!(
+            "cannot mix Bool with integer MIR operand ({lhs_ty:?} and {rhs_ty:?})"
+        ))
+    } else if lhs_unsigned && lhs_bits < rhs_bits {
+        // Unsigned narrower value fits losslessly inside wider signed type.
+        Ok((rhs_ty.clone(), rhs_cl, false))
+    } else if rhs_unsigned && rhs_bits < lhs_bits {
+        Ok((lhs_ty.clone(), lhs_cl, false))
+    } else {
+        Err(format!(
+            "cannot widen mixed signed/unsigned MIR operands ({lhs_ty:?} and {rhs_ty:?}) without precision loss"
+        ))
+    }
+}
+
+fn widen_int_to(
+    builder: &mut FunctionBuilder<'_>,
+    val: Value,
+    from: &MirType,
+    to: &MirType,
+    to_ty: Type,
+) -> Result<Value, String> {
+    let from_ty = builder.func.dfg.value_type(val);
+    if from_ty == to_ty {
+        return Ok(val);
+    }
+    if from_ty.is_int() && to_ty.is_int() {
+        if from_ty.bits() < to_ty.bits() {
+            if is_unsigned_int(from) {
+                Ok(builder.ins().uextend(to_ty, val))
+            } else {
+                Ok(builder.ins().sextend(to_ty, val))
+            }
+        } else {
+            Err(format!(
+                "refusing to truncate MIR value from {from:?} ({from_ty}) to narrower {to:?} ({to_ty})"
+            ))
+        }
+    } else {
+        Err(format!(
+            "cannot widen MIR value from {from:?} ({from_ty}) to {to:?} ({to_ty})"
+        ))
+    }
 }
 
 fn coerce_int_width(
@@ -1518,8 +1651,11 @@ pub fn run_mir_fn_i64(
         MirType::Unit => format!(
             "extern void {sym}({param_list});\nint main(void) {{ {sym}({arg_list}); return 0; }}\n"
         ),
-        MirType::Bool | MirType::U8 | MirType::U32 | MirType::U64 | MirType::Usize => format!(
+        MirType::Bool | MirType::U8 | MirType::U32 => format!(
             "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); return 0; }}\n"
+        ),
+        MirType::U64 | MirType::Usize => format!(
+            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%llu\\n\", (unsigned long long){sym}({arg_list})); return 0; }}\n"
         ),
         MirType::Int(IntWidth::I64) | MirType::I64 | MirType::Nat => format!(
             "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); return 0; }}\n"
@@ -1540,7 +1676,21 @@ pub fn run_mir_fn_i64(
     let _ = fs::remove_file(&bin_path);
     let output = output.map_err(|e| format!("failed executing MIR binary: {e}"))?;
 
-    let exit_code = output.status.code().unwrap_or(-1);
+    let exit_code = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            output
+                .status
+                .code()
+                .or_else(|| output.status.signal().map(|sig| 128 + sig))
+                .unwrap_or(-1)
+        }
+        #[cfg(not(unix))]
+        {
+            output.status.code().unwrap_or(-1)
+        }
+    };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let value_i64 = if exit_code == 0 {
