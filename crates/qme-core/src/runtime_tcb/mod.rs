@@ -8,5 +8,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod native_rt;
 pub mod wasm_alloc;
 pub mod wasm_host;
