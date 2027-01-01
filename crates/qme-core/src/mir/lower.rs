@@ -1222,16 +1222,22 @@ impl<'a> FnLowerer<'a> {
                 .first()
                 .map(MirExpr::ty)
                 .unwrap_or(MirType::Int(self.int_width)),
-            // Growable-array builtins: the result array has no static length.
+            // Growable-array builtins: accept both `Vec<T>` and `Array<T>` (dropping static length).
             "vec_push" | "vec_set" | "vec_pop" | "vec_get" => {
-                let (array, elem) = match args.first().map(MirExpr::ty) {
+                let (container, elem) = match args.first().map(MirExpr::ty) {
+                    Some(MirType::Vec(elem)) => (MirType::Vec(elem.clone()), *elem),
                     Some(MirType::Array(elem, _)) => (MirType::Array(elem.clone(), None), *elem),
-                    _ => return MirType::Int(self.int_width),
+                    other => {
+                        return Err(self.err_unsupported(
+                            span,
+                            &format!("{callee} expects Vec or Array argument, got {other:?}"),
+                        ));
+                    }
                 };
                 match callee {
-                    "vec_pop" => MirType::Tuple(vec![array, elem]),
+                    "vec_pop" => MirType::Tuple(vec![container, elem]),
                     "vec_get" => elem,
-                    _ => array,
+                    _ => container,
                 }
             }
             "carry_split" => MirType::Tuple(vec![
@@ -1246,45 +1252,6 @@ impl<'a> FnLowerer<'a> {
             "vec_len" => MirType::Nat,
             "print_str" | "print_int" | "print_float" | "print_bool" => MirType::Unit,
             "vec_new" => MirType::Vec(Box::new(MirType::Int(self.int_width))),
-            "vec_push" => match args.first().map(MirExpr::ty) {
-                Some(ty @ MirType::Vec(_)) => ty,
-                other => {
-                    return Err(self.err_unsupported(
-                        span,
-                        &format!("vec_push expects Vec argument, got {other:?}"),
-                    ));
-                }
-            },
-            "vec_set" => match args.first().map(MirExpr::ty) {
-                Some(ty @ MirType::Vec(_)) => ty,
-                other => {
-                    return Err(self.err_unsupported(
-                        span,
-                        &format!("vec_set expects Vec argument, got {other:?}"),
-                    ));
-                }
-            },
-            "vec_pop" => {
-                let elem_ty = match args.first().map(MirExpr::ty) {
-                    Some(MirType::Vec(elem)) => *elem,
-                    other => {
-                        return Err(self.err_unsupported(
-                            span,
-                            &format!("vec_pop expects Vec argument, got {other:?}"),
-                        ));
-                    }
-                };
-                MirType::Tuple(vec![MirType::Vec(Box::new(elem_ty.clone())), elem_ty])
-            }
-            "vec_get" => match args.first().map(MirExpr::ty) {
-                Some(MirType::Vec(elem)) => *elem,
-                other => {
-                    return Err(self.err_unsupported(
-                        span,
-                        &format!("vec_get expects Vec argument, got {other:?}"),
-                    ));
-                }
-            },
             _ => MirType::Int(self.int_width),
         };
         Ok(ty)
