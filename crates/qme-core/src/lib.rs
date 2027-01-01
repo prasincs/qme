@@ -14,6 +14,7 @@ pub mod cbpv;
 pub mod codegen_rust;
 pub mod effects;
 pub mod lang;
+pub mod mir;
 pub mod modes;
 pub mod qtt;
 pub mod runtime_tcb;
