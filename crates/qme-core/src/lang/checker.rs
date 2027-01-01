@@ -474,6 +474,7 @@ struct Checker {
     verified_chains: Vec<VerifiedZoomChain>,
     debug_zooms: Vec<InferredDebugZoom>,
     region_freeze_stack: Vec<Vec<String>>,
+    region_name_stack: Vec<String>,
     abort_provide_stack: Vec<(String, BTreeSet<String>)>,
     loop_scope_stack: Vec<BTreeSet<u64>>,
     resume_stack: Vec<ResumeContext>,
@@ -3130,7 +3131,19 @@ impl Checker {
                         tuple_elem_modes: None,
                         is_secret: false,
                     }
+                } else if self.fn_sigs.contains_key(name)
+                    || self.structs.contains_key(name)
+                    || self.enums.contains_key(name)
+                    || self.specs.contains_key(name)
+                    || self.region_name_stack.contains(name)
+                {
+                    ExprInfo::pure_exec()
                 } else {
+                    self.emit(
+                        "E-Scope-Unknown",
+                        format!("unknown variable `{name}`"),
+                        *span,
+                    );
                     ExprInfo::pure_exec()
                 }
             }
@@ -4047,7 +4060,24 @@ impl Checker {
                     // Walk field types along `full_path` from root binding type
                     let mut cur_ty = b.ty.clone();
                     for seg in &full_path {
-                        cur_ty = cur_ty.as_ref().and_then(|t| self.lookup_field_type(t, seg));
+                        if let Some(prev_ty) = cur_ty.take() {
+                            match self.lookup_field_type(&prev_ty, seg) {
+                                Some(next_ty) => cur_ty = Some(next_ty),
+                                None => {
+                                    self.emit(
+                                        "E-Field-Unknown",
+                                        format!(
+                                            "unknown field `.{seg}` on type `{}`",
+                                            format_type_expr(&prev_ty)
+                                        ),
+                                        *span,
+                                    );
+                                    break;
+                                }
+                            }
+                        } else {
+                            break;
+                        }
                     }
                     let path_state = b.uniqueness_state.state_at(&full_path);
                     let field_decl_unique = cur_ty
@@ -4095,10 +4125,24 @@ impl Checker {
                     {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    let field_ty = info
-                        .ty
-                        .as_ref()
-                        .and_then(|t| self.lookup_field_type(t, field));
+                    let field_ty = if let Some(ref base_ty) = info.ty {
+                        match self.lookup_field_type(base_ty, field) {
+                            Some(t) => Some(t),
+                            None => {
+                                self.emit(
+                                    "E-Field-Unknown",
+                                    format!(
+                                        "unknown field `.{field}` on type `{}`",
+                                        format_type_expr(base_ty)
+                                    ),
+                                    *span,
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let field_cap = field_ty
                         .as_ref()
                         .and_then(|t| t.cap_effect_name().map(str::to_string));
@@ -5006,6 +5050,7 @@ impl Checker {
             }
             Expr::Region { name, body, span } => {
                 self.region_freeze_stack.push(Vec::new());
+                self.region_name_stack.push(name.clone());
                 let info = self.check_block(
                     body,
                     env,
@@ -5018,6 +5063,7 @@ impl Checker {
                     smt_facts,
                     &format!("region `{name}`"),
                 );
+                self.region_name_stack.pop();
                 if let Some(frozen_names) = self.region_freeze_stack.pop() {
                     for fname in frozen_names {
                         if let Some(b) = env.get_mut(&fname) {
@@ -7473,12 +7519,33 @@ impl Checker {
                     span,
                 );
             } else {
+                // Build a capture-avoiding substitution from callee parameter names to caller
+                // arguments for refinement predicates (`fn g(len: Nat, i: { v: Nat | v < len })`).
+                // Non-linear arguments map to fresh symbols so they never capture caller locals.
+                let ref_arg_exprs: Vec<Expr> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(j, arg)| {
+                        if lower_linear_expr(arg).is_some() {
+                            arg.clone()
+                        } else {
+                            Expr::Var(format!("__qme_arg_{j}"), arg.span())
+                        }
+                    })
+                    .collect();
+                let param_arg_map: BTreeMap<&str, &Expr> = sig
+                    .param_names
+                    .iter()
+                    .zip(ref_arg_exprs.iter())
+                    .map(|(name, expr)| (name.as_str(), expr))
+                    .collect();
                 for (i, (param_ty, arg_info)) in sig.params.iter().zip(arg_infos.iter()).enumerate()
                 {
+                    let param_ty_subst = subst_refinement_args(param_ty, &param_arg_map);
                     if let Some(ref act_ty) = arg_info.ty {
                         if tp_set.is_empty() {
                             self.check_expr_satisfies_type(
-                                param_ty,
+                                &param_ty_subst,
                                 &args[i],
                                 act_ty,
                                 env,
@@ -7486,11 +7553,16 @@ impl Checker {
                                 args[i].span(),
                                 &format!("call to `{callee}` arg {}", i + 1),
                             );
-                        } else if !self.unify_type_params(param_ty, act_ty, &tp_set, &mut subst) {
+                        } else if !self.unify_type_params(
+                            &param_ty_subst,
+                            act_ty,
+                            &tp_set,
+                            &mut subst,
+                        ) {
                             let expected_shown = if subst.is_empty() {
-                                param_ty.clone()
+                                param_ty_subst.clone()
                             } else {
-                                subst_type(param_ty, &subst)
+                                subst_type(&param_ty_subst, &subst)
                             };
                             self.check_expr_satisfies_type(
                                 &expected_shown,
@@ -7501,8 +7573,8 @@ impl Checker {
                                 args[i].span(),
                                 &format!("call to `{callee}` arg {}", i + 1),
                             );
-                        } else if matches!(param_ty.kind, TypeKind::Refined { .. }) {
-                            let expected_shown = subst_type(param_ty, &subst);
+                        } else if matches!(param_ty_subst.kind, TypeKind::Refined { .. }) {
+                            let expected_shown = subst_type(&param_ty_subst, &subst);
                             self.check_refinement_predicate(
                                 &expected_shown,
                                 &args[i],
@@ -8872,6 +8944,22 @@ impl Checker {
                     },
                 );
                 self.check_prop0_expr(pred, &r_env, "refinement predicate");
+                let mut free_vars = Vec::new();
+                collect_expr_free_vars_with_spans(pred, &mut BTreeSet::new(), &mut free_vars);
+                for (name, vspan) in free_vars {
+                    if !r_env.contains_key(&name)
+                        && !self.fn_sigs.contains_key(&name)
+                        && !self.structs.contains_key(&name)
+                        && !self.enums.contains_key(&name)
+                        && !self.specs.contains_key(&name)
+                    {
+                        self.emit(
+                            "E-Scope-Unknown",
+                            format!("unknown variable `{name}` in refinement predicate"),
+                            vspan,
+                        );
+                    }
+                }
             }
             TypeKind::Tuple(elems) => {
                 for e in elems {
@@ -10234,6 +10322,229 @@ fn subst_expr_var(expr: &Expr, from: &str, to: &str) -> Expr {
         },
         _ => expr.clone(),
     }
+}
+
+fn collect_expr_free_vars_with_spans(
+    expr: &Expr,
+    bound: &mut BTreeSet<String>,
+    out: &mut Vec<(String, Span)>,
+) {
+    match expr {
+        Expr::Unit(_) | Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) => {
+        }
+        Expr::Var(name, span) => {
+            if !bound.contains(name) {
+                out.push((name.clone(), *span));
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
+            collect_expr_free_vars_with_spans(lhs, bound, out);
+            collect_expr_free_vars_with_spans(rhs, bound, out);
+        }
+        Expr::Unary { operand, .. } => collect_expr_free_vars_with_spans(operand, bound, out),
+        Expr::Call { args, .. }
+        | Expr::Perform { args, .. }
+        | Expr::Tuple(args, _)
+        | Expr::ArrayLit(args, _)
+        | Expr::ObsProbe { args, .. }
+        | Expr::ObsDiagram { args, .. } => {
+            for a in args {
+                collect_expr_free_vars_with_spans(a, bound, out);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_expr_free_vars_with_spans(receiver, bound, out);
+            for a in args {
+                collect_expr_free_vars_with_spans(a, bound, out);
+            }
+        }
+        Expr::Field { base, .. } => collect_expr_free_vars_with_spans(base, bound, out),
+        Expr::Index { base, index, .. } => {
+            collect_expr_free_vars_with_spans(base, bound, out);
+            collect_expr_free_vars_with_spans(index, bound, out);
+        }
+        Expr::StructLit { fields, base, .. } => {
+            if let Some(b) = base {
+                collect_expr_free_vars_with_spans(b, bound, out);
+            }
+            for (_, v) in fields {
+                collect_expr_free_vars_with_spans(v, bound, out);
+            }
+        }
+        Expr::Forall { var, body, .. } | Expr::Exists { var, body, .. } => {
+            let inserted = bound.insert(var.clone());
+            collect_expr_free_vars_with_spans(body, bound, out);
+            if inserted {
+                bound.remove(var);
+            }
+        }
+        Expr::Closure { params, body, .. } => {
+            let mut added = Vec::new();
+            for p in params {
+                if bound.insert(p.name.clone()) {
+                    added.push(p.name.clone());
+                }
+            }
+            collect_expr_free_vars_with_spans(body, bound, out);
+            for a in added {
+                bound.remove(&a);
+            }
+        }
+        Expr::Thunk { body, .. } | Expr::Lazy { body, .. } => {
+            collect_expr_free_vars_with_spans(body, bound, out);
+        }
+        Expr::Match { .. } | Expr::Region { .. } | Expr::Provide { .. } | Expr::Block(_) => {}
+    }
+}
+
+fn expr_free_var_names(expr: &Expr) -> BTreeSet<String> {
+    let mut vars = Vec::new();
+    collect_expr_free_vars_with_spans(expr, &mut BTreeSet::new(), &mut vars);
+    vars.into_iter().map(|(n, _)| n).collect()
+}
+
+fn subst_expr_map(expr: &Expr, map: &BTreeMap<&str, &Expr>) -> Expr {
+    if map.is_empty() {
+        return expr.clone();
+    }
+    match expr {
+        Expr::Var(name, _) => map.get(name.as_str()).map_or_else(|| expr.clone(), |e| (*e).clone()),
+        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr_map(lhs, map)),
+            rhs: Box::new(subst_expr_map(rhs, map)),
+            span: *span,
+        },
+        Expr::Unary { op, operand, span } => Expr::Unary {
+            op: *op,
+            operand: Box::new(subst_expr_map(operand, map)),
+            span: *span,
+        },
+        Expr::Call { callee, args, span } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| subst_expr_map(a, map)).collect(),
+            span: *span,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+            span,
+        } => Expr::MethodCall {
+            receiver: Box::new(subst_expr_map(receiver, map)),
+            method: method.clone(),
+            args: args.iter().map(|a| subst_expr_map(a, map)).collect(),
+            span: *span,
+        },
+        Expr::Field { base, field, span } => Expr::Field {
+            base: Box::new(subst_expr_map(base, map)),
+            field: field.clone(),
+            span: *span,
+        },
+        Expr::Index { base, index, span } => Expr::Index {
+            base: Box::new(subst_expr_map(base, map)),
+            index: Box::new(subst_expr_map(index, map)),
+            span: *span,
+        },
+        Expr::Forall {
+            var,
+            ty,
+            body,
+            span,
+        } => {
+            let mut inner = map.clone();
+            inner.remove(var.as_str());
+            Expr::Forall {
+                var: var.clone(),
+                ty: ty.clone(),
+                body: Box::new(subst_expr_map(body, &inner)),
+                span: *span,
+            }
+        }
+        Expr::Exists {
+            var,
+            ty,
+            body,
+            span,
+        } => {
+            let mut inner = map.clone();
+            inner.remove(var.as_str());
+            Expr::Exists {
+                var: var.clone(),
+                ty: ty.clone(),
+                body: Box::new(subst_expr_map(body, &inner)),
+                span: *span,
+            }
+        }
+        _ => expr.clone(),
+    }
+}
+
+fn subst_refinement_args(ty: &TypeExpr, param_map: &BTreeMap<&str, &Expr>) -> TypeExpr {
+    if param_map.is_empty() {
+        return ty.clone();
+    }
+    let kind = match &ty.kind {
+        TypeKind::Refined { var, base, pred } => {
+            let new_base = Box::new(subst_refinement_args(base, param_map));
+            let mut inner = param_map.clone();
+            inner.remove(var.as_str());
+            // Alpha-rename the refinement binder if any substituted argument mentions it free.
+            let captured = inner
+                .values()
+                .any(|arg_expr| expr_free_var_names(arg_expr).contains(var));
+            let (new_var, base_pred) = if captured {
+                let fresh = format!("__qme_bind_{var}");
+                let renamed = subst_expr_var(pred, var, &fresh);
+                (fresh, renamed)
+            } else {
+                (var.clone(), (**pred).clone())
+            };
+            TypeKind::Refined {
+                var: new_var,
+                base: new_base,
+                pred: Box::new(subst_expr_map(&base_pred, &inner)),
+            }
+        }
+        TypeKind::Tuple(elems) => TypeKind::Tuple(
+            elems
+                .iter()
+                .map(|e| subst_refinement_args(e, param_map))
+                .collect(),
+        ),
+        TypeKind::Named {
+            name,
+            type_args,
+            value_indices,
+        } => TypeKind::Named {
+            name: name.clone(),
+            type_args: type_args
+                .iter()
+                .map(|t| subst_refinement_args(t, param_map))
+                .collect(),
+            value_indices: value_indices
+                .iter()
+                .map(|idx| subst_expr_map(idx, param_map))
+                .collect(),
+        },
+        TypeKind::Fn {
+            closure_mode,
+            params,
+            ret,
+            effects,
+        } => TypeKind::Fn {
+            closure_mode: *closure_mode,
+            params: params
+                .iter()
+                .map(|p| subst_refinement_args(p, param_map))
+                .collect(),
+            ret: Box::new(subst_refinement_args(ret, param_map)),
+            effects: effects.clone(),
+        },
+        TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(subst_refinement_args(inner, param_map))),
+        _ => ty.kind.clone(),
+    };
+    TypeExpr { kind, ..ty.clone() }
 }
 
 fn expr_mentions_float(expr: &Expr, smt_facts: &SmtFactEnv) -> bool {
