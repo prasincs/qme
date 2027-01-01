@@ -655,8 +655,28 @@ Status legend:
 - **Assumptions / Backtrack Triggers:**
   1. Stricter than before: rebinding a name no longer hides an unconsumed linear value.
   2. `async_channel_l3.qme` reports 50 SMT discharges, not 51. The lost one proved an index against a local `cap` that had captured the field's length. Trigger to revisit: dependent field types (`ch.buf : Array<Int, ch.cap>`) would prove it properly.
-  3. Not addressed: argument evaluation order and handler clause types (issue #28, causes 2 and 3).
+  3. Not addressed: argument evaluation order (`ADR-041`) and handler clause types (issue #28, cause 3).
 - **Backtrack / Migration Path:**
   - One pass and one call site; no syntax, evaluation or codegen change.
+
+---
+
+## ADR-041: Types and Operands Mention Only Values
+- **Decision ID & Status:** `ADR-041` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The calculus lets types range over pure values, but the checker also let them mention a `let mut`, so an assignment changed what a type or an earlier operand meant (issue #28, cause 2). After `ADR-040`'s renaming, `lang/values.rs` names the value instead. The checker sees the left side as the right:
+  - `let i: { v: Int | v >= m } = 1` becomes `let m' = m; let i: { v: Int | v >= m' } = 1`
+  - `g(n, { n = 5; 1 })` becomes `{ let n' = n; g(n', { n = 5; 1 }) }`
+  1. **Operands** are named only when a later one may assign what they read, directly or through a call that runs a handler or closure. Evaluation order is kept.
+  2. **Signatures** mean the parameters as passed. A body that assigns a parameter its signature mentions gets a copy.
+  3. **Assignment starts a new version.** Facts about the old value are kept under a new name instead of deleted.
+  4. **Short circuits.** The right side of `&&` and `||` may not run, so what it assigns is unknown afterwards, and what it consumes does not count as consumed.
+  - Evaluation and codegen still use the original AST. Error messages show source text.
+  - Alternative considered: convert every function to A-normal form. Same guarantee, but it would rename operands in every program to fix the few that need it.
+  - Tests: `crates/qme-core/tests/value_restriction.rs` runs every accepted program from a small grammar and checks its contracts; `examples/adversarial/52`–`54`.
+- **Assumptions / Backtrack Triggers:**
+  1. Naming an operand binds it with `let`, so a linear operand before a conflicting one may be rejected. Trigger to revisit: a real program that needs it.
+  2. Not addressed: refinements inside tuple, function and handler clause types are not compared (issue #28, cause 3).
+- **Backtrack / Migration Path:**
+  - One pass, one solver operation and the `&&`/`||` case in `checker.rs`; no syntax, evaluation or codegen change.
 
 ---

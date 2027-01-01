@@ -13,6 +13,7 @@ pub mod eval;
 mod exhaustive;
 pub mod lexer;
 pub mod parser;
+mod values;
 
 pub use ast::{
     BinOp, Block, EffectDecl, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param, Pattern,

@@ -18,6 +18,7 @@ use crate::lang::ast::{
 use crate::lang::binders;
 use crate::lang::debug_zoom::{InferredDebugZoom, infer_debug_zoom};
 use crate::lang::parser::parse_program;
+use crate::lang::values;
 use crate::modes::{
     Linearity, Locality, Mode, Uniqueness, check_closure_capture, check_grade_mode_coupling,
     check_in_place_mutation, check_region_escape,
@@ -289,6 +290,28 @@ impl SmtFactEnv {
 
     fn atom_mentions_float(&self, atom: &ArithAtom) -> bool {
         self.mentions_float(&atom.lhs) || self.mentions_float(&atom.rhs)
+    }
+
+    /// Starts a new version of `name`. Facts about the value it had now refer to `old`.
+    fn assign_var(&mut self, name: &str, old: &str) {
+        let rename = |lin: &mut LinearExpr| {
+            if let Some(coeff) = lin.coeffs.remove(name) {
+                lin.coeffs.insert(old.to_string(), coeff);
+            }
+        };
+        if let Some(init) = self.var_init.remove(name) {
+            self.var_init.insert(old.to_string(), init);
+        }
+        self.var_init.values_mut().for_each(rename);
+        for atom in &mut self.atoms {
+            rename(&mut atom.lhs);
+            rename(&mut atom.rhs);
+        }
+        for vars in [&mut self.nat_vars, &mut self.float_vars] {
+            if vars.contains(name) {
+                vars.insert(old.to_string());
+            }
+        }
     }
 
     fn invalidate_var(&mut self, name: &str) {
@@ -1073,7 +1096,7 @@ impl Checker {
 
     fn check_fn(&mut self, func: &FnDecl) {
         let source = func;
-        let func = &binders::unique_binders(source, |name| self.fn_sigs.contains_key(name));
+        let func = &binders::elaborate(source, |name| self.fn_sigs.contains_key(name));
         // Validate declared monoidal effect row
         let mut row = EffectRow::empty();
         let mut allowed_effects = BTreeSet::new();
@@ -1537,12 +1560,15 @@ impl Checker {
                         uniqueness_state: init_uniq_state,
                         alias_root: let_alias_root,
                     };
-                    if name != "_" {
+                    let reported = !binders::is_snapshot(name);
+                    if name != "_" && reported {
                         fn_meta.bindings.insert(binders::display(name), binding.clone());
                     }
                     env.insert(name.clone(), binding);
                     local_names.push((name.clone(), *span));
-                    recorded_bindings.push((binders::display(name), *grade, eff_mode));
+                    if reported {
+                        recorded_bindings.push((binders::display(name), *grade, eff_mode));
+                    }
                 }
                 Stmt::LetTuple {
                     bindings,
@@ -1788,7 +1814,8 @@ impl Checker {
                             );
                         }
                     }
-                    smt_facts.invalidate_var(name);
+                    let old = binders::old_version(name, self.fresh_id());
+                    smt_facts.assign_var(name, &old);
                     if type_ok
                         && !smt_facts.float_vars.contains(name)
                         && let Some(lin) = lower_linear_expr(value)
@@ -3195,6 +3222,9 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
+                // `&&` and `||` may skip the right side, so nothing it does is certain afterwards.
+                let skipped = matches!(op, BinOp::And | BinOp::Or)
+                    .then(|| (env.clone(), smt_facts.clone()));
                 let r = self.check_expr(
                     rhs,
                     env,
@@ -3204,6 +3234,24 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
+                if let Some((env_if_skipped, facts_if_skipped)) = skipped {
+                    for (name, b) in env.iter_mut() {
+                        if let Some(before) = env_if_skipped.get(name) {
+                            b.min_runtime_uses = before.min_runtime_uses;
+                            b.is_consumed = before.is_consumed;
+                        }
+                    }
+                    *smt_facts = facts_if_skipped;
+                    let mut assigned = BTreeSet::new();
+                    collect_assigned_vars_expr(rhs, &mut assigned);
+                    for v in &assigned {
+                        let old = binders::old_version(v, self.fresh_id());
+                        smt_facts.assign_var(v, &old);
+                    }
+                    if values::may_call(rhs) {
+                        self.invalidate_handler_mutated(smt_facts);
+                    }
+                }
                 let l_is_float = l.ty.as_ref().is_some_and(is_float_ty);
                 let r_is_float = r.ty.as_ref().is_some_and(is_float_ty);
                 if ctx_universe == Universe::Exec && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
@@ -10794,14 +10842,14 @@ fn collect_strict_linear_conjuncts(expr: &Expr, out: &mut Vec<ArithAtom>) -> Opt
     }
 }
 
-fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
+pub(super) fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     collect_assigned_vars_block_inner(block, &mut out);
     out
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+pub(super) fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Unit(_)
         | Expr::Int(_, _)
@@ -12112,7 +12160,7 @@ fn merge_prop0(
     (kind, u, a.2 || b.2, a.3 || b.3)
 }
 
-fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
+pub(super) fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Var(name, _) => {
             if !bound.contains(name) {

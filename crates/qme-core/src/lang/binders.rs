@@ -5,11 +5,18 @@
 //! binder that reuses a name already seen in the function. Names are restored for display.
 
 use crate::lang::ast::{Block, Expr, FnDecl, Param, Pattern, ProofStmt, Stmt, TypeExpr, TypeKind};
+use crate::lang::checker::{
+    collect_assigned_vars_block, collect_assigned_vars_expr, collect_free_vars,
+};
+use crate::lang::values::{Values, prepend};
 use qme_smt::CounterexampleModel;
 use std::collections::BTreeSet;
 
 /// Separates a source name from its identity. The lexer rejects it, so no program can spell it.
 const MARK: char = '\u{E000}';
+
+/// Follows `MARK` in the name of a value.
+const SNAPSHOT: char = '\u{E001}';
 
 /// Calls to these always reach the builtin, even when a local variable has the same name.
 const BUILTIN_FNS: &[&str] = &[
@@ -49,12 +56,27 @@ pub(crate) fn marked(name: &str, id: usize) -> String {
     format!("{name}{MARK}{id}")
 }
 
+/// A name for the value of `text`, which the value restriction introduced (ADR-041).
+pub(crate) fn snapshot(text: &str, id: usize) -> String {
+    format!("{text}{MARK}{SNAPSHOT}{id}")
+}
+
+/// A name for the value `name` had before an assignment. No [`snapshot`] has the inner mark.
+pub(crate) fn old_version(name: &str, id: u64) -> String {
+    format!("{name}{MARK}{MARK}{SNAPSHOT}{id}")
+}
+
+/// Whether the checker introduced `name`, so that reports should leave it out.
+pub(crate) fn is_snapshot(name: &str) -> bool {
+    name.contains(SNAPSHOT)
+}
+
 /// Removes every identity from `text`, leaving the names the programmer wrote.
 pub(crate) fn display(text: &str) -> String {
     let mut parts = text.split(MARK);
     let mut out = parts.next().unwrap_or_default().to_string();
     for part in parts {
-        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+        out.push_str(part.trim_start_matches(|c: char| c == SNAPSHOT || c.is_ascii_digit()));
     }
     out
 }
@@ -67,9 +89,20 @@ pub(crate) fn display_model(model: &CounterexampleModel) -> String {
     entries.join(", ")
 }
 
-/// Returns `func` with every local binder distinct. Parameters keep their names.
-pub(crate) fn unique_binders(func: &FnDecl, is_global_fn: impl Fn(&str) -> bool) -> FnDecl {
-    Renamer::new(&is_global_fn, false).function(func)
+/// Returns `func` in the form the checker reasons about: every local binder is distinct, and types
+/// and operands mention only immutable values. Parameters keep their names.
+pub(crate) fn elaborate(func: &FnDecl, is_global_fn: impl Fn(&str) -> bool) -> FnDecl {
+    let mut renamer = Renamer::new(&is_global_fn, false);
+    let mut func = renamer.function(func);
+    if !renamer.mutated.is_empty() {
+        let mut values = Values {
+            mutated: renamer.mutated,
+            mutated_by_calls: renamer.mutated_by_calls,
+            next_id: renamer.next_id,
+        };
+        values.block(&mut func.body);
+    }
+    func
 }
 
 struct Renamer<'a> {
@@ -81,6 +114,11 @@ struct Renamer<'a> {
     next_id: usize,
     /// Binders in scope, innermost last: source name and unique name.
     scope: Vec<(String, String)>,
+    /// Variables assigned anywhere, and those assigned in a handler clause or closure.
+    mutated: BTreeSet<String>,
+    mutated_by_calls: BTreeSet<String>,
+    /// How many handler clauses and closures enclose the current position.
+    deferred_depth: usize,
 }
 
 impl<'a> Renamer<'a> {
@@ -91,10 +129,13 @@ impl<'a> Renamer<'a> {
             used: BTreeSet::new(),
             next_id: 1,
             scope: Vec::new(),
+            mutated: BTreeSet::new(),
+            mutated_by_calls: BTreeSet::new(),
+            deferred_depth: 0,
         }
     }
 
-    fn function(mut self, func: &FnDecl) -> FnDecl {
+    fn function(&mut self, func: &FnDecl) -> FnDecl {
         let mut func = func.clone();
         for p in &func.params {
             self.used.insert(p.name.clone());
@@ -104,8 +145,54 @@ impl<'a> Renamer<'a> {
             self.ty(&mut p.ty);
         }
         self.ty(&mut func.ret_ty);
+        let assigned = collect_assigned_vars_block(&func.body);
+        let copies = self.copy_params(&func.params, Some(&func.ret_ty), &assigned);
         self.block(&mut func.body);
+        func.body.stmts.splice(0..0, copies);
         func
+    }
+
+    /// A signature refers to the values its parameters had on entry. If the body assigns one that
+    /// a type mentions, the body gets a copy to assign.
+    fn copy_params(
+        &mut self,
+        params: &[Param],
+        ret_ty: Option<&TypeExpr>,
+        assigned: &BTreeSet<String>,
+    ) -> Vec<Stmt> {
+        let mut mentioned = BTreeSet::new();
+        for ty in params.iter().map(|p| &p.ty).chain(ret_ty) {
+            collect_type_free_vars(ty, &mut mentioned);
+        }
+        let mut copies = Vec::new();
+        for p in params.iter().filter(|p| mentioned.contains(&p.name)) {
+            let source = match self.scope.iter().rev().find(|(_, unique)| *unique == p.name) {
+                Some((source, _)) if assigned.contains(source) && !self.rename_all => source.clone(),
+                _ => continue,
+            };
+            let name = snapshot(&source, self.next_id);
+            self.next_id += 1;
+            self.scope.push((source, name.clone()));
+            copies.push(Stmt::Let {
+                name,
+                mutable: true,
+                grade: p.grade,
+                mode: p.mode,
+                is_secret: p.is_secret,
+                is_comptime: false,
+                ty: Some(p.ty.clone()),
+                value: Expr::Var(p.name.clone(), p.span),
+                span: p.span,
+            });
+        }
+        copies
+    }
+
+    /// Runs `f` on code that executes when something else calls it.
+    fn deferred(&mut self, f: impl FnOnce(&mut Self)) {
+        self.deferred_depth += 1;
+        self.scoped(f);
+        self.deferred_depth -= 1;
     }
 
     fn bind(&mut self, name: &mut String) {
@@ -182,6 +269,10 @@ impl<'a> Renamer<'a> {
             }
             Stmt::Assign { name, value, .. } => {
                 self.resolve(name);
+                self.mutated.insert(name.clone());
+                if self.deferred_depth > 0 {
+                    self.mutated_by_calls.insert(name.clone());
+                }
                 self.expr(value);
             }
             Stmt::IndexAssign {
@@ -319,12 +410,16 @@ impl<'a> Renamer<'a> {
             } => {
                 // The capability is in scope in the body, not in its own handler clauses.
                 for clause in clauses {
-                    self.scoped(|r| {
+                    self.deferred(|r| {
                         r.params(&mut clause.params);
                         if let Some(ret_ty) = &mut clause.ret_ty {
                             r.ty(ret_ty);
                         }
+                        let assigned = collect_assigned_vars_block(&clause.body);
+                        let copies =
+                            r.copy_params(&clause.params, clause.ret_ty.as_ref(), &assigned);
                         r.block(&mut clause.body);
+                        clause.body.stmts.splice(0..0, copies);
                     });
                 }
                 self.scoped(|r| {
@@ -336,11 +431,15 @@ impl<'a> Renamer<'a> {
                 self.resolve(cap);
                 self.exprs(args);
             }
-            Expr::Closure { params, body, .. } => self.scoped(|r| {
+            Expr::Closure { params, body, .. } => self.deferred(|r| {
                 r.params(params);
+                let mut assigned = BTreeSet::new();
+                collect_assigned_vars_expr(body, &mut assigned);
+                let copies = r.copy_params(params, None, &assigned);
                 r.expr(body);
+                prepend(copies, body);
             }),
-            Expr::Thunk { body, .. } | Expr::Lazy { body, .. } => self.expr(body),
+            Expr::Thunk { body, .. } | Expr::Lazy { body, .. } => self.deferred(|r| r.expr(body)),
             Expr::ObsProbe { args, .. } | Expr::ObsDiagram { args, .. } => self.exprs(args),
             Expr::Forall { var, body, .. } | Expr::Exists { var, body, .. } => self.scoped(|r| {
                 r.bind(var);
@@ -413,6 +512,36 @@ impl<'a> Renamer<'a> {
             | TypeKind::Cap(_)
             | TypeKind::Infer => {}
         }
+    }
+}
+
+fn collect_type_free_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+    match &ty.kind {
+        TypeKind::Named { type_args, value_indices, .. } => {
+            for t in type_args {
+                collect_type_free_vars(t, out);
+            }
+            for e in value_indices {
+                collect_free_vars(e, &mut BTreeSet::new(), out);
+            }
+        }
+        TypeKind::Refined { var, base, pred } => {
+            collect_type_free_vars(base, out);
+            collect_free_vars(pred, &mut BTreeSet::from([var.clone()]), out);
+        }
+        TypeKind::Tuple(items) => {
+            for t in items {
+                collect_type_free_vars(t, out);
+            }
+        }
+        TypeKind::Fn { params, ret, .. } => {
+            for t in params {
+                collect_type_free_vars(t, out);
+            }
+            collect_type_free_vars(ret, out);
+        }
+        TypeKind::Lazy(inner) => collect_type_free_vars(inner, out),
+        _ => {}
     }
 }
 
