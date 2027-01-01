@@ -1,0 +1,12 @@
+// expect-error: E-QTT-LinearDrop
+// Adversarial 51 (issue #28): binding `t` again does not consume the linear value it hides.
+
+fn open(x: Int) -> 1 once Int {
+  return x;
+}
+
+fn main() -> Int {
+  let t: 1 once Int = open(1);
+  let t: Int = 2;
+  return t;
+}

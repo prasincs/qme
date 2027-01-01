@@ -32,7 +32,7 @@ pub const CURATED_EXAMPLES: &[CuratedExample] = &[
         label: "4-Layer Bounded Channel (L0..L3, LIVE)",
         kind: ExampleKind::Showcase,
         path: "examples/async_channel_l3.qme",
-        summary: "Flagship M3/M4 colorless-async bounded FIFO channel: Perceus L0 ring buffer refining through L1/L2 to a 13-LOC L3 spec (29.38x zoom, 51 SMT VCs, LIVE badge, 0 B Grade-0 erasure).",
+        summary: "Flagship M3/M4 colorless-async bounded FIFO channel: Perceus L0 ring buffer refining through L1/L2 to a 13-LOC L3 spec (29.38x zoom, 50 SMT VCs, LIVE badge, 0 B Grade-0 erasure).",
         default_entry: Some("demo_async_channel_l3"),
         default_int_arg: None,
         int_width: IntWidth::I64,

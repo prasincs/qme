@@ -15,6 +15,7 @@ use crate::lang::ast::{
     Program, ProofStmt, Span, SpecDecl, Stmt, StructDecl, TypeExpr, TypeKind, UnOp, ZoomChainDecl,
     ZoomDecl,
 };
+use crate::lang::binders;
 use crate::lang::debug_zoom::{InferredDebugZoom, infer_debug_zoom};
 use crate::lang::parser::parse_program;
 use crate::modes::{
@@ -525,7 +526,7 @@ impl Checker {
     fn emit(&mut self, code: &str, message: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic {
             code: code.to_string(),
-            message: message.into(),
+            message: binders::display(&message.into()),
             span,
         });
     }
@@ -826,11 +827,11 @@ impl Checker {
     }
 
     fn register_struct(&mut self, decl: &StructDecl) {
-        if self
-            .structs
-            .insert(decl.name.clone(), decl.clone())
-            .is_some()
-        {
+        let mut closed = decl.clone();
+        for field in &mut closed.fields {
+            field.ty = close_type(&field.ty);
+        }
+        if self.structs.insert(decl.name.clone(), closed).is_some() {
             self.emit(
                 "E-Struct-Duplicate",
                 format!("duplicate struct declaration `{}`", decl.name),
@@ -840,7 +841,11 @@ impl Checker {
     }
 
     fn register_enum(&mut self, decl: &EnumDecl) {
-        if self.enums.insert(decl.name.clone(), decl.clone()).is_some() {
+        let mut closed = decl.clone();
+        for ty in closed.variants.iter_mut().flat_map(|v| &mut v.fields) {
+            *ty = close_type(ty);
+        }
+        if self.enums.insert(decl.name.clone(), closed).is_some() {
             self.emit(
                 "E-Enum-Duplicate",
                 format!("duplicate enum declaration `{}`", decl.name),
@@ -1067,6 +1072,8 @@ impl Checker {
     }
 
     fn check_fn(&mut self, func: &FnDecl) {
+        let source = func;
+        let func = &binders::unique_binders(source, |name| self.fn_sigs.contains_key(name));
         // Validate declared monoidal effect row
         let mut row = EffectRow::empty();
         let mut allowed_effects = BTreeSet::new();
@@ -1277,7 +1284,7 @@ impl Checker {
             effects: func.effects.clone(),
             bindings: all_bindings,
         });
-        self.debug_zooms.push(infer_debug_zoom(func));
+        self.debug_zooms.push(infer_debug_zoom(source));
     }
 
     fn check_binding_exit(&mut self, b: &Binding, span: Span) {
@@ -1531,11 +1538,11 @@ impl Checker {
                         alias_root: let_alias_root,
                     };
                     if name != "_" {
-                        fn_meta.bindings.insert(name.clone(), binding.clone());
+                        fn_meta.bindings.insert(binders::display(name), binding.clone());
                     }
                     env.insert(name.clone(), binding);
                     local_names.push((name.clone(), *span));
-                    recorded_bindings.push((name.clone(), *grade, eff_mode));
+                    recorded_bindings.push((binders::display(name), *grade, eff_mode));
                 }
                 Stmt::LetTuple {
                     bindings,
@@ -1709,10 +1716,10 @@ impl Checker {
                             uniqueness_state: UniquenessState::initial(elem_mode),
                             alias_root: None,
                         };
-                        fn_meta.bindings.insert(tb.name.clone(), binding.clone());
+                        fn_meta.bindings.insert(binders::display(&tb.name), binding.clone());
                         env.insert(tb.name.clone(), binding);
                         local_names.push((tb.name.clone(), tb.span));
-                        recorded_bindings.push((tb.name.clone(), *grade, elem_mode));
+                        recorded_bindings.push((binders::display(&tb.name), *grade, elem_mode));
                     }
                 }
                 Stmt::Assign { name, value, span } => {
@@ -2298,7 +2305,7 @@ impl Checker {
 
                     // Record verified lexical defer for non-honor-system `zoom` verification
                     if has_binding && cleanup_cfl_ok {
-                        fn_meta.deferred_bindings.insert(binding.clone());
+                        fn_meta.deferred_bindings.insert(binders::display(binding));
                     }
 
                     // Mark ONLY this specific binding as lexically deferred inside `body` (no coarse scope flag!)
@@ -2385,9 +2392,9 @@ impl Checker {
                         uniqueness_state: UniquenessState::Aliased(Span::default()),
                         alias_root: None,
                     };
-                    fn_meta.bindings.insert(var.clone(), loop_binding.clone());
+                    fn_meta.bindings.insert(binders::display(var), loop_binding.clone());
                     let prev = env.insert(var.clone(), loop_binding);
-                    recorded_bindings.push((var.clone(), Grade::Omega, Mode::global_shared()));
+                    recorded_bindings.push((binders::display(var), Grade::Omega, Mode::global_shared()));
 
                     let assigned_in_loop = collect_assigned_vars_block(body);
                     let (mut loop_smt, inductive_bounds) =
@@ -3039,7 +3046,7 @@ impl Checker {
                 )
         };
         if proven {
-            self.proven_no_overflow.insert(no_overflow_key(expr));
+            self.proven_no_overflow.insert(binders::display(&no_overflow_key(expr)));
         }
     }
 
@@ -6253,7 +6260,7 @@ impl Checker {
         out_contains_cap: &mut Option<String>,
         span: Span,
     ) -> (Option<TypeExpr>, Mode) {
-        // 1. Built-in function table
+        // 1. Built-in function table (list new names in `binders::BUILTIN_FNS`)
         match callee {
             "Array::fill" => {
                 if args.len() != 2 {
@@ -8177,9 +8184,9 @@ impl Checker {
                     uniqueness_state: UniquenessState::initial(mode),
                     alias_root: scrut_alias,
                 };
-                fn_meta.bindings.insert(name.clone(), binding.clone());
+                fn_meta.bindings.insert(binders::display(name), binding.clone());
                 env.insert(name.clone(), binding);
-                recorded_bindings.push((name.clone(), Grade::Omega, mode));
+                recorded_bindings.push((binders::display(name), Grade::Omega, mode));
             }
             Pattern::Tuple(pats, _) => {
                 let elem_tys: Option<&[TypeExpr]> = scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
@@ -8393,6 +8400,7 @@ impl Checker {
             match solver.solve_vc(&vc) {
                 SmtVerdict::Verified(_cert) => {}
                 SmtVerdict::Sat(model) => {
+                    let model = binders::display_model(&model);
                     self.emit(
                         "E-SMT-Refuted",
                         format!(
@@ -8604,7 +8612,9 @@ impl Checker {
                     self.smt_discharged += 1;
                     Ok(())
                 }
-                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Sat(model) => {
+                    Err(format!("counterexample {{{}}}", binders::display_model(&model)))
+                }
                 SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
                 SmtVerdict::Unknown(tel) => Err(format!(
                     "SMT Unknown: {}",
@@ -8673,7 +8683,9 @@ impl Checker {
             );
             return match OxizSolver::new().solve_vc(&vc) {
                 SmtVerdict::Verified(_cert) => Ok(()),
-                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Sat(model) => {
+                    Err(format!("counterexample {{{}}}", binders::display_model(&model)))
+                }
                 SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
                 SmtVerdict::Unknown(tel) => Err(format!(
                     "SMT Unknown: {}",
@@ -8725,7 +8737,8 @@ impl Checker {
                 continue;
             }
 
-            let fresh_sym = format!("__qme_ref_{var}");
+            // Displays as `__qme_ref_v`; the mark keeps a variable of that name from matching it.
+            let fresh_sym = binders::marked(&format!("__qme_ref_{var}"), 0);
             let mut assumptions = smt_facts.build_assumptions();
 
             if is_non_negative_int_ty(base) || is_non_negative_int_ty(actual) {
@@ -8823,6 +8836,7 @@ impl Checker {
                 match solver.solve_vc(&vc) {
                     SmtVerdict::Verified(_cert) => {}
                     SmtVerdict::Sat(model) => {
+                        let model = binders::display_model(&model);
                         self.emit(
                             "E-SMT-RefinementFailed",
                             format!(
@@ -10336,6 +10350,12 @@ fn hide_param_names(
         .map(|p| instantiate_type(p, &hidden, TypePosition::Expected))
         .collect();
     (params, instantiate_type(ret, &hidden, TypePosition::Result))
+}
+
+/// A field's type is read wherever the field is used, so it forgets any length it cannot resolve:
+/// `cap` in `struct S { buf: Array<Int, cap>, cap: Nat }` is not the reader's `cap`.
+fn close_type(ty: &TypeExpr) -> TypeExpr {
+    instantiate_type(ty, &ParamArgs::new(), TypePosition::Result)
 }
 
 /// Restates `ty` in the caller's scope: array lengths and refinement predicates that name a callee

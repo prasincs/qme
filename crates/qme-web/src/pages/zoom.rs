@@ -97,7 +97,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
         edge_name: "Base Implementation (`channel_l0_*`)",
         gluing_invariant: "`cap > 0 && count <= cap && head < cap && tail < cap && tail == (head + count) % cap`",
         witness_term: "Concrete circular buffer `buf[0..cap)` with wrap-around cursors `head`, `tail`, `count`",
-        collapse_rules: "Base layer — full machine-level ownership & bounds proofs discharged by `qme-smt` (`51` VCs).",
+        collapse_rules: "Base layer — full machine-level ownership & bounds proofs discharged by `qme-smt` (`50` VCs).",
         start_marker: "// === LAYER L0 START ===",
         end_marker: "// === LAYER L0 END ===",
         contract_start_marker: "zoom ChannelL0ToL1",

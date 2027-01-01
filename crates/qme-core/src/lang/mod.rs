@@ -5,6 +5,7 @@
 //! using first-class parsed `Prop_0` AST expressions (zero opaque strings for logic).
 
 pub mod ast;
+mod binders;
 pub mod checker;
 pub mod comptime;
 pub mod debug_zoom;

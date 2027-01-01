@@ -643,3 +643,20 @@ Status legend:
   - Confined to `checker.rs`; no syntax or codegen change.
 
 ---
+
+## ADR-040: A Variable Is Its Binder, Not Its Name
+- **Decision ID & Status:** `ADR-040` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Types, solver facts and the environment all refer to variables by name, so a second binder with the same name changed what existing types meant (issue #28, cause 1). `lang/binders.rs` now gives every local binder in a function a distinct name before checking, so equal names mean equal variables:
+  1. **Renaming.** A binder that reuses a name gets a suffix the lexer rejects. Diagnostics, recorded bindings and overflow keys show the source name. Evaluation and codegen still use the original AST.
+  2. **Solver symbols.** The symbol for a refined value (`__qme_ref_v`) carries the same mark, so no program can spell it.
+  3. **Field types are closed.** In `struct S { buf: Array<Int, cap>, cap: Nat }`, `cap` used to be captured by any local `cap` where the field was read. A struct or enum field now forgets a length it cannot resolve.
+  - Alternative considered: carry binding ids through `LinearExpr` and `SmtFactEnv`. Same guarantee, but every site that handles a name must be right, not just one pass.
+  - Tests: renaming every local leaves the checker's report unchanged on every example (`lang/binders.rs`); `crates/qme-core/tests/binder_identity.rs`; `examples/adversarial/49`–`51`.
+- **Assumptions / Backtrack Triggers:**
+  1. Stricter than before: rebinding a name no longer hides an unconsumed linear value.
+  2. `async_channel_l3.qme` reports 50 SMT discharges, not 51. The lost one proved an index against a local `cap` that had captured the field's length. Trigger to revisit: dependent field types (`ch.buf : Array<Int, ch.cap>`) would prove it properly.
+  3. Not addressed: argument evaluation order and handler clause types (issue #28, causes 2 and 3).
+- **Backtrack / Migration Path:**
+  - One pass and one call site; no syntax, evaluation or codegen change.
+
+---

@@ -189,7 +189,7 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                         <tr>
                             <td><strong>"Semantic Zoom"</strong></td>
                             <td class="mono">"async_channel_l3.qme (L0 382 LOC / L3 13 LOC)"</td>
-                            <td class="mono">"29.38× · 51 SMT VCs"</td>
+                            <td class="mono">"29.38× · 50 SMT VCs"</td>
                             <td class="mono">"Target >= 10.0×"</td>
                             <td><span class="badge badge-live">"TS → LIVE (WET)"</span></td>
                         </tr>
