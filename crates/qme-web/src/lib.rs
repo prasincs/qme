@@ -24,6 +24,7 @@ use examples::{CURATED_EXAMPLES, CuratedExample, find_example};
 use leptos::prelude::*;
 use leptos_router::components::{A, Route, Router, Routes};
 use leptos_router::path;
+use pages::feedback::FeedbackPage;
 use pages::overview::OverviewPage;
 use pages::playground::PlaygroundPage;
 use pages::runner::WasmRunnerPage;
@@ -190,6 +191,9 @@ pub fn App() -> impl IntoView {
                     <A href=app_route("/wasm-runner") attr:class="nav-link">
                         "Live .qme → .wasm"
                     </A>
+                    <A href=app_route("/feedback") attr:class="nav-link">
+                        "Feedback"
+                    </A>
                     <a
                         href="https://github.com/prasincs/qme"
                         target="_blank"
@@ -216,6 +220,7 @@ pub fn App() -> impl IntoView {
                 <Route path=path!("/zoom") view=ZoomExplorerPage />
                 <Route path=path!("/playground") view=PlaygroundPage />
                 <Route path=path!("/wasm-runner") view=WasmRunnerPage />
+                <Route path=path!("/feedback") view=FeedbackPage />
             </Routes>
 
             <footer class="footer">
@@ -253,6 +258,7 @@ mod tests {
         assert_eq!(app_route("/zoom"), "/zoom");
         assert_eq!(app_route("/playground"), "/playground");
         assert_eq!(app_route("wasm-runner"), "/wasm-runner");
+        assert_eq!(app_route("/feedback"), "/feedback");
         assert_eq!(
             asset_url("assets/wasm/sieve_of_eratosthenes.wasm"),
             "/assets/wasm/sieve_of_eratosthenes.wasm"

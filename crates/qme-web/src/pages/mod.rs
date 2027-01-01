@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod feedback;
 pub mod overview;
 pub mod playground;
 pub mod runner;
