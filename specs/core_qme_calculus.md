@@ -229,10 +229,51 @@ To block Pédrot & Tabareau's Fire Triangle contradiction ($\vdash \star : \text
 - **`T-DependentIndex-Pure`:** In $\Sigma(x :^q A @ m). B$, $(x :^q A @ m) \to[\zeta] C$, $\{x : A \mid \varphi(x)\}$, Event-B `witness`/`invariant` expressions, and dependent elimination `match V return x. P(x)`, the scrutinee/index $V$ MUST be derivable under $\Gamma \vdash_{\text{val}} V : A @ m \in \mathcal{U}$ with $\mathcal{U} \in \{\text{Exec}, \text{Prop}_0\}$ AND **strictly free of effectful `thunk(M)` / `fn(x) => M` bodies ($\zeta \neq \emptyset$) and free of any nested `Obs_0` subterms**. Effectful thunks and `Obs_0` views are banned from entering dependent types or `Prop_0` indices even when syntactically wrapped in `thunk(...)` or `fn(...)`.
 - **`T-DefEq-Pure`:** Definitional equality $0\Gamma \vdash V_1 \equiv V_2 : A$ is defined strictly over pure terminating `Val` and `Prop_0` terms with empty effect row ($\zeta = \emptyset$) and zero `Obs_0` subterms. No `perform`, `provide`, `force` of effectful thunks, congruence/eta reduction under effectful or `Obs_0`-containing `thunk(M)`/`fn(x) => M`, or `Obs_0` construct may reduce or compare inside type conversion.
 - **`T-Refinement-Kernel`:** Discharging `assert_refinement(φ, witness)` via `qme-smt` (`oxiz`) requires a `ProofCert` verified by `qme_smt::kernel::verify_certificate` (`ADR-007`); unchecked solver `Unsat` results are never admitted into `Prop_0`.
+- **`T-Sub`:** If $\Gamma \vdash_{\text{val}} V : A$ and $\Gamma; \Phi \vdash \text{self}(V, A) <: B$ (§5.4), then $\Gamma \vdash_{\text{val}} V : B$. Here $\text{self}(V, A) = \{x : A \mid x = V\}$ for an integer $V$, and a literal is checked component by component, each against its own value.
+- **`T-Join`:** Branches and array elements have type $B$ if each has a type that is a subtype of $B$. $B$ is the expected type or, when there is none, the common type with differing refinements and lengths dropped.
+- **`T-Clause`:** A handler clause `op(x : A') -> R'` implements `op(x : A) -> R` if $A <: A'$, covering mode, grade and secrecy as `S-Pi` does. For `LinearOneShot`, $R' = R$, because `resume` accepts what `perform` returns.
 
 ### 5.3 Fire Triangle Safety Theorem (M1 Mechanization Obligation)
 
 > **Theorem (CBPV Fire Triangle Consistency):** Under the core typing rules with arbitrary declared algebraic effects $\zeta$ (including `Multishot` nondeterminism and `AbortiveOneShot` failure) and arbitrary `Obs_0` visualization constructs, there is no closed derivation $\emptyset \vdash_{\text{pf}} p : (\text{false} = \text{true})$ and no closed derivation $\emptyset \vdash_{\text{pf}} p : \bot$.
+
+### 5.4 Dependent Subtyping ($\Gamma; \Phi \vdash A <: B$)
+
+$\Phi$ holds the facts in scope. The judgment is algorithmic: recursion on the two types, with `QF_LIA` queries ($\models$) only at the leaves. `T-SubMode` (§3) is unchanged and supplies $m \sqsubseteq m'$.
+
+```text
+S-Refine     Γ; Φ ⊢ A <: B     Γ, x:A; Φ, φ ⊨ ψ
+             ──────────────────────────────────────────
+             Γ; Φ ⊢ {x:A | φ} <: {x:B | ψ}                       (a missing φ or ψ is `true`)
+
+S-Num        Nat = {v:Int | 0 ≤ v},  U8 = {v:Int | 0 ≤ v < 2⁸},  U32, U64 and Usize likewise.
+             I64 is the default representation of Int, and each is a subtype of the other.
+
+S-Sigma      Γ; Φ ⊢ A <: A'    m ⊑ m'    Γ, x:A; Φ ⊢ B <: B'
+             ──────────────────────────────────────────
+             Γ; Φ ⊢ Σ(x:A@m). B <: Σ(x:A'@m'). B'
+
+S-Pi         Γ; Φ ⊢ A' <: A    m' ⊑ m    q ≤ q'    Γ, x:A'; Φ ⊢ C <: C'    ζ ⊆ ζ'    n ⊑ n'
+             ──────────────────────────────────────────────────────────────────
+             Γ; Φ ⊢ ((x :^q A@m) →[ζ] C) @ n <: ((x :^q' A'@m') →[ζ'] C') @ n'
+
+S-Thunk      Γ; Φ ⊢ C <: C'    ζ ⊆ ζ'    m ⊑ m'        ⟹   U_m[ζ] C <: U_m'[ζ'] C'      (also Lazy)
+S-Ret        Γ; Φ ⊢ A <: A'    m ⊑ m'    ζ ⊆ ζ'        ⟹   F A@m ! ζ <: F A'@m' ! ζ'
+S-Array      Γ; Φ ⊢ A <: A'    m ⊑ m'    Φ ⊨ n = n'    ⟹   Array<A@m, n> <: Array<A'@m', n'>
+S-Data       D<Aᵢ@mᵢ> <: D<A'ᵢ@m'ᵢ> by the variance of each parameter in D's fields; the type names must match
+S-Cap        Cap<E> <: Cap<E> only
+S-Secret     A <: secret A, covariantly in every component; never the reverse
+```
+
+**Side conditions**
+
+- Every $\models$ needs a certificate accepted by `verify_certificate` (`T-Refinement-Kernel`). Unknown, timeout and non-linear all mean *reject*.
+- $q \le q'$ is the order of §2.3: what the function demands must fit what its new type supplies.
+- **Lengths.** `Array<A>` is an array of some length, and so is `Array<A, n>` when `n` names nothing in scope. Any array may be used where "some length" is expected. An array of some length may not be used where a length is known.
+- **Arrays are covariant only because passing a `unique` array consumes it:** nobody can read it at the narrower type after a write at the wider one. A mutable borrow that returned the array would need an invariant rule.
+- There is no rule for reflexivity or transitivity; both are admissible.
+
+> **Theorem (`subtyping_sound`):** If $\Gamma; \Phi \vdash A <: B$, then under every assignment that satisfies $\Phi$, every value of $A$ is a value of $B$. Mechanized with `subtyping_refl` and `subtyping_trans` in `proofs/CoreQME/Subtyping.lean` for refinements, arrays, pairs and functions.
 
 ---
 
@@ -267,6 +308,7 @@ All core metatheory theorems are mechanized in `proofs/CoreQME/` (with shared le
 5. `cfl_no_multishot_linear_or_unique` & `cfl_abortive_once_discharged`
 6. `obs0_runtime_erasure_commutes` & `obs0_proof_isolation`
 7. `fire_triangle_consistency` ($\neg \exists p,\ \emptyset \vdash_{\text{pf}} p : \text{false} = \text{true}$)
+8. `subtyping_sound` (§5.4; additive, outside the frozen Stage B challenge)
 
 **Gate 2 Enforcement Cross-Reference (`@specs/axiom_whitelist.toml`, `ADR-004`, `ADR-013`):**
 - Zero `sorry`, `sorryAx`, `Admitted`, `admit`, `assume`, `native_decide`, `Lean.ofReduceBool`, `Lean.trustCompiler`, `@[implemented_by`, `@[extern`, Lean `unsafe`, or custom `axiom`; `#print axioms` $\subseteq \{\text{propext}, \text{Quot.sound}, \text{Classical.choice}\}$.

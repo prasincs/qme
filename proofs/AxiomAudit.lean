@@ -55,6 +55,12 @@ verifies every theorem depends strictly on a subset of `{propext, Quot.sound, Cl
 #print axioms CoreQME.Metatheory.type_safety
 #print axioms CoreQME.Metatheory.obs0_erasure_equivalence
 
+-- Dependent subtyping (§5.4)
+#print axioms CoreQME.Subtyping.subtyping_sound
+#print axioms CoreQME.Subtyping.subtyping_refl
+#print axioms CoreQME.Subtyping.subtyping_trans
+#print axioms CoreQME.Subtyping.covariant_parameter_unsound
+
 -- M3 Bounded Channel L0 -> L3 Ring-Buffer Gluing Refinement
 #print axioms SemanticZoom.ChannelL0L3.ring_l0_empty_wf
 #print axioms SemanticZoom.ChannelL0L3.ring_l0_capacity_bound
