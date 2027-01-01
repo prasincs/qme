@@ -23,7 +23,8 @@
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClBlock, InstBuilder, Signature, Type, Value, types,
+    AbiParam, Block as ClBlock, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
+    Type, Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -31,20 +32,28 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use qme_core::codegen_rust::IntWidth;
-use qme_core::mir::{MirBinOp, MirBlock, MirExpr, MirFunction, MirModule, MirOverflow, MirStmt, MirType, MirUnOp};
+use qme_core::mir::{
+    MirBinOp, MirBlock, MirExpr, MirFunction, MirModule, MirOverflow, MirStmt, MirType, MirUnOp,
+};
+use qme_core::runtime_tcb::native_rt::NATIVE_RT_SOURCE;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use target_lexicon::Triple;
 
 static MIR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static NATIVE_RT_LIB: OnceLock<Result<PathBuf, String>> = OnceLock::new();
 
-/// Exit code emitted by all MIR runtime traps (overflow, div/rem by zero, `MIN / -1`).
+/// Exit code emitted by all MIR runtime traps (overflow, div/rem by zero, `MIN / -1`, bounds).
 pub const MIR_TRAP_EXIT_CODE: i32 = 101;
+
+/// Byte size of `QmeArrayHeader { len: i64, elem_size: i64 }` in `NATIVE_RT_SOURCE`.
+const ARRAY_HEADER_SIZE: i64 = 16;
 
 /// Options controlling MIR -> Cranelift compilation.
 #[derive(Debug, Clone)]
@@ -82,57 +91,132 @@ pub struct MirRunResult {
     pub value_i64: Option<i64>,
 }
 
-/// Self-contained C trap stub (zero coupling to `codegen_cranelift.rs`).
-const MIR_TRAP_SHIM_C: &str = r#"
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
+/// Compiles `qme_core::runtime_tcb::native_rt::NATIVE_RT_SOURCE` once into a cached
+/// pure-Rust `staticlib` (`libqme_mir_rt_<hash>.a`) in the temp directory.
+fn ensure_native_rt_staticlib() -> Result<PathBuf, String> {
+    NATIVE_RT_LIB
+        .get_or_init(|| {
+            let hash = sha256_hex(NATIVE_RT_SOURCE.as_bytes());
+            let short = &hash[..16];
+            let cache_dir = std::env::temp_dir().join(format!("qme_mir_rt_cache_{short}"));
+            fs::create_dir_all(&cache_dir).map_err(|e| {
+                format!(
+                    "failed creating native runtime cache dir `{}`: {e}",
+                    cache_dir.display()
+                )
+            })?;
+            let lib_path = cache_dir.join(format!("libqme_mir_rt_{short}.a"));
+            if lib_path.is_file() {
+                return Ok(lib_path);
+            }
+            let pid = std::process::id();
+            let seq = MIR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let src_path = cache_dir.join(format!("qme_mir_rt_{pid}_{seq}.rs"));
+            let tmp_lib_path = cache_dir.join(format!("libqme_mir_rt_{pid}_{seq}.a"));
+            fs::write(&src_path, NATIVE_RT_SOURCE)
+                .map_err(|e| format!("failed writing NATIVE_RT_SOURCE: {e}"))?;
 
-void qme_mir_rt_trap_overflow(void) {
-    fprintf(stderr, "qme mir runtime error: integer overflow\n");
-    exit(101);
-}
+            let out = Command::new("rustc")
+                .args([
+                    "--edition",
+                    "2021",
+                    "--crate-type=staticlib",
+                    "-O",
+                    "-o",
+                ])
+                .arg(&tmp_lib_path)
+                .arg(&src_path)
+                .output();
+            let _ = fs::remove_file(&src_path);
 
-void qme_mir_rt_trap_div_zero(void) {
-    fprintf(stderr, "qme mir runtime error: integer division or remainder by zero\n");
-    exit(101);
+            let out = out.map_err(|e| format!("failed invoking `rustc` on NATIVE_RT_SOURCE: {e}"))?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp_lib_path);
+                return Err(format!(
+                    "rustc failed compiling NATIVE_RT_SOURCE (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            // Atomic-ish rename; if another process won the race, reuse its output.
+            if let Err(e) = fs::rename(&tmp_lib_path, &lib_path) {
+                let _ = fs::remove_file(&tmp_lib_path);
+                if !lib_path.is_file() {
+                    return Err(format!(
+                        "failed finalizing native runtime staticlib `{}`: {e}",
+                        lib_path.display()
+                    ));
+                }
+            }
+            Ok(lib_path)
+        })
+        .clone()
 }
-
-void qme_mir_rt_trap_div_overflow(void) {
-    fprintf(stderr, "qme mir runtime error: signed integer division or remainder overflow (MIN / -1)\n");
-    exit(101);
-}
-"#;
 
 /// Returns the exported linker symbol name for a lowered MIR function.
 pub fn mir_symbol_name(fn_name: &str) -> String {
     format!("qme_mir_fn_{fn_name}")
 }
 
-/// Converts a [`MirType`] into a Cranelift IR [`Type`].
+/// Flattens a [`MirType`] into zero or more Cranelift IR [`Type`]s.
 ///
-/// `Ok(None)` represents zero-sized [`MirType::Unit`].
-fn lower_mir_type(ty: &MirType, int_width: IntWidth) -> Result<Option<Type>, String> {
+/// - [`MirType::Unit`] produces 0 slots.
+/// - [`MirType::Array`] produces 1 pointer slot (`ptr_ty`).
+/// - [`MirType::Tuple`] recursively flattens its elements in order.
+fn lower_mir_type_flat(
+    ty: &MirType,
+    int_width: IntWidth,
+    ptr_ty: Type,
+    out: &mut Vec<Type>,
+) -> Result<(), String> {
     match ty {
-        MirType::Unit => Ok(None),
-        MirType::Bool => Ok(Some(types::I8)),
-        MirType::Int(IntWidth::I64) | MirType::I64 => Ok(Some(types::I64)),
+        MirType::Unit => Ok(()),
+        MirType::Bool => {
+            out.push(types::I8);
+            Ok(())
+        }
+        MirType::Int(IntWidth::I64) | MirType::I64 => {
+            out.push(types::I64);
+            Ok(())
+        }
         MirType::Nat => match int_width {
-            IntWidth::I64 => Ok(Some(types::I64)),
-            IntWidth::I128 => Err("unsupported MIR type `Nat(I128)` for Cranelift MIR backend".to_string()),
+            IntWidth::I64 => {
+                out.push(types::I64);
+                Ok(())
+            }
+            IntWidth::I128 => {
+                Err("unsupported MIR type `Nat(I128)` for Cranelift MIR backend".to_string())
+            }
         },
-        MirType::U8 => Ok(Some(types::I8)),
-        MirType::U32 => Ok(Some(types::I32)),
-        MirType::U64 | MirType::Usize => Ok(Some(types::I64)),
-        MirType::Float => Ok(Some(types::F64)),
-        MirType::Int(IntWidth::I128) => {
-            Err("unsupported MIR type `Int(I128)` for Cranelift MIR backend".to_string())
+        MirType::U8 => {
+            out.push(types::I8);
+            Ok(())
+        }
+        MirType::U32 => {
+            out.push(types::I32);
+            Ok(())
+        }
+        MirType::U64 | MirType::Usize => {
+            out.push(types::I64);
+            Ok(())
+        }
+        MirType::Float => {
+            out.push(types::F64);
+            Ok(())
         }
         MirType::Array(_, _) => {
-            Err("unsupported MIR type `Array` for Cranelift MIR backend".to_string())
+            out.push(ptr_ty);
+            Ok(())
         }
-        MirType::Tuple(_) => {
-            Err("unsupported MIR type `Tuple` for Cranelift MIR backend".to_string())
+        MirType::Tuple(elems) => {
+            for e in elems {
+                lower_mir_type_flat(e, int_width, ptr_ty, out)?;
+            }
+            Ok(())
+        }
+        MirType::Int(IntWidth::I128) => {
+            Err("unsupported MIR type `Int(I128)` for Cranelift MIR backend".to_string())
         }
         MirType::Struct(name) => {
             Err(format!("unsupported MIR type `Struct({name})` for Cranelift MIR backend"))
@@ -151,6 +235,124 @@ fn lower_mir_type(ty: &MirType, int_width: IntWidth) -> Result<Option<Type>, Str
         }
         MirType::Vec(_) => {
             Err("unsupported MIR type `Vec` for Cranelift MIR backend".to_string())
+        }
+    }
+}
+
+/// Converts a single scalar/pointer [`MirType`] into a Cranelift IR [`Type`].
+///
+/// `Ok(None)` represents zero-sized [`MirType::Unit`].
+fn lower_mir_type(ty: &MirType, int_width: IntWidth) -> Result<Option<Type>, String> {
+    let mut flat = Vec::with_capacity(1);
+    lower_mir_type_flat(ty, int_width, types::I64, &mut flat)?;
+    match flat.len() {
+        0 => Ok(None),
+        1 => Ok(Some(flat[0])),
+        _ => Err(format!(
+            "MIR type `{ty:?}` lowers to {} slots, expected scalar/pointer",
+            flat.len()
+        )),
+    }
+}
+
+/// Returns the `(start, end)` slot range for tuple element `index` in its flattened layout.
+fn tuple_elem_slot_range(
+    elems: &[MirType],
+    index: usize,
+    int_width: IntWidth,
+    ptr_ty: Type,
+) -> Result<(usize, usize), String> {
+    if index >= elems.len() {
+        return Err(format!(
+            "MIR tuple index `{index}` out of bounds for tuple of arity {}",
+            elems.len()
+        ));
+    }
+    let mut offset = 0usize;
+    let mut tmp = Vec::new();
+    for (i, e) in elems.iter().enumerate() {
+        tmp.clear();
+        lower_mir_type_flat(e, int_width, ptr_ty, &mut tmp)?;
+        let next = offset + tmp.len();
+        if i == index {
+            return Ok((offset, next));
+        }
+        offset = next;
+    }
+    unreachable!("checked index < elems.len()")
+}
+
+/// Returns the `(byte_size, cranelift_type)` for an array element type.
+fn array_elem_layout(elem_ty: &MirType, int_width: IntWidth, ptr_ty: Type) -> Result<(i64, Type), String> {
+    match elem_ty {
+        MirType::Bool | MirType::U8 => Ok((1, types::I8)),
+        MirType::U32 => Ok((4, types::I32)),
+        MirType::Int(IntWidth::I64)
+        | MirType::I64
+        | MirType::U64
+        | MirType::Usize => Ok((8, types::I64)),
+        MirType::Nat => match int_width {
+            IntWidth::I64 => Ok((8, types::I64)),
+            IntWidth::I128 => Err("unsupported array element type `Nat(I128)`".to_string()),
+        },
+        MirType::Float => Ok((8, types::F64)),
+        MirType::Array(_, _) => Ok((ptr_ty.bytes() as i64, ptr_ty)),
+        other => Err(format!(
+            "unsupported MIR array element type `{other:?}` for Cranelift MIR backend"
+        )),
+    }
+}
+
+/// Returns `true` if `ty` contains at least one [`MirType::Array`] pointer.
+fn type_contains_array(ty: &MirType) -> bool {
+    match ty {
+        MirType::Array(_, _) => true,
+        MirType::Tuple(elems) => elems.iter().any(type_contains_array),
+        _ => false,
+    }
+}
+
+/// Extracts all Cranelift `Value`s corresponding to [`MirType::Array`] pointers from a
+/// flattened representation of `ty`.
+fn extract_array_ptrs(
+    ty: &MirType,
+    vals: &[Value],
+    int_width: IntWidth,
+    ptr_ty: Type,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut cursor = 0usize;
+    extract_array_ptrs_at(ty, vals, &mut cursor, int_width, ptr_ty, out)
+}
+
+fn extract_array_ptrs_at(
+    ty: &MirType,
+    vals: &[Value],
+    cursor: &mut usize,
+    int_width: IntWidth,
+    ptr_ty: Type,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    match ty {
+        MirType::Unit => Ok(()),
+        MirType::Array(_, _) => {
+            if let Some(&v) = vals.get(*cursor) {
+                out.push(v);
+            }
+            *cursor += 1;
+            Ok(())
+        }
+        MirType::Tuple(elems) => {
+            for e in elems {
+                extract_array_ptrs_at(e, vals, cursor, int_width, ptr_ty, out)?;
+            }
+            Ok(())
+        }
+        _ => {
+            let mut flat = Vec::with_capacity(1);
+            lower_mir_type_flat(ty, int_width, ptr_ty, &mut flat)?;
+            *cursor += flat.len();
+            Ok(())
         }
     }
 }
@@ -190,6 +392,147 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn expr_may_alloc_array(expr: &MirExpr) -> bool {
+    match expr {
+        MirExpr::ArrayLit(_, _) => true,
+        MirExpr::Call { callee, args, ty } => {
+            matches!(callee.as_str(), "Array::fill" | "Array::clone")
+                || type_contains_array(ty)
+                || args.iter().any(expr_may_alloc_array)
+        }
+        MirExpr::MethodCall { receiver, args, .. } => {
+            expr_may_alloc_array(receiver) || args.iter().any(expr_may_alloc_array)
+        }
+        MirExpr::Binary { lhs, rhs, .. } => {
+            expr_may_alloc_array(lhs) || expr_may_alloc_array(rhs)
+        }
+        MirExpr::Unary { operand, .. } => expr_may_alloc_array(operand),
+        MirExpr::Index { base, index, .. } => {
+            expr_may_alloc_array(base) || expr_may_alloc_array(index)
+        }
+        MirExpr::Tuple(elems, _) => elems.iter().any(expr_may_alloc_array),
+        MirExpr::TupleField { base, .. } | MirExpr::Field { base, .. } => {
+            expr_may_alloc_array(base)
+        }
+        MirExpr::Block(b) => block_may_alloc_array(b),
+        MirExpr::StructLit { fields, base, .. } => {
+            fields.iter().any(|(_, e)| expr_may_alloc_array(e))
+                || base.as_deref().is_some_and(expr_may_alloc_array)
+        }
+        MirExpr::Match { scrutinee, arms, .. } => {
+            expr_may_alloc_array(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_may_alloc_array)
+                        || expr_may_alloc_array(&a.body)
+                })
+        }
+        MirExpr::Unit
+        | MirExpr::Bool(_)
+        | MirExpr::Int(_, _)
+        | MirExpr::Float(_)
+        | MirExpr::Str(_)
+        | MirExpr::Var(_, _) => false,
+    }
+}
+
+fn stmt_may_alloc_array(stmt: &MirStmt) -> bool {
+    match stmt {
+        MirStmt::Let { value, .. }
+        | MirStmt::LetTuple { value, .. }
+        | MirStmt::Assign { value, .. }
+        | MirStmt::Return { value }
+        | MirStmt::FieldAssign { value, .. }
+        | MirStmt::Expr(value) => expr_may_alloc_array(value),
+        MirStmt::IndexAssign { index, value, .. } => {
+            expr_may_alloc_array(index) || expr_may_alloc_array(value)
+        }
+        MirStmt::For {
+            start, end, body, ..
+        } => {
+            expr_may_alloc_array(start)
+                || expr_may_alloc_array(end)
+                || block_may_alloc_array(body)
+        }
+        MirStmt::While { cond, body } => {
+            expr_may_alloc_array(cond) || block_may_alloc_array(body)
+        }
+        MirStmt::Loop { body } => block_may_alloc_array(body),
+        MirStmt::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_may_alloc_array(cond)
+                || block_may_alloc_array(then_block)
+                || else_block.as_ref().is_some_and(block_may_alloc_array)
+        }
+        MirStmt::Break | MirStmt::Continue => false,
+    }
+}
+
+fn block_may_alloc_array(block: &MirBlock) -> bool {
+    block.stmts.iter().any(stmt_may_alloc_array)
+        || block
+            .tail_expr
+            .as_deref()
+            .is_some_and(expr_may_alloc_array)
+}
+
+/// Returns `true` if `block` assigns to an array variable not declared inside `block`.
+fn block_assigns_outer_array(block: &MirBlock, locals: &mut Vec<String>) -> bool {
+    let saved = locals.len();
+    let mut found = false;
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { name, .. } => locals.push(name.clone()),
+            MirStmt::LetTuple { bindings, .. } => {
+                for b in bindings {
+                    locals.push(b.name.clone());
+                }
+            }
+            MirStmt::Assign { name, value } => {
+                if type_contains_array(&value.ty()) && !locals.iter().any(|l| l == name) {
+                    found = true;
+                    break;
+                }
+            }
+            MirStmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if block_assigns_outer_array(then_block, locals)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| block_assigns_outer_array(eb, locals))
+                {
+                    found = true;
+                    break;
+                }
+            }
+            MirStmt::While { body, .. } | MirStmt::Loop { body } => {
+                if block_assigns_outer_array(body, locals) {
+                    found = true;
+                    break;
+                }
+            }
+            MirStmt::For { var, body, .. } => {
+                let s = locals.len();
+                locals.push(var.clone());
+                let res = block_assigns_outer_array(body, locals);
+                locals.truncate(s);
+                if res {
+                    found = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    locals.truncate(saved);
+    found
+}
+
 #[derive(Clone)]
 struct FnSigInfo {
     func_id: FuncId,
@@ -198,7 +541,7 @@ struct FnSigInfo {
 
 #[derive(Clone)]
 struct VarInfo {
-    var: Option<Variable>,
+    vars: Vec<Variable>,
     ty: MirType,
 }
 
@@ -206,41 +549,74 @@ struct VarInfo {
 struct LoopTargets {
     break_block: ClBlock,
     continue_block: ClBlock,
+    scope_mark: Option<Value>,
 }
 
-struct MirTrapImports {
+struct MirRuntimeImports {
     call_conv: CallConv,
+    ptr_ty: Type,
     trap_overflow: Option<FuncId>,
     trap_div_zero: Option<FuncId>,
     trap_div_overflow: Option<FuncId>,
+    bounds_panic: Option<FuncId>,
+    scope_mark: Option<FuncId>,
+    scope_release: Option<FuncId>,
+    scope_release_keep1: Option<FuncId>,
+    scope_release_keep_many: Option<FuncId>,
+    array_alloc: Option<FuncId>,
+    array_fill_i64: Option<FuncId>,
+    array_fill_f64: Option<FuncId>,
+    array_fill_i32: Option<FuncId>,
+    array_fill_i8: Option<FuncId>,
+    array_clone: Option<FuncId>,
 }
 
-impl MirTrapImports {
-    fn new(call_conv: CallConv) -> Self {
+impl MirRuntimeImports {
+    fn new(call_conv: CallConv, ptr_ty: Type) -> Self {
         Self {
             call_conv,
+            ptr_ty,
             trap_overflow: None,
             trap_div_zero: None,
             trap_div_overflow: None,
+            bounds_panic: None,
+            scope_mark: None,
+            scope_release: None,
+            scope_release_keep1: None,
+            scope_release_keep_many: None,
+            array_alloc: None,
+            array_fill_i64: None,
+            array_fill_f64: None,
+            array_fill_i32: None,
+            array_fill_i8: None,
+            array_clone: None,
         }
     }
 
-    fn declare_void(
+    fn declare(
         module: &mut ObjectModule,
         call_conv: CallConv,
         name: &str,
+        params: &[Type],
+        returns: &[Type],
     ) -> Result<FuncId, String> {
-        let sig = Signature::new(call_conv);
+        let mut sig = Signature::new(call_conv);
+        for &p in params {
+            sig.params.push(AbiParam::new(p));
+        }
+        for &r in returns {
+            sig.returns.push(AbiParam::new(r));
+        }
         module
             .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| format!("failed declaring runtime trap `{name}`: {e}"))
+            .map_err(|e| format!("failed declaring runtime helper `{name}`: {e}"))
     }
 
     fn overflow(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
         if let Some(id) = self.trap_overflow {
             return Ok(id);
         }
-        let id = Self::declare_void(module, self.call_conv, "qme_mir_rt_trap_overflow")?;
+        let id = Self::declare(module, self.call_conv, "qme_rt_int_overflow_panic", &[], &[])?;
         self.trap_overflow = Some(id);
         Ok(id)
     }
@@ -249,7 +625,7 @@ impl MirTrapImports {
         if let Some(id) = self.trap_div_zero {
             return Ok(id);
         }
-        let id = Self::declare_void(module, self.call_conv, "qme_mir_rt_trap_div_zero")?;
+        let id = Self::declare(module, self.call_conv, "qme_rt_div_zero_panic", &[], &[])?;
         self.trap_div_zero = Some(id);
         Ok(id)
     }
@@ -258,8 +634,173 @@ impl MirTrapImports {
         if let Some(id) = self.trap_div_overflow {
             return Ok(id);
         }
-        let id = Self::declare_void(module, self.call_conv, "qme_mir_rt_trap_div_overflow")?;
+        let id = Self::declare(module, self.call_conv, "qme_rt_div_overflow_panic", &[], &[])?;
         self.trap_div_overflow = Some(id);
+        Ok(id)
+    }
+
+    fn bounds_panic(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.bounds_panic {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_bounds_panic",
+            &[types::I64, types::I64],
+            &[],
+        )?;
+        self.bounds_panic = Some(id);
+        Ok(id)
+    }
+
+    fn scope_mark(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.scope_mark {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_scope_mark",
+            &[],
+            &[types::I64],
+        )?;
+        self.scope_mark = Some(id);
+        Ok(id)
+    }
+
+    fn scope_release(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.scope_release {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_scope_release",
+            &[types::I64],
+            &[],
+        )?;
+        self.scope_release = Some(id);
+        Ok(id)
+    }
+
+    fn scope_release_keep1(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.scope_release_keep1 {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_scope_release_keep1",
+            &[types::I64, self.ptr_ty],
+            &[],
+        )?;
+        self.scope_release_keep1 = Some(id);
+        Ok(id)
+    }
+
+    fn scope_release_keep_many(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.scope_release_keep_many {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_scope_release_keep_many",
+            &[types::I64, self.ptr_ty, types::I64],
+            &[],
+        )?;
+        self.scope_release_keep_many = Some(id);
+        Ok(id)
+    }
+
+    fn array_alloc(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_alloc {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_alloc",
+            &[types::I64, types::I64],
+            &[self.ptr_ty],
+        )?;
+        self.array_alloc = Some(id);
+        Ok(id)
+    }
+
+    fn array_fill_i64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_fill_i64 {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_fill_i64",
+            &[types::I64, types::I64],
+            &[self.ptr_ty],
+        )?;
+        self.array_fill_i64 = Some(id);
+        Ok(id)
+    }
+
+    fn array_fill_f64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_fill_f64 {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_fill_f64",
+            &[types::I64, types::F64],
+            &[self.ptr_ty],
+        )?;
+        self.array_fill_f64 = Some(id);
+        Ok(id)
+    }
+
+    fn array_fill_i32(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_fill_i32 {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_fill_i32",
+            &[types::I64, types::I32],
+            &[self.ptr_ty],
+        )?;
+        self.array_fill_i32 = Some(id);
+        Ok(id)
+    }
+
+    fn array_fill_i8(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_fill_i8 {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_fill_i8",
+            &[types::I64, types::I8],
+            &[self.ptr_ty],
+        )?;
+        self.array_fill_i8 = Some(id);
+        Ok(id)
+    }
+
+    fn array_clone(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        if let Some(id) = self.array_clone {
+            return Ok(id);
+        }
+        let id = Self::declare(
+            module,
+            self.call_conv,
+            "qme_rt_array_clone",
+            &[self.ptr_ty],
+            &[self.ptr_ty],
+        )?;
+        self.array_clone = Some(id);
         Ok(id)
     }
 }
@@ -290,6 +831,7 @@ pub fn compile_mir_to_object(
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("failed finalizing target ISA: {e}"))?;
     let call_conv = isa.default_call_conv();
+    let ptr_ty = isa.pointer_type();
 
     let obj_builder = ObjectBuilder::new(
         isa,
@@ -298,7 +840,7 @@ pub fn compile_mir_to_object(
     )
     .map_err(|e| format!("ObjectBuilder::new failed: {e}"))?;
     let mut module = ObjectModule::new(obj_builder);
-    let mut traps = MirTrapImports::new(call_conv);
+    let mut rt = MirRuntimeImports::new(call_conv, ptr_ty);
 
     // Pre-declare every function in the MIR module.
     let mut fn_sigs: BTreeMap<String, FnSigInfo> = BTreeMap::new();
@@ -312,14 +854,19 @@ pub fn compile_mir_to_object(
         }
         let mut sig = Signature::new(call_conv);
         let mut param_tys = Vec::with_capacity(f.params.len());
+        let mut flat = Vec::new();
         for p in &f.params {
-            if let Some(cl_ty) = lower_mir_type(&p.ty, mir.int_width)? {
-                sig.params.push(AbiParam::new(cl_ty));
+            flat.clear();
+            lower_mir_type_flat(&p.ty, mir.int_width, ptr_ty, &mut flat)?;
+            for cl_ty in &flat {
+                sig.params.push(AbiParam::new(*cl_ty));
             }
             param_tys.push(p.ty.clone());
         }
-        if let Some(ret_cl) = lower_mir_type(&f.ret_ty, mir.int_width)? {
-            sig.returns.push(AbiParam::new(ret_cl));
+        flat.clear();
+        lower_mir_type_flat(&f.ret_ty, mir.int_width, ptr_ty, &mut flat)?;
+        for cl_ty in &flat {
+            sig.returns.push(AbiParam::new(*cl_ty));
         }
         let sym = mir_symbol_name(&f.name);
         let func_id = module
@@ -339,7 +886,16 @@ pub fn compile_mir_to_object(
     let mut fb_ctx = FunctionBuilderContext::new();
 
     for f in &mir.functions {
-        compile_mir_function(f, mir.int_width, &fn_sigs, &mut module, &mut traps, &mut ctx, &mut fb_ctx)?;
+        compile_mir_function(
+            f,
+            mir.int_width,
+            ptr_ty,
+            &fn_sigs,
+            &mut module,
+            &mut rt,
+            &mut ctx,
+            &mut fb_ctx,
+        )?;
     }
 
     let product = module.finish();
@@ -367,12 +923,14 @@ pub fn compile_mir_to_object(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_mir_function(
     func: &MirFunction,
     int_width: IntWidth,
+    ptr_ty: Type,
     fn_sigs: &BTreeMap<String, FnSigInfo>,
     module: &mut ObjectModule,
-    traps: &mut MirTrapImports,
+    rt: &mut MirRuntimeImports,
     ctx: &mut cranelift_codegen::Context,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), String> {
@@ -381,13 +939,18 @@ fn compile_mir_function(
         .ok_or_else(|| format!("missing predeclared signature for `{}`", func.name))?;
 
     let mut sig = Signature::new(module.isa().default_call_conv());
+    let mut flat = Vec::new();
     for p in &func.params {
-        if let Some(cl_ty) = lower_mir_type(&p.ty, int_width)? {
-            sig.params.push(AbiParam::new(cl_ty));
+        flat.clear();
+        lower_mir_type_flat(&p.ty, int_width, ptr_ty, &mut flat)?;
+        for cl_ty in &flat {
+            sig.params.push(AbiParam::new(*cl_ty));
         }
     }
-    if let Some(ret_cl) = lower_mir_type(&func.ret_ty, int_width)? {
-        sig.returns.push(AbiParam::new(ret_cl));
+    flat.clear();
+    lower_mir_type_flat(&func.ret_ty, int_width, ptr_ty, &mut flat)?;
+    for cl_ty in &flat {
+        sig.returns.push(AbiParam::new(*cl_ty));
     }
 
     ctx.func.signature = sig;
@@ -402,44 +965,59 @@ fn compile_mir_function(
 
         let mut fn_cx = FnCompiler {
             int_width,
+            ptr_ty,
             ret_ty: func.ret_ty.clone(),
             fn_sigs,
             module,
-            traps,
+            rt,
             builder,
             scopes: vec![BTreeMap::new()],
             loop_stack: Vec::new(),
+            fn_scope_mark: None,
             terminated: false,
         };
 
-        // Bind function parameters.
+        // Acquire a function-level scope mark only when the body may allocate arrays.
+        if block_may_alloc_array(&func.body) {
+            let mark = fn_cx.emit_scope_mark()?;
+            fn_cx.fn_scope_mark = Some(mark);
+        }
+
+        // Bind function parameters (flattened for tuples).
         let entry_params: Vec<Value> = fn_cx.builder.block_params(entry).to_vec();
         let mut param_idx = 0usize;
         for p in &func.params {
-            let cl_ty = lower_mir_type(&p.ty, int_width)?;
-            let var = if let Some(ty) = cl_ty {
-                let v = fn_cx.builder.declare_var(ty);
+            flat.clear();
+            lower_mir_type_flat(&p.ty, int_width, ptr_ty, &mut flat)?;
+            let mut vars = Vec::with_capacity(flat.len());
+            for ty in &flat {
+                let v = fn_cx.builder.declare_var(*ty);
                 let val = entry_params[param_idx];
                 param_idx += 1;
                 fn_cx.builder.def_var(v, val);
-                Some(v)
-            } else {
-                None
-            };
-            fn_cx.define_var(&p.name, var, p.ty.clone());
+                vars.push(v);
+            }
+            fn_cx.define_var(&p.name, vars, p.ty.clone());
         }
 
-        let body_val = fn_cx.compile_block(&func.body)?;
+        let body_vals = fn_cx.compile_block(&func.body)?;
         if !fn_cx.terminated {
-            if lower_mir_type(&func.ret_ty, int_width)?.is_some() {
-                let val = body_val.ok_or_else(|| {
-                    format!(
-                        "MIR function `{}` declared return type {:?} but body produced Unit",
-                        func.name, func.ret_ty
-                    )
-                })?;
-                fn_cx.builder.ins().return_(&[val]);
+            flat.clear();
+            lower_mir_type_flat(&func.ret_ty, int_width, ptr_ty, &mut flat)?;
+            if !flat.is_empty() {
+                if body_vals.len() != flat.len() {
+                    return Err(format!(
+                        "MIR function `{}` declared return type {:?} ({} slots) but body produced {} values",
+                        func.name,
+                        func.ret_ty,
+                        flat.len(),
+                        body_vals.len()
+                    ));
+                }
+                fn_cx.emit_fn_scope_release(&body_vals)?;
+                fn_cx.builder.ins().return_(&body_vals);
             } else {
+                fn_cx.emit_fn_scope_release(&[])?;
                 fn_cx.builder.ins().return_(&[]);
             }
             fn_cx.terminated = true;
@@ -458,13 +1036,15 @@ fn compile_mir_function(
 
 struct FnCompiler<'a, 'b> {
     int_width: IntWidth,
+    ptr_ty: Type,
     ret_ty: MirType,
     fn_sigs: &'a BTreeMap<String, FnSigInfo>,
     module: &'a mut ObjectModule,
-    traps: &'a mut MirTrapImports,
+    rt: &'a mut MirRuntimeImports,
     builder: FunctionBuilder<'b>,
     scopes: Vec<BTreeMap<String, VarInfo>>,
     loop_stack: Vec<LoopTargets>,
+    fn_scope_mark: Option<Value>,
     terminated: bool,
 }
 
@@ -477,9 +1057,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         self.scopes.pop();
     }
 
-    fn define_var(&mut self, name: &str, var: Option<Variable>, ty: MirType) {
+    fn define_var(&mut self, name: &str, vars: Vec<Variable>, ty: MirType) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), VarInfo { var, ty });
+            scope.insert(name.to_string(), VarInfo { vars, ty });
         }
     }
 
@@ -492,11 +1072,92 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         Err(format!("MIR Cranelift backend: undefined variable `{name}`"))
     }
 
+    fn emit_scope_mark(&mut self) -> Result<Value, String> {
+        let id = self.rt.scope_mark(self.module)?;
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        let inst = self.builder.ins().call(fref, &[]);
+        Ok(self.builder.inst_results(inst)[0])
+    }
+
+    fn emit_scope_release(&mut self, mark: Value, keep_ptrs: &[Value]) -> Result<(), String> {
+        match keep_ptrs.len() {
+            0 => {
+                let id = self.rt.scope_release(self.module)?;
+                let fref = self.module.declare_func_in_func(id, self.builder.func);
+                self.builder.ins().call(fref, &[mark]);
+            }
+            1 => {
+                let id = self.rt.scope_release_keep1(self.module)?;
+                let fref = self.module.declare_func_in_func(id, self.builder.func);
+                self.builder.ins().call(fref, &[mark, keep_ptrs[0]]);
+            }
+            n => {
+                let ptr_bytes = self.ptr_ty.bytes();
+                let slot_size = ptr_bytes
+                    .checked_mul(u32::try_from(n).map_err(|_| "too many keep pointers".to_string())?)
+                    .ok_or_else(|| "keep pointer stack slot overflow".to_string())?;
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    slot_size,
+                    3,
+                ));
+                for (i, &p) in keep_ptrs.iter().enumerate() {
+                    let off = i32::try_from(i * ptr_bytes as usize)
+                        .map_err(|_| "keep pointer offset overflow".to_string())?;
+                    self.builder.ins().stack_store(self.ptr_ty, p, slot, off);
+                }
+                let arr_addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let count = self.builder.ins().iconst(types::I64, n as i64);
+                let id = self.rt.scope_release_keep_many(self.module)?;
+                let fref = self.module.declare_func_in_func(id, self.builder.func);
+                self.builder.ins().call(fref, &[mark, arr_addr, count]);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_fn_scope_release(&mut self, ret_vals: &[Value]) -> Result<(), String> {
+        let Some(mark) = self.fn_scope_mark else {
+            return Ok(());
+        };
+        let mut keep = Vec::new();
+        if !ret_vals.is_empty() && type_contains_array(&self.ret_ty) {
+            extract_array_ptrs(&self.ret_ty, ret_vals, self.int_width, self.ptr_ty, &mut keep)?;
+        }
+        self.emit_scope_release(mark, &keep)
+    }
+
+    fn emit_bounds_panic_if(
+        &mut self,
+        cond: Value,
+        idx_i64: Value,
+        len_i64: Value,
+    ) -> Result<(), String> {
+        let trap_block = self.builder.create_block();
+        let cont_block = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(cond, trap_block, &[], cont_block, &[]);
+
+        self.builder.switch_to_block(trap_block);
+        self.builder.seal_block(trap_block);
+        let id = self.rt.bounds_panic(self.module)?;
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(fref, &[idx_i64, len_i64]);
+        self.builder
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+
+        self.builder.switch_to_block(cont_block);
+        self.builder.seal_block(cont_block);
+        Ok(())
+    }
+
     fn emit_trap(&mut self, kind: TrapKind) -> Result<(), String> {
         let trap_id = match kind {
-            TrapKind::Overflow => self.traps.overflow(self.module)?,
-            TrapKind::DivZero => self.traps.div_zero(self.module)?,
-            TrapKind::DivOverflow => self.traps.div_overflow(self.module)?,
+            TrapKind::Overflow => self.rt.overflow(self.module)?,
+            TrapKind::DivZero => self.rt.div_zero(self.module)?,
+            TrapKind::DivOverflow => self.rt.div_overflow(self.module)?,
         };
         let trap_ref = self.module.declare_func_in_func(trap_id, self.builder.func);
         self.builder.ins().call(trap_ref, &[]);
@@ -520,7 +1181,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn compile_block(&mut self, block: &MirBlock) -> Result<Option<Value>, String> {
+    fn compile_block(&mut self, block: &MirBlock) -> Result<Vec<Value>, String> {
         self.push_scope();
         for stmt in &block.stmts {
             if self.terminated {
@@ -528,16 +1189,62 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             }
             self.compile_stmt(stmt)?;
         }
-        let val = if !self.terminated {
+        let vals = if !self.terminated {
             match &block.tail_expr {
                 Some(expr) => self.compile_expr(expr)?,
-                None => None,
+                None => Vec::new(),
             }
         } else {
-            None
+            Vec::new()
         };
         self.pop_scope();
-        Ok(val)
+        Ok(vals)
+    }
+
+    fn compile_expr_single(&mut self, expr: &MirExpr) -> Result<Option<Value>, String> {
+        let vals = self.compile_expr(expr)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        match vals.len() {
+            0 => Ok(None),
+            1 => Ok(Some(vals[0])),
+            n => Err(format!(
+                "expected single scalar/pointer value from MIR expr {:?}, got {n} flattened values",
+                expr.ty()
+            )),
+        }
+    }
+
+    fn compile_array_index_addr(
+        &mut self,
+        ptr: Value,
+        idx_expr: &MirExpr,
+        elem_ty: &MirType,
+    ) -> Result<Option<(Value, Type)>, String> {
+        let idx_ty = idx_expr.ty();
+        let idx_opt = self.compile_expr_single(idx_expr)?;
+        if self.terminated {
+            return Ok(None);
+        }
+        let idx_val = idx_opt
+            .ok_or_else(|| "MIR array index expression produced Unit".to_string())?;
+        let idx_i64 = coerce_index_to_i64(&mut self.builder, idx_val, &idx_ty)?;
+        let (elem_size, elem_cl_ty) = array_elem_layout(elem_ty, self.int_width, self.ptr_ty)?;
+
+        let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, idx_i64, len);
+        self.emit_bounds_panic_if(oob, idx_i64, len)?;
+
+        let elem_size_val = self.builder.ins().iconst(types::I64, elem_size);
+        let byte_off = self.builder.ins().imul(idx_i64, elem_size_val);
+        let hdr_off = self.builder.ins().iconst(types::I64, ARRAY_HEADER_SIZE);
+        let total_off = self.builder.ins().iadd(byte_off, hdr_off);
+        let elem_addr = self.builder.ins().iadd(ptr, total_off);
+        Ok(Some((elem_addr, elem_cl_ty)))
     }
 
     fn compile_stmt(&mut self, stmt: &MirStmt) -> Result<(), String> {
@@ -548,38 +1255,143 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 ty,
                 value,
             } => {
-                let cl_ty = lower_mir_type(ty, self.int_width)?;
-                let val = self.compile_expr(value)?;
+                let mut flat = Vec::new();
+                lower_mir_type_flat(ty, self.int_width, self.ptr_ty, &mut flat)?;
+                let vals = self.compile_expr(value)?;
                 if self.terminated {
                     return Ok(());
                 }
-                let var = if let Some(t) = cl_ty {
-                    let v = self.builder.declare_var(t);
-                    let raw = val.ok_or_else(|| {
-                        format!("MIR `let {name}` expected value of type {ty:?}, got Unit")
-                    })?;
-                    let coerced = coerce_int_width(&mut self.builder, raw, &value.ty(), ty)?;
+                if flat.len() != vals.len() {
+                    return Err(format!(
+                        "MIR `let {name}` expected {ty:?} ({} slots), got {} values",
+                        flat.len(),
+                        vals.len()
+                    ));
+                }
+                let mut vars = Vec::with_capacity(flat.len());
+                if flat.len() == 1 {
+                    let v = self.builder.declare_var(flat[0]);
+                    let coerced = coerce_int_width(&mut self.builder, vals[0], &value.ty(), ty)?;
                     self.builder.def_var(v, coerced);
-                    Some(v)
+                    vars.push(v);
                 } else {
-                    None
+                    for (&t, &raw) in flat.iter().zip(&vals) {
+                        let v = self.builder.declare_var(t);
+                        self.builder.def_var(v, raw);
+                        vars.push(v);
+                    }
+                }
+                self.define_var(name, vars, ty.clone());
+                Ok(())
+            }
+            MirStmt::LetTuple { bindings, value } => {
+                let val_ty = value.ty();
+                let elem_tys = match &val_ty {
+                    MirType::Tuple(tys) => tys.clone(),
+                    other => {
+                        return Err(format!(
+                            "MIR `LetTuple` expected tuple value, got {other:?}"
+                        ));
+                    }
                 };
-                self.define_var(name, var, ty.clone());
+                if bindings.len() > elem_tys.len() {
+                    return Err(format!(
+                        "MIR `LetTuple` has {} bindings for tuple of arity {}",
+                        bindings.len(),
+                        elem_tys.len()
+                    ));
+                }
+                let vals = self.compile_expr(value)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let mut cursor = 0usize;
+                let mut flat = Vec::new();
+                for (b, elem_ty) in bindings.iter().zip(&elem_tys) {
+                    flat.clear();
+                    lower_mir_type_flat(&b.ty, self.int_width, self.ptr_ty, &mut flat)?;
+                    let end = cursor + flat.len();
+                    if end > vals.len() {
+                        return Err(format!(
+                            "MIR `LetTuple` binding `{}` ({:?}) exceeded flattened tuple length {}",
+                            b.name,
+                            b.ty,
+                            vals.len()
+                        ));
+                    }
+                    let mut vars = Vec::with_capacity(flat.len());
+                    if flat.len() == 1 {
+                        let v = self.builder.declare_var(flat[0]);
+                        let coerced =
+                            coerce_int_width(&mut self.builder, vals[cursor], elem_ty, &b.ty)?;
+                        self.builder.def_var(v, coerced);
+                        vars.push(v);
+                    } else {
+                        for (&t, &raw) in flat.iter().zip(&vals[cursor..end]) {
+                            let v = self.builder.declare_var(t);
+                            self.builder.def_var(v, raw);
+                            vars.push(v);
+                        }
+                    }
+                    self.define_var(&b.name, vars, b.ty.clone());
+                    cursor = end;
+                }
                 Ok(())
             }
             MirStmt::Assign { name, value } => {
                 let info = self.lookup_var(name)?;
-                let val = self.compile_expr(value)?;
+                let vals = self.compile_expr(value)?;
                 if self.terminated {
                     return Ok(());
                 }
-                if let Some(var) = info.var {
-                    let raw = val.ok_or_else(|| {
-                        format!("MIR assign to `{name}` expected value, got Unit")
-                    })?;
-                    let coerced = coerce_int_width(&mut self.builder, raw, &value.ty(), &info.ty)?;
-                    self.builder.def_var(var, coerced);
+                if info.vars.len() != vals.len() {
+                    return Err(format!(
+                        "MIR assign to `{name}` expected {} values, got {}",
+                        info.vars.len(),
+                        vals.len()
+                    ));
                 }
+                if info.vars.len() == 1 {
+                    let coerced = coerce_int_width(&mut self.builder, vals[0], &value.ty(), &info.ty)?;
+                    self.builder.def_var(info.vars[0], coerced);
+                } else {
+                    for (&var, &raw) in info.vars.iter().zip(&vals) {
+                        self.builder.def_var(var, raw);
+                    }
+                }
+                Ok(())
+            }
+            MirStmt::IndexAssign {
+                target,
+                index,
+                value,
+            } => {
+                let info = self.lookup_var(target)?;
+                let elem_ty = match &info.ty {
+                    MirType::Array(inner, _) => (**inner).clone(),
+                    other => {
+                        return Err(format!(
+                            "MIR `IndexAssign` target `{target}` is not an Array (got {other:?})"
+                        ));
+                    }
+                };
+                let ptr = self.builder.use_var(info.vars[0]);
+                let val_opt = self.compile_expr_single(value)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let raw_val = val_opt.ok_or_else(|| {
+                    format!("MIR `IndexAssign` on `{target}` value produced Unit")
+                })?;
+                let coerced_val = coerce_int_width(&mut self.builder, raw_val, &value.ty(), &elem_ty)?;
+                let Some((elem_addr, _elem_cl_ty)) =
+                    self.compile_array_index_addr(ptr, index, &elem_ty)?
+                else {
+                    return Ok(());
+                };
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), coerced_val, elem_addr, 0);
                 Ok(())
             }
             MirStmt::Break => {
@@ -588,6 +1400,9 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     .last()
                     .copied()
                     .ok_or_else(|| "MIR `break` outside of loop".to_string())?;
+                if let Some(mark) = target.scope_mark {
+                    self.emit_scope_release(mark, &[])?;
+                }
                 self.builder.ins().jump(target.break_block, &[]);
                 self.terminated = true;
                 Ok(())
@@ -598,29 +1413,35 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     .last()
                     .copied()
                     .ok_or_else(|| "MIR `continue` outside of loop".to_string())?;
+                if let Some(mark) = target.scope_mark {
+                    self.emit_scope_release(mark, &[])?;
+                }
                 self.builder.ins().jump(target.continue_block, &[]);
                 self.terminated = true;
                 Ok(())
             }
             MirStmt::Return { value } => {
-                let val = self.compile_expr(value)?;
+                let vals = self.compile_expr(value)?;
                 if self.terminated {
                     return Ok(());
                 }
-                if lower_mir_type(&self.ret_ty, self.int_width)?.is_some() {
-                    let raw = val.ok_or_else(|| {
-                        format!("MIR `return` expected value of type {:?}, got Unit", self.ret_ty)
-                    })?;
-                    let coerced = coerce_int_width(
-                        &mut self.builder,
-                        raw,
-                        &value.ty(),
-                        &self.ret_ty,
-                    )?;
-                    self.builder.ins().return_(&[coerced]);
-                } else {
-                    self.builder.ins().return_(&[]);
+                let mut flat = Vec::new();
+                lower_mir_type_flat(&self.ret_ty, self.int_width, self.ptr_ty, &mut flat)?;
+                if flat.len() != vals.len() {
+                    return Err(format!(
+                        "MIR `return` expected {:?} ({} slots), got {} values",
+                        self.ret_ty,
+                        flat.len(),
+                        vals.len()
+                    ));
                 }
+                let mut ret_vals = vals;
+                if flat.len() == 1 {
+                    ret_vals[0] =
+                        coerce_int_width(&mut self.builder, ret_vals[0], &value.ty(), &self.ret_ty)?;
+                }
+                self.emit_fn_scope_release(&ret_vals)?;
+                self.builder.ins().return_(&ret_vals);
                 self.terminated = true;
                 Ok(())
             }
@@ -629,7 +1450,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 then_block,
                 else_block,
             } => {
-                let cond_opt = self.compile_expr(cond)?;
+                let cond_opt = self.compile_expr_single(cond)?;
                 if self.terminated {
                     return Ok(());
                 }
@@ -686,7 +1507,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
                 self.builder.switch_to_block(header_bb);
                 self.terminated = false;
-                let cond_opt = self.compile_expr(cond)?;
+                let cond_opt = self.compile_expr_single(cond)?;
                 if self.terminated {
                     self.builder.seal_block(header_bb);
                     self.builder.seal_block(body_bb);
@@ -702,13 +1523,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.builder.switch_to_block(body_bb);
                 self.builder.seal_block(body_bb);
                 self.terminated = false;
+                let loop_mark = if block_may_alloc_array(body)
+                    && !block_assigns_outer_array(body, &mut Vec::new())
+                {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
                 self.loop_stack.push(LoopTargets {
                     break_block: exit_bb,
                     continue_block: header_bb,
+                    scope_mark: loop_mark,
                 });
                 let _ = self.compile_block(body)?;
                 self.loop_stack.pop();
                 if !self.terminated {
+                    if let Some(mark) = loop_mark {
+                        self.emit_scope_release(mark, &[])?;
+                    }
                     self.builder.ins().jump(header_bb, &[]);
                 }
 
@@ -725,13 +1557,24 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.builder.ins().jump(body_bb, &[]);
                 self.builder.switch_to_block(body_bb);
                 self.terminated = false;
+                let loop_mark = if block_may_alloc_array(body)
+                    && !block_assigns_outer_array(body, &mut Vec::new())
+                {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
                 self.loop_stack.push(LoopTargets {
                     break_block: exit_bb,
                     continue_block: body_bb,
+                    scope_mark: loop_mark,
                 });
                 let _ = self.compile_block(body)?;
                 self.loop_stack.pop();
                 if !self.terminated {
+                    if let Some(mark) = loop_mark {
+                        self.emit_scope_release(mark, &[])?;
+                    }
                     self.builder.ins().jump(body_bb, &[]);
                 }
 
@@ -749,7 +1592,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 body,
             } => {
                 let start_ty = start.ty();
-                let start_opt = self.compile_expr(start)?;
+                let start_opt = self.compile_expr_single(start)?;
                 if self.terminated {
                     return Ok(());
                 }
@@ -757,7 +1600,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                     .ok_or_else(|| "MIR `for` start expression produced Unit".to_string())?;
                 let start_val = start_opt
                     .ok_or_else(|| "MIR `for` start expression produced Unit".to_string())?;
-                let end_opt = self.compile_expr(end)?;
+                let end_opt = self.compile_expr_single(end)?;
                 if self.terminated {
                     return Ok(());
                 }
@@ -775,7 +1618,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let end_var = self.builder.declare_var(loop_cl_ty);
                 self.builder.def_var(end_var, end_coerced);
 
-                // First-iter flag avoids overflow when incrementing past `MAX` on inclusive ranges.
                 let header_bb = self.builder.create_block();
                 let body_bb = self.builder.create_block();
                 let step_bb = self.builder.create_block();
@@ -801,16 +1643,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 self.builder.switch_to_block(body_bb);
                 self.builder.seal_block(body_bb);
                 self.terminated = false;
+                let loop_mark = if block_may_alloc_array(body)
+                    && !block_assigns_outer_array(body, &mut vec![var.clone()])
+                {
+                    Some(self.emit_scope_mark()?)
+                } else {
+                    None
+                };
                 self.push_scope();
-                self.define_var(var, Some(idx_var), start_ty.clone());
+                self.define_var(var, vec![idx_var], start_ty.clone());
                 self.loop_stack.push(LoopTargets {
                     break_block: exit_bb,
                     continue_block: step_bb,
+                    scope_mark: loop_mark,
                 });
                 let _ = self.compile_block(body)?;
                 self.loop_stack.pop();
                 self.pop_scope();
                 if !self.terminated {
+                    if let Some(mark) = loop_mark {
+                        self.emit_scope_release(mark, &[])?;
+                    }
                     self.builder.ins().jump(step_bb, &[]);
                 }
 
@@ -819,7 +1672,6 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let cur_step = self.builder.use_var(idx_var);
                 let bound_step = self.builder.use_var(end_var);
                 if *inclusive {
-                    // For inclusive loops, if cur == bound we are done; avoid overflowing MAX.
                     let at_end = self.builder.ins().icmp(IntCC::Equal, cur_step, bound_step);
                     let inc_bb = self.builder.create_block();
                     self.builder.ins().brif(at_end, exit_bb, &[], inc_bb, &[]);
@@ -846,22 +1698,16 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 let _ = self.compile_expr(expr)?;
                 Ok(())
             }
-            MirStmt::LetTuple { .. } => {
-                Err("unsupported MIR statement `LetTuple` for Cranelift MIR backend".to_string())
-            }
-            MirStmt::IndexAssign { .. } => {
-                Err("unsupported MIR statement `IndexAssign` for Cranelift MIR backend".to_string())
-            }
             MirStmt::FieldAssign { .. } => {
                 Err("unsupported MIR statement `FieldAssign` for Cranelift MIR backend".to_string())
             }
         }
     }
 
-    fn compile_expr(&mut self, expr: &MirExpr) -> Result<Option<Value>, String> {
+    fn compile_expr(&mut self, expr: &MirExpr) -> Result<Vec<Value>, String> {
         match expr {
-            MirExpr::Unit => Ok(None),
-            MirExpr::Bool(b) => Ok(Some(self.builder.ins().iconst(types::I8, i64::from(*b)))),
+            MirExpr::Unit => Ok(Vec::new()),
+            MirExpr::Bool(b) => Ok(vec![self.builder.ins().iconst(types::I8, i64::from(*b))]),
             MirExpr::Int(v, ty) => {
                 let cl_ty = lower_mir_type(ty, self.int_width)?
                     .ok_or_else(|| format!("MIR integer literal cannot have type {ty:?}"))?;
@@ -894,17 +1740,17 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                         format!("MIR integer literal `{v}` out of 64-bit range for type {ty:?}")
                     })?,
                 };
-                Ok(Some(self.builder.ins().iconst(cl_ty, raw)))
+                Ok(vec![self.builder.ins().iconst(cl_ty, raw)])
             }
             MirExpr::Float(s) => {
                 let f: f64 = s
                     .parse()
                     .map_err(|e| format!("invalid MIR float literal `{s}`: {e}"))?;
-                Ok(Some(self.builder.ins().f64const(f)))
+                Ok(vec![self.builder.ins().f64const(f)])
             }
             MirExpr::Var(name, _ty) => {
                 let info = self.lookup_var(name)?;
-                Ok(info.var.map(|v| self.builder.use_var(v)))
+                Ok(info.vars.iter().map(|&v| self.builder.use_var(v)).collect())
             }
             MirExpr::Binary {
                 op,
@@ -912,29 +1758,115 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
                 lhs,
                 rhs,
                 ty,
-            } => self.compile_binary(*op, *overflow, lhs, rhs, ty),
+            } => Ok(self
+                .compile_binary(*op, *overflow, lhs, rhs, ty)?
+                .into_iter()
+                .collect()),
             MirExpr::Unary {
                 op,
                 overflow,
                 operand,
                 ty,
-            } => self.compile_unary(*op, *overflow, operand, ty),
+            } => Ok(self
+                .compile_unary(*op, *overflow, operand, ty)?
+                .into_iter()
+                .collect()),
             MirExpr::Call { callee, args, ty } => self.compile_call(callee, args, ty),
             MirExpr::Block(block) => self.compile_block(block),
-            MirExpr::MethodCall { method, .. } => Err(format!(
-                "unsupported MIR expression `MethodCall({method})` for Cranelift MIR backend"
-            )),
-            MirExpr::Index { .. } => {
-                Err("unsupported MIR expression `Index` for Cranelift MIR backend".to_string())
+            MirExpr::MethodCall {
+                receiver,
+                method,
+                args,
+                ty,
+            } => self.compile_method_call(receiver, method, args, ty),
+            MirExpr::Index { base, index, ty } => {
+                let ptr_opt = self.compile_expr_single(base)?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let ptr = ptr_opt
+                    .ok_or_else(|| "MIR `Index` base produced Unit".to_string())?;
+                let Some((elem_addr, elem_cl_ty)) =
+                    self.compile_array_index_addr(ptr, index, ty)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let val = self
+                    .builder
+                    .ins()
+                    .load(elem_cl_ty, MemFlagsData::trusted(), elem_addr, 0);
+                Ok(vec![val])
             }
-            MirExpr::Tuple(_, _) => {
-                Err("unsupported MIR expression `Tuple` for Cranelift MIR backend".to_string())
+            MirExpr::Tuple(elems, _) => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let vals = self.compile_expr(e)?;
+                    if self.terminated {
+                        return Ok(Vec::new());
+                    }
+                    out.extend(vals);
+                }
+                Ok(out)
             }
-            MirExpr::TupleField { .. } => {
-                Err("unsupported MIR expression `TupleField` for Cranelift MIR backend".to_string())
+            MirExpr::TupleField { base, index, .. } => {
+                let base_ty = base.ty();
+                let elem_tys = match &base_ty {
+                    MirType::Tuple(tys) => tys,
+                    other => {
+                        return Err(format!(
+                            "MIR `TupleField` base is not a Tuple (got {other:?})"
+                        ));
+                    }
+                };
+                let (start, end) =
+                    tuple_elem_slot_range(elem_tys, *index, self.int_width, self.ptr_ty)?;
+                let vals = self.compile_expr(base)?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                if end > vals.len() {
+                    return Err(format!(
+                        "MIR `TupleField` index `{index}` exceeded flattened tuple length {}",
+                        vals.len()
+                    ));
+                }
+                Ok(vals[start..end].to_vec())
             }
-            MirExpr::ArrayLit(_, _) => {
-                Err("unsupported MIR expression `ArrayLit` for Cranelift MIR backend".to_string())
+            MirExpr::ArrayLit(elems, arr_ty) => {
+                let elem_ty = match arr_ty {
+                    MirType::Array(inner, _) => (**inner).clone(),
+                    other => {
+                        return Err(format!(
+                            "MIR `ArrayLit` expected Array type, got {other:?}"
+                        ));
+                    }
+                };
+                let (elem_size, _elem_cl_ty) =
+                    array_elem_layout(&elem_ty, self.int_width, self.ptr_ty)?;
+                let len_val = self.builder.ins().iconst(types::I64, elems.len() as i64);
+                let esz_val = self.builder.ins().iconst(types::I64, elem_size);
+                let alloc_id = self.rt.array_alloc(self.module)?;
+                let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
+                let inst = self.builder.ins().call(alloc_ref, &[len_val, esz_val]);
+                let ptr = self.builder.inst_results(inst)[0];
+
+                for (i, e) in elems.iter().enumerate() {
+                    let val_opt = self.compile_expr_single(e)?;
+                    if self.terminated {
+                        return Ok(Vec::new());
+                    }
+                    let raw = val_opt.ok_or_else(|| {
+                        format!("MIR `ArrayLit` element {i} produced Unit")
+                    })?;
+                    let coerced = coerce_int_width(&mut self.builder, raw, &e.ty(), &elem_ty)?;
+                    let byte_off = ARRAY_HEADER_SIZE + (i as i64) * elem_size;
+                    let off_i32 = i32::try_from(byte_off)
+                        .map_err(|_| format!("MIR `ArrayLit` byte offset overflow: {byte_off}"))?;
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), coerced, ptr, off_i32);
+                }
+                Ok(vec![ptr])
             }
             MirExpr::StructLit { name, .. } => Err(format!(
                 "unsupported MIR expression `StructLit({name})` for Cranelift MIR backend"
@@ -957,7 +1889,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         lhs: &MirExpr,
         rhs: &MirExpr,
     ) -> Result<Option<Value>, String> {
-        let lhs_opt = self.compile_expr(lhs)?;
+        let lhs_opt = self.compile_expr_single(lhs)?;
         if self.terminated {
             return Ok(None);
         }
@@ -1004,7 +1936,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         self.builder.switch_to_block(rhs_bb);
         self.builder.seal_block(rhs_bb);
         self.terminated = false;
-        let rhs_opt = self.compile_expr(rhs)?;
+        let rhs_opt = self.compile_expr_single(rhs)?;
         if !self.terminated {
             let rhs_val =
                 rhs_opt.ok_or_else(|| "MIR logical operator rhs produced Unit".to_string())?;
@@ -1032,13 +1964,13 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
 
         let lhs_ty = lhs.ty();
         let rhs_ty = rhs.ty();
-        let lval_opt = self.compile_expr(lhs)?;
+        let lval_opt = self.compile_expr_single(lhs)?;
         if self.terminated {
             return Ok(None);
         }
         let lval =
             lval_opt.ok_or_else(|| format!("MIR binary op `{op:?}` lhs produced Unit"))?;
-        let rval_opt = self.compile_expr(rhs)?;
+        let rval_opt = self.compile_expr_single(rhs)?;
         if self.terminated {
             return Ok(None);
         }
@@ -1282,7 +2214,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         operand: &MirExpr,
         ty: &MirType,
     ) -> Result<Option<Value>, String> {
-        let val_opt = self.compile_expr(operand)?;
+        let val_opt = self.compile_expr_single(operand)?;
         if self.terminated {
             return Ok(None);
         }
@@ -1324,7 +2256,82 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         callee: &str,
         args: &[MirExpr],
         ret_ty: &MirType,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Vec<Value>, String> {
+        // Array intrinsics backed directly by NATIVE_RT_SOURCE.
+        match (callee, args.len()) {
+            ("Array::fill", 2) => {
+                let len_ty = args[0].ty();
+                let len_opt = self.compile_expr_single(&args[0])?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let len_val = len_opt
+                    .ok_or_else(|| "Array::fill length argument produced Unit".to_string())?;
+                let len_i64 = coerce_index_to_i64(&mut self.builder, len_val, &len_ty)?;
+
+                let elem_ty = match ret_ty {
+                    MirType::Array(inner, _) => (**inner).clone(),
+                    _ => args[1].ty(),
+                };
+                let val_opt = self.compile_expr_single(&args[1])?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let raw_val = val_opt
+                    .ok_or_else(|| "Array::fill value argument produced Unit".to_string())?;
+                let (func_id, arg_val) = match &elem_ty {
+                    MirType::Bool | MirType::U8 => {
+                        let v = coerce_int_width(&mut self.builder, raw_val, &args[1].ty(), &elem_ty)?;
+                        (self.rt.array_fill_i8(self.module)?, v)
+                    }
+                    MirType::U32 => {
+                        let v = coerce_int_width(&mut self.builder, raw_val, &args[1].ty(), &elem_ty)?;
+                        (self.rt.array_fill_i32(self.module)?, v)
+                    }
+                    MirType::Int(IntWidth::I64)
+                    | MirType::I64
+                    | MirType::Nat
+                    | MirType::U64
+                    | MirType::Usize => {
+                        let v = coerce_int_width(&mut self.builder, raw_val, &args[1].ty(), &elem_ty)?;
+                        (self.rt.array_fill_i64(self.module)?, v)
+                    }
+                    MirType::Float => (self.rt.array_fill_f64(self.module)?, raw_val),
+                    other => {
+                        return Err(format!(
+                            "Array::fill unsupported element type `{other:?}` in Cranelift MIR backend"
+                        ));
+                    }
+                };
+                let fref = self.module.declare_func_in_func(func_id, self.builder.func);
+                let inst = self.builder.ins().call(fref, &[len_i64, arg_val]);
+                return Ok(vec![self.builder.inst_results(inst)[0]]);
+            }
+            ("Array::len", 1) => {
+                let ptr_opt = self.compile_expr_single(&args[0])?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let ptr = ptr_opt
+                    .ok_or_else(|| "Array::len argument produced Unit".to_string())?;
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
+                return Ok(vec![len]);
+            }
+            ("Array::clone", 1) => {
+                let ptr_opt = self.compile_expr_single(&args[0])?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let ptr = ptr_opt
+                    .ok_or_else(|| "Array::clone argument produced Unit".to_string())?;
+                let func_id = self.rt.array_clone(self.module)?;
+                let fref = self.module.declare_func_in_func(func_id, self.builder.func);
+                let inst = self.builder.ins().call(fref, &[ptr]);
+                return Ok(vec![self.builder.inst_results(inst)[0]]);
+            }
+            _ => {}
+        }
+
         let sig_info = self
             .fn_sigs
             .get(callee)
@@ -1338,22 +2345,27 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
         }
 
         let mut call_args = Vec::with_capacity(args.len());
+        let mut flat = Vec::new();
         for (arg, expected_ty) in args.iter().zip(&sig_info.param_tys) {
-            let val = self.compile_expr(arg)?;
+            let vals = self.compile_expr(arg)?;
             if self.terminated {
-                return Ok(None);
+                return Ok(Vec::new());
             }
-            if lower_mir_type(expected_ty, self.int_width)?.is_some() {
-                let raw = val.ok_or_else(|| {
-                    format!("MIR call `{callee}` argument expected {expected_ty:?}, got Unit")
-                })?;
-                let coerced = coerce_int_width(
-                    &mut self.builder,
-                    raw,
-                    &arg.ty(),
-                    expected_ty,
-                )?;
+            flat.clear();
+            lower_mir_type_flat(expected_ty, self.int_width, self.ptr_ty, &mut flat)?;
+            if vals.len() != flat.len() {
+                return Err(format!(
+                    "MIR call `{callee}` argument expected {expected_ty:?} ({} slots), got {} values",
+                    flat.len(),
+                    vals.len()
+                ));
+            }
+            if flat.len() == 1 {
+                let coerced =
+                    coerce_int_width(&mut self.builder, vals[0], &arg.ty(), expected_ty)?;
                 call_args.push(coerced);
+            } else {
+                call_args.extend(vals);
             }
         }
 
@@ -1361,15 +2373,87 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             .module
             .declare_func_in_func(sig_info.func_id, self.builder.func);
         let inst = self.builder.ins().call(func_ref, &call_args);
-        let results = self.builder.inst_results(inst);
-        if lower_mir_type(ret_ty, self.int_width)?.is_some() {
-            let raw = results
-                .first()
-                .copied()
-                .ok_or_else(|| format!("MIR call `{callee}` returned no value for {ret_ty:?}"))?;
-            Ok(Some(raw))
-        } else {
-            Ok(None)
+        let results: Vec<Value> = self.builder.inst_results(inst).to_vec();
+        flat.clear();
+        lower_mir_type_flat(ret_ty, self.int_width, self.ptr_ty, &mut flat)?;
+        if results.len() != flat.len() {
+            return Err(format!(
+                "MIR call `{callee}` returned {} values, expected {ret_ty:?} ({} slots)",
+                results.len(),
+                flat.len()
+            ));
+        }
+        Ok(results)
+    }
+
+    fn compile_method_call(
+        &mut self,
+        receiver: &MirExpr,
+        method: &str,
+        args: &[MirExpr],
+        ret_ty: &MirType,
+    ) -> Result<Vec<Value>, String> {
+        let recv_ty = receiver.ty();
+        let elem_ty = match &recv_ty {
+            MirType::Array(inner, _) => (**inner).clone(),
+            other => {
+                return Err(format!(
+                    "unsupported MIR expression `MethodCall({method})` on type {other:?}"
+                ));
+            }
+        };
+        let ptr_opt = self.compile_expr_single(receiver)?;
+        if self.terminated {
+            return Ok(Vec::new());
+        }
+        let ptr = ptr_opt.ok_or_else(|| format!("MIR `MethodCall({method})` receiver produced Unit"))?;
+
+        match (method, args.len()) {
+            ("get", 1) => {
+                let Some((elem_addr, elem_cl_ty)) =
+                    self.compile_array_index_addr(ptr, &args[0], &elem_ty)?
+                else {
+                    return Ok(Vec::new());
+                };
+                let val = self
+                    .builder
+                    .ins()
+                    .load(elem_cl_ty, MemFlagsData::trusted(), elem_addr, 0);
+                Ok(vec![val])
+            }
+            ("len", 0) => {
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
+                Ok(vec![len])
+            }
+            ("is_empty", 0) => {
+                let len = self.builder.ins().load(types::I64, MemFlagsData::trusted(), ptr, 0);
+                let is_empty = self.builder.ins().icmp_imm_u(IntCC::Equal, len, 0);
+                Ok(vec![is_empty])
+            }
+            ("borrow", 0) => Ok(vec![ptr]),
+            ("set_inplace", 2) => {
+                let val_opt = self.compile_expr_single(&args[1])?;
+                if self.terminated {
+                    return Ok(Vec::new());
+                }
+                let raw_val = val_opt
+                    .ok_or_else(|| "Array::set_inplace value produced Unit".to_string())?;
+                let coerced =
+                    coerce_int_width(&mut self.builder, raw_val, &args[1].ty(), &elem_ty)?;
+                let Some((elem_addr, _)) =
+                    self.compile_array_index_addr(ptr, &args[0], &elem_ty)?
+                else {
+                    return Ok(Vec::new());
+                };
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), coerced, elem_addr, 0);
+                Ok(vec![ptr])
+            }
+            _ => Err(format!(
+                "unsupported MIR Array method `{method}` (arity {}) for ret_ty {ret_ty:?}",
+                args.len()
+            )),
         }
     }
 }
@@ -1483,6 +2567,28 @@ fn coerce_int_width(
     }
 }
 
+fn coerce_index_to_i64(
+    builder: &mut FunctionBuilder<'_>,
+    val: Value,
+    from: &MirType,
+) -> Result<Value, String> {
+    let from_ty = builder.func.dfg.value_type(val);
+    if from_ty == types::I64 {
+        return Ok(val);
+    }
+    if from_ty.is_int() && from_ty.bits() < 64 {
+        if is_unsigned_int(from) {
+            Ok(builder.ins().uextend(types::I64, val))
+        } else {
+            Ok(builder.ins().sextend(types::I64, val))
+        }
+    } else {
+        Err(format!(
+            "cannot convert MIR array index of type {from:?} ({from_ty}) to I64"
+        ))
+    }
+}
+
 fn c_type_for_mir(ty: &MirType) -> Result<&'static str, String> {
     match ty {
         MirType::Unit => Ok("void"),
@@ -1509,17 +2615,21 @@ fn link_mir_with_driver(
             .map_err(|e| format!("failed creating output dir `{}`: {e}", parent.display()))?;
     }
 
+    let rt_lib = ensure_native_rt_staticlib()?;
+
     let pid = std::process::id();
     let seq = MIR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir();
     let tmp_o = tmp_dir.join(format!("qme_mir_{pid}_{seq}.o"));
-    let tmp_shim_c = tmp_dir.join(format!("qme_mir_shim_{pid}_{seq}.c"));
+    let tmp_driver_c = tmp_dir.join(format!("qme_mir_driver_{pid}_{seq}.c"));
 
     fs::write(&tmp_o, &obj.object_bytes)
         .map_err(|e| format!("failed writing temp object `{}`: {e}", tmp_o.display()))?;
-    let combined_c = format!("{MIR_TRAP_SHIM_C}\n{driver_c}\n");
-    fs::write(&tmp_shim_c, combined_c)
-        .map_err(|e| format!("failed writing temp shim `{}`: {e}", tmp_shim_c.display()))?;
+    let full_driver_c = format!(
+        "#include <stdint.h>\n#include <stdio.h>\nextern void qme_rt_finish_main(int8_t entry_returns_array);\n{driver_c}\n"
+    );
+    fs::write(&tmp_driver_c, full_driver_c)
+        .map_err(|e| format!("failed writing temp driver `{}`: {e}", tmp_driver_c.display()))?;
 
     let mut cmd = Command::new("cc");
     if Path::new("/usr/bin/ld.gold").is_file() {
@@ -1527,13 +2637,15 @@ fn link_mir_with_driver(
     }
     let out = cmd
         .arg(&tmp_o)
-        .arg(&tmp_shim_c)
+        .arg(&tmp_driver_c)
+        .arg(&rt_lib)
+        .args(["-lpthread", "-ldl", "-lm"])
         .arg("-o")
         .arg(out_bin)
         .output();
 
     let _ = fs::remove_file(&tmp_o);
-    let _ = fs::remove_file(&tmp_shim_c);
+    let _ = fs::remove_file(&tmp_driver_c);
 
     let out = out.map_err(|e| format!("failed spawning `cc`: {e}"))?;
     if !out.status.success() {
@@ -1574,19 +2686,19 @@ pub fn compile_mir_binary(
     let c_ret = c_type_for_mir(&entry_fn.ret_ty)?;
     let driver_c = match &entry_fn.ret_ty {
         MirType::Unit => format!(
-            "extern void {sym}(void);\nint main(void) {{ {sym}(); return 0; }}\n"
+            "extern void {sym}(void);\nint main(void) {{ {sym}(); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::Bool => format!(
-            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%s\\n\", {sym}() ? \"true\" : \"false\"); return 0; }}\n"
+            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%s\\n\", {sym}() ? \"true\" : \"false\"); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::U8 | MirType::U32 | MirType::U64 | MirType::Usize => format!(
-            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%llu\\n\", (unsigned long long){sym}()); return 0; }}\n"
+            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%llu\\n\", (unsigned long long){sym}()); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::Int(IntWidth::I64) | MirType::I64 | MirType::Nat => format!(
-            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}()); return 0; }}\n"
+            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}()); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::Float => format!(
-            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%.17g\\n\", {sym}()); return 0; }}\n"
+            "extern {c_ret} {sym}(void);\nint main(void) {{ printf(\"%.17g\\n\", {sym}()); qme_rt_finish_main(0); return 0; }}\n"
         ),
         other => {
             return Err(format!(
@@ -1649,16 +2761,16 @@ pub fn run_mir_fn_i64(
 
     let driver_c = match &target.ret_ty {
         MirType::Unit => format!(
-            "extern void {sym}({param_list});\nint main(void) {{ {sym}({arg_list}); return 0; }}\n"
+            "extern void {sym}({param_list});\nint main(void) {{ {sym}({arg_list}); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::Bool | MirType::U8 | MirType::U32 => format!(
-            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); return 0; }}\n"
+            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::U64 | MirType::Usize => format!(
-            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%llu\\n\", (unsigned long long){sym}({arg_list})); return 0; }}\n"
+            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%llu\\n\", (unsigned long long){sym}({arg_list})); qme_rt_finish_main(0); return 0; }}\n"
         ),
         MirType::Int(IntWidth::I64) | MirType::I64 | MirType::Nat => format!(
-            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); return 0; }}\n"
+            "extern {c_ret} {sym}({param_list});\nint main(void) {{ printf(\"%lld\\n\", (long long){sym}({arg_list})); qme_rt_finish_main(0); return 0; }}\n"
         ),
         other => {
             return Err(format!(
