@@ -33,7 +33,8 @@ use cranelift_module::{FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 pub use qme_core::codegen_rust::IntWidth;
 use qme_core::lang::ast::{
-    BinOp, Block, Expr, FnDecl, Item, Program, Stmt, TypeExpr, TypeKind, UnOp,
+    BinOp, Block, EnumDecl, Expr, FnDecl, Item, MatchArm, Pattern, Program, Stmt, StructDecl,
+    TypeExpr, TypeKind, UnOp,
 };
 use qme_core::lang::checker::{check_program, no_overflow_key};
 use qme_core::lang::comptime::fold_comptime_program;
@@ -581,13 +582,14 @@ pub fn compile_to_object(
 
     // 8. Pre-declare all `.qme` functions with their Cranelift signatures.
     let int_width = opts.int_width;
+    let decls = TypeDecls::from_program(&folded_program);
     let mut fn_sigs: BTreeMap<String, FnSigInfo> = BTreeMap::new();
     for f in &fns {
         let mut param_tys = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            param_tys.push(ClType::from_type_expr(&p.ty)?);
+            param_tys.push(decls.resolve(&p.ty)?);
         }
-        let ret_ty = ClType::from_type_expr(&f.ret_ty)?;
+        let ret_ty = decls.resolve(&f.ret_ty)?;
         let mut ret_flat = Vec::new();
         ret_ty.flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
         let uses_sret = ret_uses_sret(&ret_flat);
@@ -685,6 +687,7 @@ pub fn compile_to_object(
                 module: &mut module,
                 runtime: &mut runtime,
                 fn_sigs: &fn_sigs,
+                decls: &decls,
                 allocating_fns: &allocating_fns,
                 ptr_ty,
                 int_width,
@@ -943,41 +946,160 @@ enum ClType {
     Float,
     Array(Box<ClType>),
     Tuple(Vec<ClType>),
+    /// A `struct` or `enum`. Its value is the flat sequence `layout`, exactly like a tuple:
+    /// a struct's fields in declaration order; an enum's tag (`U64`, the variant's index)
+    /// followed by the fields of every variant. Only the active variant's fields are
+    /// meaningful; the rest hold defaults (zero, or a null array pointer never dereferenced).
+    Nominal {
+        name: String,
+        shape: Shape,
+        layout: Vec<ClType>,
+    },
 }
 
-impl ClType {
-    fn from_type_expr(ty: &TypeExpr) -> Result<Self, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shape {
+    /// Field names, parallel to the layout.
+    Struct(Vec<String>),
+    Enum(Vec<EnumArm>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnumArm {
+    name: String,
+    /// Index in the layout of this variant's first field.
+    first: usize,
+    arity: usize,
+}
+
+/// The program's `struct` and `enum` declarations, used to resolve source types.
+struct TypeDecls {
+    structs: BTreeMap<String, StructDecl>,
+    enums: BTreeMap<String, EnumDecl>,
+}
+
+impl TypeDecls {
+    fn from_program(program: &Program) -> Self {
+        let mut decls = Self { structs: BTreeMap::new(), enums: BTreeMap::new() };
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => drop(decls.structs.insert(s.name.clone(), s.clone())),
+                Item::Enum(e) => drop(decls.enums.insert(e.name.clone(), e.clone())),
+                _ => {}
+            }
+        }
+        decls
+    }
+
+    fn resolve(&self, ty: &TypeExpr) -> Result<ClType, String> {
+        self.resolve_in(ty, &BTreeMap::new(), &mut Vec::new())
+    }
+
+    /// `params` binds the type parameters of the declaration being expanded; `open` lists the
+    /// declarations currently being expanded, to reject recursive types (they need boxing).
+    fn resolve_in(
+        &self,
+        ty: &TypeExpr,
+        params: &BTreeMap<String, ClType>,
+        open: &mut Vec<String>,
+    ) -> Result<ClType, String> {
         match &ty.kind {
-            TypeKind::Unit => Ok(Self::Unit),
-            TypeKind::Bool => Ok(Self::Bool),
-            TypeKind::U8 => Ok(Self::U8),
-            TypeKind::U32 => Ok(Self::U32),
-            TypeKind::U64 | TypeKind::Usize => Ok(Self::U64),
-            TypeKind::Int | TypeKind::I64 | TypeKind::Nat => Ok(Self::Int),
-            TypeKind::Float => Ok(Self::Float),
-            TypeKind::Refined { base, .. } => Self::from_type_expr(base),
-            TypeKind::Tuple(elems) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for e in elems {
-                    out.push(Self::from_type_expr(e)?);
-                }
-                Ok(Self::Tuple(out))
-            }
-            TypeKind::Named {
-                name, type_args, ..
-            } if name == "Array" => {
-                let elem = match type_args.first() {
-                    Some(t) => Self::from_type_expr(t)?,
-                    None => Self::Int,
-                };
-                Ok(Self::Array(Box::new(elem)))
-            }
-            other => Err(format!(
-                "unsupported type `{other:?}` in Cranelift backend"
+            TypeKind::Unit => Ok(ClType::Unit),
+            TypeKind::Bool => Ok(ClType::Bool),
+            TypeKind::U8 => Ok(ClType::U8),
+            TypeKind::U32 => Ok(ClType::U32),
+            TypeKind::U64 | TypeKind::Usize => Ok(ClType::U64),
+            TypeKind::Int | TypeKind::I64 | TypeKind::Nat => Ok(ClType::Int),
+            TypeKind::Float => Ok(ClType::Float),
+            TypeKind::Refined { base, .. } => self.resolve_in(base, params, open),
+            TypeKind::Tuple(elems) => Ok(ClType::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.resolve_in(e, params, open))
+                    .collect::<Result<_, _>>()?,
             )),
+            TypeKind::Named { name, type_args, .. } if name == "Array" => {
+                let elem = match type_args.first() {
+                    Some(t) => self.resolve_in(t, params, open)?,
+                    None => ClType::Int,
+                };
+                // An element is stored inline, field by field. One that itself holds an array
+                // would hide that array from the scope-release bookkeeping.
+                if matches!(elem, ClType::Tuple(_) | ClType::Nominal { .. }) && elem.contains_array() {
+                    return Err(format!(
+                        "arrays whose elements contain arrays (`{elem:?}`) are not supported by \
+                         the Cranelift backend"
+                    ));
+                }
+                Ok(ClType::Array(Box::new(elem)))
+            }
+            TypeKind::Named { name, type_args, .. } => {
+                if type_args.is_empty()
+                    && let Some(bound) = params.get(name)
+                {
+                    return Ok(bound.clone());
+                }
+                let args = type_args
+                    .iter()
+                    .map(|t| self.resolve_in(t, params, open))
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.nominal(name, &args, open)
+            }
+            other => Err(format!("unsupported type `{other:?}` in Cranelift backend")),
         }
     }
 
+    /// The struct or enum `name` instantiated with `args`.
+    fn nominal(&self, name: &str, args: &[ClType], open: &mut Vec<String>) -> Result<ClType, String> {
+        let type_params = match (self.structs.get(name), self.enums.get(name)) {
+            (Some(s), _) => &s.type_params,
+            (None, Some(e)) => &e.type_params,
+            (None, None) => {
+                return Err(format!("unsupported type `{name}` in Cranelift backend"));
+            }
+        };
+        if type_params.len() != args.len() {
+            return Err(format!(
+                "cannot infer the type arguments of generic `{name}` here in the Cranelift \
+                 backend; annotate the binding or parameter"
+            ));
+        }
+        if open.iter().any(|n| n == name) {
+            return Err(format!(
+                "recursive type `{name}` is not supported by the Cranelift backend (needs boxing)"
+            ));
+        }
+        let bound: BTreeMap<String, ClType> =
+            type_params.iter().cloned().zip(args.iter().cloned()).collect();
+        open.push(name.to_string());
+        let built = (|| {
+            if let Some(decl) = self.structs.get(name) {
+                let layout = decl
+                    .fields
+                    .iter()
+                    .map(|f| self.resolve_in(&f.ty, &bound, open))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let names = decl.fields.iter().map(|f| f.name.clone()).collect();
+                return Ok((Shape::Struct(names), layout));
+            }
+            let decl = &self.enums[name];
+            let mut layout = vec![ClType::U64];
+            let mut arms = Vec::with_capacity(decl.variants.len());
+            for v in &decl.variants {
+                arms.push(EnumArm { name: v.name.clone(), first: layout.len(), arity: v.fields.len() });
+                for f in &v.fields {
+                    layout.push(self.resolve_in(f, &bound, open)?);
+                }
+            }
+            Ok::<_, String>((Shape::Enum(arms), layout))
+        })();
+        open.pop();
+        let (shape, layout) = built?;
+        Ok(ClType::Nominal { name: name.to_string(), shape, layout })
+    }
+}
+
+impl ClType {
     fn is_int_like(&self) -> bool {
         matches!(self, Self::Int | Self::U8 | Self::U32 | Self::U64)
     }
@@ -989,7 +1111,9 @@ impl ClType {
     fn contains_array(&self) -> bool {
         match self {
             Self::Array(_) => true,
-            Self::Tuple(elems) => elems.iter().any(Self::contains_array),
+            Self::Tuple(elems) | Self::Nominal { layout: elems, .. } => {
+                elems.iter().any(Self::contains_array)
+            }
             _ => false,
         }
     }
@@ -1002,7 +1126,7 @@ impl ClType {
             Self::U64 => Ok(types::I64),
             Self::Float => Ok(types::F64),
             Self::Array(_) => Ok(ptr_ty),
-            Self::Unit | Self::Tuple(_) => {
+            Self::Unit | Self::Tuple(_) | Self::Nominal { .. } => {
                 Err(format!("type `{self:?}` is not a single Cranelift scalar"))
             }
         }
@@ -1017,7 +1141,7 @@ impl ClType {
             Self::U64 => out.push(types::I64),
             Self::Float => out.push(types::F64),
             Self::Array(_) => out.push(ptr_ty),
-            Self::Tuple(elems) => {
+            Self::Tuple(elems) | Self::Nominal { layout: elems, .. } => {
                 for e in elems {
                     e.flatten_ir_types(ptr_ty, int_width, out);
                 }
@@ -1034,8 +1158,33 @@ impl ClType {
                 IntWidth::I128 => 16,
             },
             Self::U64 | Self::Float | Self::Array(_) => 8,
-            Self::Tuple(_) => 8,
+            Self::Tuple(_) | Self::Nominal { .. } => self.inline_layout(int_width).1.max(1),
         }
+    }
+
+    /// Byte offset of every scalar of this type when stored inline in an array element, in
+    /// flattening order, and the element's size. Each scalar is aligned to its own size.
+    fn inline_layout(&self, int_width: IntWidth) -> (Vec<i32>, i64) {
+        fn walk(ty: &ClType, int_width: IntWidth, at: &mut i64, align: &mut i64, out: &mut Vec<i32>) {
+            match ty {
+                ClType::Unit => {}
+                ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
+                    for e in elems {
+                        walk(e, int_width, at, align, out);
+                    }
+                }
+                scalar => {
+                    let size = scalar.elem_size_bytes(int_width);
+                    *at = (*at + size - 1) / size * size;
+                    out.push(*at as i32);
+                    *at += size;
+                    *align = (*align).max(size);
+                }
+            }
+        }
+        let (mut at, mut align, mut offsets) = (0, 1, Vec::new());
+        walk(self, int_width, &mut at, &mut align, &mut offsets);
+        (offsets, (at + align - 1) / align * align)
     }
 }
 
@@ -1191,7 +1340,7 @@ impl ClVal {
     fn collect_array_ptrs(&self, ty: &ClType, out: &mut Vec<Value>) {
         match (ty, self) {
             (ClType::Array(_), Self::Scalar(v)) => out.push(*v),
-            (ClType::Tuple(ts), Self::Tuple(vs)) => {
+            (ClType::Tuple(ts) | ClType::Nominal { layout: ts, .. }, Self::Tuple(vs)) => {
                 for (t, v) in ts.iter().zip(vs.iter()) {
                     v.collect_array_ptrs(t, out);
                 }
@@ -1216,7 +1365,7 @@ impl ClVal {
                 *cursor += 1;
                 Ok(Self::Scalar(v))
             }
-            ClType::Tuple(elems) => {
+            ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(Self::unflatten(e, flat, cursor)?);
@@ -1801,6 +1950,7 @@ struct FnLowerer<'a, 'b> {
     module: &'a mut ObjectModule,
     runtime: &'a mut RuntimeImports,
     fn_sigs: &'a BTreeMap<String, FnSigInfo>,
+    decls: &'a TypeDecls,
     allocating_fns: &'a BTreeSet<String>,
     ptr_ty: Type,
     int_width: IntWidth,
@@ -1944,7 +2094,7 @@ impl FnLowerer<'_, '_> {
                 let var = self.builder.declare_var(ir_ty);
                 Ok(VarSlot::Scalar(var))
             }
-            ClType::Tuple(elems) => {
+            ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
                 let mut slots = Vec::with_capacity(elems.len());
                 for e in elems {
                     slots.push(self.alloc_slot(e)?);
@@ -2088,7 +2238,7 @@ impl FnLowerer<'_, '_> {
             ClType::U64 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I64, 0))),
             ClType::Float => Ok(ClVal::Scalar(self.builder.ins().f64const(0.0))),
             ClType::Array(_) => Ok(ClVal::Scalar(self.builder.ins().iconst(self.ptr_ty, 0))),
-            ClType::Tuple(elems) => {
+            ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
                     out.push(self.emit_default_val(e)?);
@@ -2270,7 +2420,7 @@ impl FnLowerer<'_, '_> {
                     return Ok(());
                 }
                 let hint = match ty {
-                    Some(t) => Some(ClType::from_type_expr(t)?),
+                    Some(t) => Some(self.decls.resolve(t)?),
                     None => None,
                 };
                 let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
@@ -2289,7 +2439,7 @@ impl FnLowerer<'_, '_> {
                     return Ok(());
                 }
                 let hint = match ty {
-                    Some(t) => Some(ClType::from_type_expr(t)?),
+                    Some(t) => Some(self.decls.resolve(t)?),
                     None => None,
                 };
                 let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
@@ -2306,6 +2456,25 @@ impl FnLowerer<'_, '_> {
                     self.declare_binding(&b.name, et, &ev)?;
                 }
                 Ok(())
+            }
+            Stmt::FieldAssign { target, field, value, .. } => {
+                let (var_ty, slot) = self
+                    .lookup_var(target)
+                    .ok_or_else(|| format!("field assign to unknown variable `{target}`"))?;
+                let (
+                    ClType::Nominal { shape: Shape::Struct(names), layout, .. },
+                    VarSlot::Tuple(slots),
+                ) = (&var_ty, &slot)
+                else {
+                    return Err(format!("field assign on non-struct `{target}`"));
+                };
+                let idx = names
+                    .iter()
+                    .position(|n| n == field)
+                    .ok_or_else(|| format!("`{target}` has no field `{field}`"))?;
+                let (val_ty, val) = self.lower_expr(value, Some(&layout[idx]))?;
+                let coerced = self.coerce_val(val, &val_ty, &layout[idx])?;
+                self.write_slot(&slots[idx], &coerced)
             }
             Stmt::Assign { name, value, .. } => {
                 let (var_ty, slot) = self
@@ -2337,7 +2506,7 @@ impl FnLowerer<'_, '_> {
                 let idx_s = idx_val.as_scalar()?;
                 let (val_ty, val) = self.lower_expr(value, Some(&elem_ty))?;
                 let coerced = self.coerce_val(val, &val_ty, &elem_ty)?;
-                self.emit_array_store(arr_ptr, idx_s, &idx_ty, &elem_ty, coerced.as_scalar()?)
+                self.emit_array_store(arr_ptr, idx_s, &idx_ty, &elem_ty, &coerced)
             }
             Stmt::Return { value, .. } => {
                 let target_ret = self.ret_ty.clone();
@@ -2613,9 +2782,6 @@ impl FnLowerer<'_, '_> {
                 let _ = self.lower_expr(expr, None)?;
                 Ok(())
             }
-            other => Err(format!(
-                "unsupported statement `{other:?}` in Cranelift backend"
-            )),
         }
     }
 
@@ -2651,11 +2817,45 @@ impl FnLowerer<'_, '_> {
                 Ok((ClType::Float, ClVal::Scalar(v)))
             }
             Expr::Var(name, _) => {
-                let (ty, slot) = self
-                    .lookup_var(name)
-                    .ok_or_else(|| format!("unknown variable `{name}` in Cranelift lowering"))?;
+                let Some((ty, slot)) = self.lookup_var(name) else {
+                    if self.is_enum_path(name) {
+                        return self.lower_enum_ctor(name, &[], hint);
+                    }
+                    return Err(format!("unknown variable `{name}` in Cranelift lowering"));
+                };
                 let val = self.read_slot(&slot);
                 Ok((ty, val))
+            }
+            Expr::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms, hint),
+            Expr::StructLit { name, fields, base, .. } => {
+                let ty = self.nominal_type(name, hint)?;
+                let ClType::Nominal { shape: Shape::Struct(names), layout, .. } = &ty else {
+                    return Err(format!("`{name}` is not a struct"));
+                };
+                let mut vals: Vec<Option<ClVal>> = match base {
+                    Some(b) => {
+                        let (b_ty, b_val) = self.lower_expr(b, Some(&ty))?;
+                        match self.coerce_val(b_val, &b_ty, &ty)? {
+                            ClVal::Tuple(vs) => vs.into_iter().map(Some).collect(),
+                            other => return Err(format!("struct base lowered to `{other:?}`")),
+                        }
+                    }
+                    None => vec![None; layout.len()],
+                };
+                for (fname, e) in fields {
+                    let idx = names
+                        .iter()
+                        .position(|n| n == fname)
+                        .ok_or_else(|| format!("struct `{name}` has no field `{fname}`"))?;
+                    let (t, v) = self.lower_expr(e, Some(&layout[idx]))?;
+                    vals[idx] = Some(self.coerce_val(v, &t, &layout[idx])?);
+                }
+                let vals = vals
+                    .into_iter()
+                    .zip(names)
+                    .map(|(v, n)| v.ok_or_else(|| format!("struct `{name}` literal omits `{n}`")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((ty, ClVal::Tuple(vals)))
             }
             Expr::Unary { op, operand, .. } => {
                 let (ty, val) = self.lower_expr(operand, hint)?;
@@ -2720,7 +2920,7 @@ impl FnLowerer<'_, '_> {
                 let arr_ptr = base_val.as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
                 let loaded = self.emit_array_load(arr_ptr, idx_val.as_scalar()?, &idx_ty, &elem_ty)?;
-                Ok((elem_ty, ClVal::Scalar(loaded)))
+                Ok((elem_ty, loaded))
             }
             Expr::Tuple(elems, _) => {
                 let hint_elems = match hint {
@@ -2752,6 +2952,16 @@ impl FnLowerer<'_, '_> {
                         }
                         Ok((ts[idx].clone(), vs[idx].clone()))
                     }
+                    (
+                        ClType::Nominal { name, shape: Shape::Struct(names), layout },
+                        ClVal::Tuple(vs),
+                    ) => {
+                        let idx = names
+                            .iter()
+                            .position(|n| n == field)
+                            .ok_or_else(|| format!("struct `{name}` has no field `{field}`"))?;
+                        Ok((layout[idx].clone(), vs[idx].clone()))
+                    }
                     (other, _) => Err(format!(
                         "unsupported field access `.{field}` on `{other:?}` in Cranelift backend"
                     )),
@@ -2771,7 +2981,7 @@ impl FnLowerer<'_, '_> {
                     }
                     let target = elem_ty.clone().unwrap_or(ClType::Int);
                     let cv = self.coerce_val(v, &t, &target)?;
-                    lowered.push(cv.as_scalar()?);
+                    lowered.push(cv);
                 }
                 let final_elem_ty = elem_ty.unwrap_or(ClType::Int);
                 let len_val = self.builder.ins().iconst(types::I64, elems.len() as i64);
@@ -2785,7 +2995,7 @@ impl FnLowerer<'_, '_> {
                 let arr_ptr = self.builder.inst_results(call)[0];
                 for (i, val) in lowered.into_iter().enumerate() {
                     let idx_v = self.builder.ins().iconst(types::I64, i as i64);
-                    self.emit_array_store_unchecked(arr_ptr, idx_v, &final_elem_ty, val)?;
+                    self.emit_array_store_unchecked(arr_ptr, idx_v, &final_elem_ty, &val)?;
                 }
                 Ok((
                     ClType::Array(Box::new(final_elem_ty)),
@@ -2806,6 +3016,204 @@ impl FnLowerer<'_, '_> {
                 "unsupported expression `{other:?}` in Cranelift backend"
             )),
         }
+    }
+
+    fn is_enum_path(&self, path: &str) -> bool {
+        path.rsplit_once("::")
+            .is_some_and(|(owner, _)| self.decls.enums.contains_key(owner))
+    }
+
+    /// The struct or enum `name`, with type arguments taken from `hint` when it is generic.
+    fn nominal_type(&self, name: &str, hint: Option<&ClType>) -> Result<ClType, String> {
+        match hint {
+            Some(h @ ClType::Nominal { name: n, .. }) if n == name => Ok(h.clone()),
+            _ => self.decls.nominal(name, &[], &mut Vec::new()),
+        }
+    }
+
+    /// `Enum::Variant` or `Enum::Variant(args)`: the tag, this variant's fields, and defaults
+    /// for every other variant's fields.
+    fn lower_enum_ctor(
+        &mut self,
+        path: &str,
+        args: &[Expr],
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        let (owner, variant) = path.rsplit_once("::").expect("checked by is_enum_path");
+        let ty = self.nominal_type(owner, hint)?;
+        let ClType::Nominal { shape: Shape::Enum(arms), layout, .. } = &ty else {
+            return Err(format!("`{owner}` is not an enum"));
+        };
+        let (tag, arm) = arms
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.name == variant)
+            .ok_or_else(|| format!("enum `{owner}` has no variant `{variant}`"))?;
+        if arm.arity != args.len() {
+            return Err(format!("`{path}` takes {} argument(s), got {}", arm.arity, args.len()));
+        }
+        let mut vals = Vec::with_capacity(layout.len());
+        for t in layout {
+            vals.push(self.emit_default_val(t)?);
+        }
+        vals[0] = ClVal::Scalar(self.builder.ins().iconst(types::I64, tag as i64));
+        for (i, arg) in args.iter().enumerate() {
+            let slot_ty = &layout[arm.first + i];
+            let (t, v) = self.lower_expr(arg, Some(slot_ty))?;
+            vals[arm.first + i] = self.coerce_val(v, &t, slot_ty)?;
+        }
+        Ok((ty, ClVal::Tuple(vals)))
+    }
+
+    /// Emits the test for `pat` against `val`, recording the variables it binds. Returns `None`
+    /// when the pattern always matches. Sub-tests read only scalars already in hand, so
+    /// evaluating them for an inactive enum variant is harmless.
+    fn pattern_test(
+        &mut self,
+        pat: &Pattern,
+        ty: &ClType,
+        val: &ClVal,
+        binds: &mut Vec<(String, ClType, ClVal)>,
+    ) -> Result<Option<Value>, String> {
+        let mismatch = || format!("pattern `{pat:?}` does not fit a value of type `{ty:?}`");
+        let mut conds: Vec<Value> = Vec::new();
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) => {}
+            Pattern::Var(name, _) => {
+                if name != "_" {
+                    binds.push((name.clone(), ty.clone(), val.clone()));
+                }
+            }
+            Pattern::Int(n, _) => {
+                let scalar = val.as_scalar()?;
+                let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
+                let want = emit_int_const(self.builder, ir_ty, *n);
+                conds.push(self.builder.ins().icmp(IntCC::Equal, scalar, want));
+            }
+            Pattern::Bool(b, _) => {
+                let scalar = val.as_scalar()?;
+                conds.push(self.builder.ins().icmp_imm_u(IntCC::Equal, scalar, i64::from(*b)));
+            }
+            Pattern::Tuple(pats, _) => {
+                let (ClType::Tuple(ts), ClVal::Tuple(vs)) = (ty, val) else {
+                    return Err(mismatch());
+                };
+                if ts.len() != pats.len() {
+                    return Err(mismatch());
+                }
+                for ((p, t), v) in pats.iter().zip(ts).zip(vs) {
+                    conds.extend(self.pattern_test(p, t, v, binds)?);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                let (ClType::Nominal { shape: Shape::Struct(names), layout, .. }, ClVal::Tuple(vs)) =
+                    (ty, val)
+                else {
+                    return Err(mismatch());
+                };
+                for (fname, p) in fields {
+                    let idx = names.iter().position(|n| n == fname).ok_or_else(mismatch)?;
+                    conds.extend(self.pattern_test(p, &layout[idx], &vs[idx], binds)?);
+                }
+            }
+            Pattern::Enum { variant, fields, .. } => {
+                let (ClType::Nominal { shape: Shape::Enum(arms), layout, .. }, ClVal::Tuple(vs)) =
+                    (ty, val)
+                else {
+                    return Err(mismatch());
+                };
+                let (tag, arm) = arms
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.name == *variant)
+                    .ok_or_else(mismatch)?;
+                if arm.arity != fields.len() {
+                    return Err(mismatch());
+                }
+                let have = vs[0].as_scalar()?;
+                conds.push(self.builder.ins().icmp_imm_u(IntCC::Equal, have, tag as i64));
+                for (i, p) in fields.iter().enumerate() {
+                    conds.extend(self.pattern_test(p, &layout[arm.first + i], &vs[arm.first + i], binds)?);
+                }
+            }
+        }
+        Ok(conds.into_iter().reduce(|a, b| self.builder.ins().band(a, b)))
+    }
+
+    /// `match`: arms are tried in order; each arm's value flows to a merge block. The checker
+    /// has proved the arms exhaustive, so falling past the last one is unreachable.
+    fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        let (s_ty, s_val) = self.lower_expr(scrutinee, None)?;
+        let merge = self.builder.create_block();
+        let mut merged_ty: Option<ClType> = hint.cloned();
+        let mut merge_has_params = false;
+        let mut any_falls = false;
+
+        for arm in arms {
+            let mut binds = Vec::new();
+            let test = self.pattern_test(&arm.pattern, &s_ty, &s_val, &mut binds)?;
+            let body_blk = self.builder.create_block();
+            let next_blk = self.builder.create_block();
+            match test {
+                Some(cond) => self.builder.ins().brif(cond, body_blk, &[], next_blk, &[]),
+                None => self.builder.ins().jump(body_blk, &[]),
+            };
+            self.builder.seal_block(body_blk);
+            self.builder.switch_to_block(body_blk);
+            self.terminated = false;
+            self.push_scope();
+            for (name, ty, val) in binds {
+                self.declare_binding(&name, ty, &val)?;
+            }
+            if let Some(guard) = &arm.guard {
+                let (g_ty, g_val) = self.lower_expr(guard, Some(&ClType::Bool))?;
+                let g = self.coerce_to_bool(g_val.as_scalar()?, &g_ty)?;
+                let guarded = self.builder.create_block();
+                self.builder.ins().brif(g, guarded, &[], next_blk, &[]);
+                self.builder.seal_block(guarded);
+                self.builder.switch_to_block(guarded);
+            }
+            let (b_ty, b_val) = self.lower_expr(&arm.body, merged_ty.as_ref())?;
+            if !self.terminated {
+                any_falls = true;
+                let target = merged_ty.get_or_insert_with(|| b_ty.clone()).clone();
+                if !merge_has_params {
+                    let mut flat_tys = Vec::new();
+                    target.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_tys);
+                    for ir_ty in flat_tys {
+                        self.builder.append_block_param(merge, ir_ty);
+                    }
+                    merge_has_params = true;
+                }
+                let coerced = self.coerce_val(b_val, &b_ty, &target)?;
+                let mut flat = Vec::new();
+                coerced.flatten_values(&mut flat);
+                let args: Vec<BlockArg> = flat.into_iter().map(BlockArg::Value).collect();
+                self.builder.ins().jump(merge, &args);
+            }
+            self.pop_scope();
+            self.builder.seal_block(next_blk);
+            self.builder.switch_to_block(next_blk);
+            self.terminated = false;
+        }
+        self.builder.ins().trap(TrapCode::unwrap_user(1));
+
+        self.builder.seal_block(merge);
+        if !any_falls {
+            self.terminated = true;
+            return Ok((ClType::Unit, ClVal::Unit));
+        }
+        self.builder.switch_to_block(merge);
+        self.terminated = false;
+        let res_ty = merged_ty.unwrap_or(ClType::Unit);
+        let params: Vec<Value> = self.builder.block_params(merge).to_vec();
+        let merged = ClVal::unflatten(&res_ty, &params, &mut 0)?;
+        Ok((res_ty, merged))
     }
 
     fn lower_binary(
@@ -3275,6 +3683,9 @@ impl FnLowerer<'_, '_> {
         args: &[Expr],
         hint: Option<&ClType>,
     ) -> Result<(ClType, ClVal), String> {
+        if self.is_enum_path(callee) {
+            return self.lower_enum_ctor(callee, args, hint);
+        }
         // Builtin intrinsics.
         match (callee, args.len()) {
             ("sqrt_f64", 1) => {
@@ -3324,6 +3735,36 @@ impl FnLowerer<'_, '_> {
                 let (init_ty, init_val) = self.lower_expr(&args[1], elem_hint.as_ref())?;
                 let target_elem_ty = elem_hint.unwrap_or_else(|| init_ty.clone());
                 let coerced_init = self.coerce_val(init_val, &init_ty, &target_elem_ty)?;
+                if matches!(target_elem_ty, ClType::Tuple(_) | ClType::Nominal { .. }) {
+                    // No runtime fill routine for aggregates: allocate, then store in a loop.
+                    let esz = target_elem_ty.elem_size_bytes(self.int_width);
+                    let esz_val = self.builder.ins().iconst(types::I64, esz);
+                    let alloc_id = self.runtime.array_alloc(self.module)?;
+                    let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
+                    let call = self.builder.ins().call(alloc_ref, &[len_i64, esz_val]);
+                    let ptr = self.builder.inst_results(call)[0];
+                    let (head, body, done) = (
+                        self.builder.create_block(),
+                        self.builder.create_block(),
+                        self.builder.create_block(),
+                    );
+                    self.builder.append_block_param(head, types::I64);
+                    let zero = self.builder.ins().iconst(types::I64, 0);
+                    self.builder.ins().jump(head, &[BlockArg::Value(zero)]);
+                    self.builder.switch_to_block(head);
+                    let i = self.builder.block_params(head)[0];
+                    let more = self.builder.ins().icmp(IntCC::SignedLessThan, i, len_i64);
+                    self.builder.ins().brif(more, body, &[], done, &[]);
+                    self.builder.seal_block(body);
+                    self.builder.seal_block(done);
+                    self.builder.switch_to_block(body);
+                    self.emit_array_store_unchecked(ptr, i, &target_elem_ty, &coerced_init)?;
+                    let next = self.builder.ins().iadd_imm_s(i, 1);
+                    self.builder.ins().jump(head, &[BlockArg::Value(next)]);
+                    self.builder.seal_block(head);
+                    self.builder.switch_to_block(done);
+                    return Ok((ClType::Array(Box::new(target_elem_ty)), ClVal::Scalar(ptr)));
+                }
                 let init_s = coerced_init.as_scalar()?;
 
                 let ptr = match target_elem_ty {
@@ -3552,7 +3993,7 @@ impl FnLowerer<'_, '_> {
                 let ptr = recv_val.as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
                 let loaded = self.emit_array_load(ptr, idx_val.as_scalar()?, &idx_ty, elem_ty)?;
-                Ok(((**elem_ty).clone(), ClVal::Scalar(loaded)))
+                Ok(((**elem_ty).clone(), loaded))
             }
             (ClType::Array(elem_ty), "set_inplace") if args.len() == 2 => {
                 let ptr = recv_val.as_scalar()?;
@@ -3564,7 +4005,7 @@ impl FnLowerer<'_, '_> {
                     idx_val.as_scalar()?,
                     &idx_ty,
                     elem_ty,
-                    coerced.as_scalar()?,
+                    &coerced,
                 )?;
                 Ok((recv_ty, ClVal::Scalar(ptr)))
             }
@@ -3640,17 +4081,25 @@ impl FnLowerer<'_, '_> {
         self.builder.ins().iadd(data_ptr, byte_off)
     }
 
+    /// Loads element `idx` (bounds-checked). Aggregate elements are read field by field.
     fn emit_array_load(
         &mut self,
         arr_ptr: Value,
         idx: Value,
         idx_ty: &ClType,
         elem_ty: &ClType,
-    ) -> Result<Value, String> {
+    ) -> Result<ClVal, String> {
         let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
-        let ir_ty = elem_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
-        Ok(self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, 0))
+        let mut ir_tys = Vec::new();
+        elem_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut ir_tys);
+        let (offsets, _) = elem_ty.inline_layout(self.int_width);
+        let loaded: Vec<Value> = ir_tys
+            .into_iter()
+            .zip(offsets)
+            .map(|(ir_ty, off)| self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, off))
+            .collect();
+        ClVal::unflatten(elem_ty, &loaded, &mut 0)
     }
 
     fn emit_array_store(
@@ -3659,7 +4108,7 @@ impl FnLowerer<'_, '_> {
         idx: Value,
         idx_ty: &ClType,
         elem_ty: &ClType,
-        val: Value,
+        val: &ClVal,
     ) -> Result<(), String> {
         let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
         self.emit_array_store_unchecked(arr_ptr, idx_i64, elem_ty, val)
@@ -3670,12 +4119,18 @@ impl FnLowerer<'_, '_> {
         arr_ptr: Value,
         idx_i64: Value,
         elem_ty: &ClType,
-        val: Value,
+        val: &ClVal,
     ) -> Result<(), String> {
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
-        self.builder
-            .ins()
-            .store(MemFlagsData::trusted(), val, addr, 0);
+        let mut flat = Vec::new();
+        val.flatten_values(&mut flat);
+        let (offsets, _) = elem_ty.inline_layout(self.int_width);
+        if flat.len() != offsets.len() {
+            return Err(format!("array element value does not fit `{elem_ty:?}`"));
+        }
+        for (v, off) in flat.into_iter().zip(offsets) {
+            self.builder.ins().store(MemFlagsData::trusted(), v, addr, off);
+        }
         Ok(())
     }
 

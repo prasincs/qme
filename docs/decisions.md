@@ -609,3 +609,21 @@ Status legend:
   4. Not addressed: Cranelift does not lower structs or enums (`ADR-026`, a stated limit rather than a defect), so it cannot run the enum-based examples; and the Rust backend passes some read-only aggregates by value.
 - **Backtrack / Migration Path:**
   - The six changes are independent: `eval.rs` (1), `codegen_rust.rs` (2, 3), `checker.rs` (4, 5), `lang/exhaustive.rs` plus one call site (6).
+
+---
+
+## ADR-038: Structs and Non-Recursive Enums in the Cranelift Backend
+- **Decision ID & Status:** `ADR-038` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The Cranelift backend lowered scalars, arrays and tuples only (`ADR-026`), so the examples converted to enum selectors in `ADR-035` no longer ran on it. It now lowers `struct` and `enum` declarations directly from the AST, as it does everything else:
+  1. **Representation.** A struct or enum value is a flat sequence of scalars, exactly like a tuple (`ClType::Nominal`): a struct's fields in declaration order; an enum's tag (the variant's index) followed by the fields of every variant. Only the active variant's fields are meaningful; the others hold zero or a null array pointer that is never dereferenced. Values live in SSA variables and cross calls like tuples (in registers, or through the existing hidden return pointer).
+  2. **Operations.** Struct literals (including `{ ..base, f: v }`), field reads, field assignment, enum constructors, and `match` with wildcard, variable, literal, tuple, struct and enum patterns, nested, with guards. Arms are tested in order; the checker's exhaustiveness proof (`ADR-037`) makes falling past the last arm unreachable (a trap).
+  3. **Generics.** `Pair<A, B>` and `Maybe<T>` are instantiated from the type at the use site (an annotation, parameter or return type).
+  4. **Arrays.** Arrays of structs, enums and tuples store each element inline, field by field, each scalar aligned to its size. (Tuple elements were previously sized as 8 bytes regardless of content.)
+  - Tests: `crates/qme-harness/tests/cranelift_structs_enums.rs` requires Cranelift to print what the evaluator computes at 64-bit and 128-bit widths with leak checking enabled, and runs `scan_and_bitonic`, `tree_layout_poly`, `graph_semiring`, `ntt_kyber`, `clbg_binary_trees_arena` and `ct_secret_audit`.
+  - Alternative considered: lowering from the shared MIR added on `main`. The Cranelift backend does not consume the MIR yet; moving it is a separate change.
+- **Assumptions / Backtrack Triggers:**
+  1. Rejected with an explicit error, not lowered: recursive types (`fbip_rbtree.qme`; they need boxing and an ownership story for the arena allocator), arrays whose elements contain arrays (`roaring_bitmap.qme`; the scope-release bookkeeping tracks only top-level array pointers), generic functions (`generic_collections.qme`), and printing a struct or enum returned by the entry function.
+  2. An enum costs the sum of its variants' fields, not the largest. Trigger to revisit: an enum with many large variants on a hot path.
+  3. Found while testing, not fixed: the Rust backend emits an `Int`-typed literal for an enum field declared `U8` (`Cell::Tagged(3, 100)` fails in `rustc`).
+- **Backtrack / Migration Path:**
+  - Additive: programs without structs or enums lower as before, apart from the corrected size of tuple array elements.

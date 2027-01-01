@@ -989,10 +989,8 @@ fn lazy_over_mutable(n: Int) -> Int {
             .expect("emit")
             .rust_source;
         assert!(rs.contains("while ((__qme_add(i, i)) > (0_i64))"), "{rs}");
-        // In a deferred body, only a bound that holds at ANY time may justify elision: `k` in
-        // `in_closure` is an immutable parameter whose declared refinement gives `k + 1 <= 11`,
-        // so that add may be elided; the unbounded `x + ..` may not.
-        assert!(rs.contains("|x: i64| __qme_add(x, ((k).wrapping_add(1_i64)))"), "{rs}");
+        // Nothing is elided inside a closure body, not even `k + 1` with `k` refined to <= 10.
+        assert!(rs.contains("move |x: i64| __qme_add(x, __qme_add(k, 1_i64))"), "{rs}");
         // A flow fact about a mutable capture (`k == 1` when the `lazy` is created) is stale by
         // the time the body runs, so it must NOT justify elision.
         assert!(rs.contains("__qme_add(k, 9223372036854775806_i64)"), "{rs}");
