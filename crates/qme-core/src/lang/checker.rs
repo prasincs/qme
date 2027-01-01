@@ -297,6 +297,42 @@ impl SmtFactEnv {
             !a.lhs.coeffs.contains_key(name) && !a.rhs.coeffs.contains_key(name)
         });
     }
+
+    /// Alpha-renames a shadowed variable across all SMT facts so that introducing a new binding
+    /// with the same source name never changes the meaning of existing facts or refinement types.
+    fn rename_var(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        if self.nat_vars.remove(from) {
+            self.nat_vars.insert(to.to_string());
+        }
+        if self.float_vars.remove(from) {
+            self.float_vars.insert(to.to_string());
+        }
+        let old_inits: Vec<(String, LinearExpr)> = std::mem::take(&mut self.var_init)
+            .into_iter()
+            .collect();
+        for (k, mut expr) in old_inits {
+            rename_linear_var(&mut expr, from, to);
+            let new_k = if k == from { to.to_string() } else { k };
+            self.var_init.insert(new_k, expr);
+        }
+        for atom in &mut self.atoms {
+            rename_linear_var(&mut atom.lhs, from, to);
+            rename_linear_var(&mut atom.rhs, from, to);
+        }
+    }
+}
+
+fn rename_linear_var(lin: &mut LinearExpr, from: &str, to: &str) {
+    if let Some(coeff) = lin.coeffs.remove(from) {
+        let entry = lin.coeffs.entry(to.to_string()).or_insert(0);
+        *entry += coeff;
+        if *entry == 0 {
+            lin.coeffs.remove(to);
+        }
+    }
 }
 
 /// Flow-sensitive OxCaml uniqueness state for a binding (supports projection-tree field tracking,
@@ -1197,6 +1233,12 @@ impl Checker {
             Universe::Exec
         };
 
+        let param_ids: BTreeMap<String, u64> = func
+            .params
+            .iter()
+            .filter_map(|p| env.get(&p.name).map(|b| (p.name.clone(), b.id)))
+            .collect();
+
         self.expected_lazy_linearity
             .push(func.ret_ty.mode.linearity);
         let block_res = self.check_block(
@@ -1225,8 +1267,26 @@ impl Checker {
         if let Some(ref tail) = func.body.tail_expr
             && let Some(actual_ty) = &block_res.ty
         {
+            let mut tail_ret_ty = func.ret_ty.clone();
+            for stmt in &func.body.stmts {
+                let shadowed: Vec<String> = match stmt {
+                    Stmt::Let { name, .. } if name != "_" => vec![name.clone()],
+                    Stmt::LetTuple { bindings, .. } => bindings
+                        .iter()
+                        .filter(|b| b.name != "_")
+                        .map(|b| b.name.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for name in shadowed {
+                    if let Some(&param_id) = param_ids.get(&name) {
+                        let old_sym = format!("{name}#{param_id}");
+                        tail_ret_ty = subst_type_var(&tail_ret_ty, &name, &old_sym);
+                    }
+                }
+            }
             self.check_expr_satisfies_type(
-                &func.ret_ty,
+                &tail_ret_ty,
                 tail,
                 actual_ty,
                 &env,
@@ -1328,6 +1388,8 @@ impl Checker {
         context_name: &str,
     ) -> ExprInfo {
         let mut local_names = Vec::new();
+        let mut shadowed_locals: BTreeSet<String> = BTreeSet::new();
+        let mut expected_ret_ty_owned: Option<TypeExpr> = None;
         let mut last_info = ExprInfo::pure_exec();
 
         for stmt in &block.stmts {
@@ -1478,7 +1540,33 @@ impl Checker {
                         );
                     }
 
-                    smt_facts.invalidate_var(name);
+                    let mut resolved_ty = resolved_ty;
+                    let shadowed_sym = if name != "_"
+                        && let Some(old_id) = env.get(name).map(|old| old.id)
+                    {
+                        let old_sym = format!("{name}#{old_id}");
+                        smt_facts.rename_var(name, &old_sym);
+                        for (k, b) in env.iter_mut() {
+                            if k != name
+                                && let Some(ref mut bty) = b.ty
+                            {
+                                *bty = subst_type_var(bty, name, &old_sym);
+                            }
+                        }
+                        if let Some(rt) = expected_ret_ty_owned.as_ref().or(expected_ret_ty) {
+                            expected_ret_ty_owned = Some(subst_type_var(rt, name, &old_sym));
+                        }
+                        if let Some(ref mut rt) = resolved_ty {
+                            *rt = subst_type_var(rt, name, &old_sym);
+                        }
+                        shadowed_locals.insert(name.clone());
+                        Some(old_sym)
+                    } else {
+                        None
+                    };
+                    if shadowed_sym.is_none() {
+                        smt_facts.invalidate_var(name);
+                    }
                     if resolved_ty.as_ref().is_some_and(is_float_ty) {
                         smt_facts.float_vars.insert(name.clone());
                     } else {
@@ -1488,9 +1576,12 @@ impl Checker {
                                 record_type_smt_facts(name, rt, smt_facts);
                             }
                             if name != "_"
-                                && let Some(lin) = lower_linear_expr(value)
+                                && let Some(mut lin) = lower_linear_expr(value)
                                 && !smt_facts.mentions_float(&lin)
                             {
+                                if let Some(ref old_sym) = shadowed_sym {
+                                    rename_linear_var(&mut lin, name, old_sym);
+                                }
                                 // Even for `let mut`, record initial value until mutated or loop-widened.
                                 let _ = mutable;
                                 smt_facts.var_init.insert(name.clone(), lin);
@@ -1684,7 +1775,34 @@ impl Checker {
                         if let Err(err) = check_grade_mode_coupling(&tb.name, *grade, elem_mode) {
                             self.emit("E-QTT-ModeCoupling", err.to_string(), tb.span);
                         }
-                        smt_facts.invalidate_var(&tb.name);
+                        let mut elem_ty = elem_ty;
+                        if tb.name != "_" {
+                            if let Some(old) = env.get(&tb.name) {
+                                let old_sym = format!("{}#{}", tb.name, old.id);
+                                smt_facts.rename_var(&tb.name, &old_sym);
+                                for (k, b) in env.iter_mut() {
+                                    if k != &tb.name
+                                        && let Some(ref mut bty) = b.ty
+                                    {
+                                        *bty = subst_type_var(bty, &tb.name, &old_sym);
+                                    }
+                                }
+                                if let Some(rt) =
+                                    expected_ret_ty_owned.as_ref().or(expected_ret_ty)
+                                {
+                                    expected_ret_ty_owned =
+                                        Some(subst_type_var(rt, &tb.name, &old_sym));
+                                }
+                                if let Some(ref mut et) = elem_ty {
+                                    *et = subst_type_var(et, &tb.name, &old_sym);
+                                }
+                                shadowed_locals.insert(tb.name.clone());
+                            } else {
+                                smt_facts.invalidate_var(&tb.name);
+                            }
+                        } else {
+                            smt_facts.invalidate_var(&tb.name);
+                        }
                         if let Some(ref et) = elem_ty {
                             record_type_smt_facts(&tb.name, et, smt_facts);
                         }
@@ -2173,8 +2291,9 @@ impl Checker {
                     }
                 }
                 Stmt::Return { value, span } => {
+                    let active_ret_ty = expected_ret_ty_owned.as_ref().or(expected_ret_ty);
                     self.expected_lazy_linearity
-                        .push(expected_ret_ty.map_or(Linearity::Many, |t| t.mode.linearity));
+                        .push(active_ret_ty.map_or(Linearity::Many, |t| t.mode.linearity));
                     let info = self.check_expr(
                         value,
                         env,
@@ -2192,7 +2311,7 @@ impl Checker {
                     ) {
                         self.emit("E-Obs0-Isolation", err.to_string(), *span);
                     }
-                    let ret_target_mode = if let Some(exp_ty) = expected_ret_ty {
+                    let ret_target_mode = if let Some(exp_ty) = active_ret_ty {
                         Mode::new(
                             exp_ty.mode.uniqueness,
                             exp_ty.mode.linearity,
@@ -2206,19 +2325,19 @@ impl Checker {
                             &value.to_string(),
                             &info,
                             ret_target_mode,
-                            expected_ret_ty,
+                            active_ret_ty,
                             &format!("return inside `{context_name}`"),
                             *span,
                         );
                         self.apply_path_uniqueness_use(
                             value,
-                            expected_ret_ty.or(info.ty.as_ref()),
+                            active_ret_ty.or(info.ty.as_ref()),
                             ret_target_mode,
                             env,
                             *span,
                         );
                     }
-                    if let (Some(exp_ty), Some(act_ty)) = (expected_ret_ty, info.ty.as_ref()) {
+                    if let (Some(exp_ty), Some(act_ty)) = (active_ret_ty, info.ty.as_ref()) {
                         self.check_expr_satisfies_type(
                             exp_ty,
                             value,
@@ -2312,7 +2431,7 @@ impl Checker {
                         allowed_effects,
                         target_universe,
                         target_locality,
-                        expected_ret_ty,
+                        expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                         recorded_bindings,
                         fn_meta,
                         smt_facts,
@@ -2436,7 +2555,7 @@ impl Checker {
                         allowed_effects,
                         target_universe,
                         target_locality,
-                        expected_ret_ty,
+                        expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                         recorded_bindings,
                         fn_meta,
                         &mut loop_smt,
@@ -2563,7 +2682,7 @@ impl Checker {
                         allowed_effects,
                         target_universe,
                         target_locality,
-                        expected_ret_ty,
+                        expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                         recorded_bindings,
                         fn_meta,
                         &mut loop_smt,
@@ -2641,7 +2760,7 @@ impl Checker {
                         allowed_effects,
                         target_universe,
                         target_locality,
-                        expected_ret_ty,
+                        expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                         recorded_bindings,
                         fn_meta,
                         &mut loop_smt,
@@ -2742,7 +2861,7 @@ impl Checker {
                         allowed_effects,
                         target_universe,
                         target_locality,
-                        expected_ret_ty,
+                        expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                         recorded_bindings,
                         fn_meta,
                         &mut then_smt,
@@ -2768,7 +2887,7 @@ impl Checker {
                             allowed_effects,
                             target_universe,
                             target_locality,
-                            expected_ret_ty,
+                            expected_ret_ty_owned.as_ref().or(expected_ret_ty),
                             recorded_bindings,
                             fn_meta,
                             &mut else_smt,
@@ -2960,6 +3079,9 @@ impl Checker {
         for (name, span) in local_names.into_iter().rev() {
             if let Some(b) = env.remove(&name) {
                 self.check_binding_exit(&b, span);
+            }
+            if shadowed_locals.contains(&name) {
+                smt_facts.invalidate_var(&name);
             }
         }
 
@@ -8725,7 +8847,9 @@ impl Checker {
                 continue;
             }
 
-            let fresh_sym = format!("__qme_ref_{var}");
+            // `@` is not a valid QME identifier character (matching `opaque_symbol`), so no user
+            // variable can collide with or forge the refinement binder symbol.
+            let fresh_sym = format!("@ref_{var}");
             let mut assumptions = smt_facts.build_assumptions();
 
             if is_non_negative_int_ty(base) || is_non_negative_int_ty(actual) {
@@ -10425,6 +10549,61 @@ fn instantiate_type(ty: &TypeExpr, args: &ParamArgs, pos: TypePosition) -> TypeE
                 .map(|p| instantiate_type(p, args, TypePosition::Expected))
                 .collect(),
             ret: Box::new(instantiate_type(ret, args, TypePosition::Result)),
+            effects: effects.clone(),
+        },
+        other => other.clone(),
+    };
+    TypeExpr { kind, ..ty.clone() }
+}
+
+/// Losslessly renames free occurrences of `from` to `to` inside `ty` (respecting refinement
+/// binder shadowing). Used when a `let` shadows an outer binding so existing types keep referring
+/// to the original binder id.
+fn subst_type_var(ty: &TypeExpr, from: &str, to: &str) -> TypeExpr {
+    if from == to {
+        return ty.clone();
+    }
+    let kind = match &ty.kind {
+        TypeKind::Named {
+            name,
+            type_args,
+            value_indices,
+        } => TypeKind::Named {
+            name: name.clone(),
+            type_args: type_args
+                .iter()
+                .map(|t| subst_type_var(t, from, to))
+                .collect(),
+            value_indices: value_indices
+                .iter()
+                .map(|e| subst_expr_var(e, from, to))
+                .collect(),
+        },
+        TypeKind::Refined { var, base, pred } => TypeKind::Refined {
+            var: var.clone(),
+            base: Box::new(subst_type_var(base, from, to)),
+            pred: if var == from {
+                pred.clone()
+            } else {
+                Box::new(subst_expr_var(pred, from, to))
+            },
+        },
+        TypeKind::Tuple(elems) => TypeKind::Tuple(
+            elems
+                .iter()
+                .map(|t| subst_type_var(t, from, to))
+                .collect(),
+        ),
+        TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(subst_type_var(inner, from, to))),
+        TypeKind::Fn {
+            closure_mode,
+            params,
+            ret,
+            effects,
+        } => TypeKind::Fn {
+            closure_mode: *closure_mode,
+            params: params.iter().map(|p| subst_type_var(p, from, to)).collect(),
+            ret: Box::new(subst_type_var(ret, from, to)),
             effects: effects.clone(),
         },
         other => other.clone(),
