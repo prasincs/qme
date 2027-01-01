@@ -1,0 +1,6 @@
+// expect-error: E-Scope-Unknown
+// Adversarial 48 (issue #25): a misspelled name in a refinement is an error where it is written.
+
+fn at(len: Nat, i: { v: Nat | v < lne }) -> Int {
+  return i;
+}

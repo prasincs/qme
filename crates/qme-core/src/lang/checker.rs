@@ -28,6 +28,7 @@ use crate::zoom::{
 };
 use qme_smt::{ArithAtom, LinearExpr, OxizSolver, RefinementVc, SmtVerdict};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -198,7 +199,7 @@ pub fn check_program(program: &Program) -> CheckReport {
     // Pass 2: check specs, structs, enums, extern fns, and functions (so zoom has full fn metadata!)
     for item in &program.items {
         match item {
-            Item::Effect(_) => {}
+            Item::Effect(eff) => checker.check_effect(eff),
             Item::Struct(st) => checker.check_struct(st),
             Item::Enum(en) => checker.check_enum(en),
             Item::Spec(spec) => checker.check_spec(spec),
@@ -915,6 +916,36 @@ impl Checker {
             );
         }
         self.check_type_expr(&decl.ret_ty, &env, decl.span);
+    }
+
+    fn check_effect(&mut self, decl: &EffectDecl) {
+        for op in &decl.ops {
+            let mut env = BTreeMap::new();
+            for p in &op.params {
+                self.check_type_expr(&p.ty, &env, p.span);
+                let binding = Binding {
+                    id: self.fresh_id(),
+                    name: p.name.clone(),
+                    mutable: false,
+                    ty: Some(p.ty.clone()),
+                    grade: p.grade,
+                    mode: p.mode,
+                    universe: Universe::Exec,
+                    cap_effect: None,
+                    has_lexical_defer: false,
+                    frozen_by_region: 0,
+                    runtime_uses: 0,
+                    min_runtime_uses: 0,
+                    is_consumed: false,
+                    is_secret: p.is_secret || p.ty.is_secret,
+                    declared_secret: p.is_secret || p.ty.is_secret,
+                    uniqueness_state: UniquenessState::initial(p.mode),
+                    alias_root: None,
+                };
+                env.insert(p.name.clone(), binding);
+            }
+            self.check_type_expr(&op.ret_ty, &env, op.span);
+        }
     }
 
     fn check_struct(&mut self, decl: &StructDecl) {
@@ -3656,6 +3687,8 @@ impl Checker {
                                     && self.fn_sigs.contains_key(fn_name) =>
                             {
                                 let sig = &self.fn_sigs[fn_name];
+                                let (fn_params, fn_ret) =
+                                    hide_param_names(&sig.param_names, &sig.params, &sig.ret_ty);
                                 ExprInfo {
                                     ty: Some(TypeExpr {
                                         grade: Grade::Omega,
@@ -3663,8 +3696,8 @@ impl Checker {
                                         is_secret: false,
                                         kind: TypeKind::Fn {
                                             closure_mode: Mode::global_shared(),
-                                            params: sig.params.clone(),
-                                            ret: Box::new(sig.ret_ty.clone()),
+                                            params: fn_params,
+                                            ret: Box::new(fn_ret),
                                             effects: sig.effects.clone(),
                                         },
                                     }),
@@ -5432,8 +5465,21 @@ impl Checker {
                                 },
                             );
                         }
+                        // `resume(v)` must satisfy the op's result type, stated here in terms of
+                        // this clause's own parameter names.
                         let op_ret_ty = op_decl
-                            .map(|o| o.ret_ty.clone())
+                            .map(|o| {
+                                let clause_params = o
+                                    .params
+                                    .iter()
+                                    .zip(&clause.params)
+                                    .map(|(op_p, cl_p)| {
+                                        let arg = Expr::Var(cl_p.name.clone(), cl_p.span);
+                                        (op_p.name.clone(), Some(arg))
+                                    })
+                                    .collect();
+                                instantiate_type(&o.ret_ty, &clause_params, TypePosition::Expected)
+                            })
                             .or_else(|| clause.ret_ty.clone())
                             .unwrap_or_else(TypeExpr::unit);
                         let expected_clause_ret = match eff_cfl {
@@ -5549,7 +5595,13 @@ impl Checker {
                         if let Some(edecl) = self.effect_decls.get(&eff).cloned()
                             && let Some(op_decl) = edecl.ops.iter().find(|o| o.name == *op)
                         {
-                            op_ret_ty = Some(op_decl.ret_ty.clone());
+                            let names: Vec<String> =
+                                op_decl.params.iter().map(|p| p.name.clone()).collect();
+                            op_ret_ty = Some(instantiate_type(
+                                &op_decl.ret_ty,
+                                &stable_args(&names, args, env),
+                                TypePosition::Result,
+                            ));
                             if op_decl.params.len() != args.len() {
                                 self.emit(
                                     "E-Arity-Mismatch",
@@ -5561,23 +5613,33 @@ impl Checker {
                                     *span,
                                 );
                             } else {
+                                let call_args = call_site_args(&names, args, smt_facts);
+                                let mut call_facts = Cow::Borrowed(&*smt_facts);
                                 for ((p, arg_expr), ai) in op_decl
                                     .params
                                     .iter()
                                     .zip(args.iter())
                                     .zip(arg_infos.iter())
                                 {
+                                    let param_ty =
+                                        instantiate_type(&p.ty, &call_args, TypePosition::Expected);
                                     if let Some(ref aty) = ai.ty {
                                         self.check_expr_satisfies_type(
-                                            &p.ty,
+                                            &param_ty,
                                             arg_expr,
                                             aty,
                                             env,
-                                            smt_facts,
+                                            &call_facts,
                                             *span,
                                             &format!("effect op `{eff}.{op}` parameter `{}`", p.name),
                                         );
                                     }
+                                    record_opaque_arg(
+                                        &p.name,
+                                        &call_args,
+                                        [Some(&param_ty), ai.ty.as_ref()],
+                                        &mut call_facts,
+                                    );
                                 }
                             }
                         }
@@ -5796,14 +5858,18 @@ impl Checker {
                 } else {
                     *mode
                 };
+                let names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                let param_tys: Vec<TypeExpr> = params.iter().map(|p| p.ty.clone()).collect();
+                let body_ty = body_info.ty.unwrap_or_else(TypeExpr::unit);
+                let (fn_params, fn_ret) = hide_param_names(&names, &param_tys, &body_ty);
                 let closure_ty = TypeExpr {
                     grade: Grade::Omega,
                     mode: eff_closure_mode,
                     is_secret: body_info.is_secret,
                     kind: TypeKind::Fn {
                         closure_mode: eff_closure_mode,
-                        params: params.iter().map(|p| p.ty.clone()).collect(),
-                        ret: Box::new(body_info.ty.unwrap_or_else(TypeExpr::unit)),
+                        params: fn_params,
+                        ret: Box::new(fn_ret),
                         effects: Vec::new(),
                     },
                 };
@@ -7519,73 +7585,61 @@ impl Checker {
                     span,
                 );
             } else {
-                // Build a capture-avoiding substitution from callee parameter names to caller
-                // arguments for refinement predicates (`fn g(len: Nat, i: { v: Nat | v < len })`).
-                // Non-linear arguments map to fresh symbols so they never capture caller locals.
-                let ref_arg_exprs: Vec<Expr> = args
-                    .iter()
-                    .enumerate()
-                    .map(|(j, arg)| {
-                        if lower_linear_expr(arg).is_some() {
-                            arg.clone()
-                        } else {
-                            Expr::Var(format!("__qme_arg_{j}"), arg.span())
-                        }
-                    })
-                    .collect();
-                let param_arg_map: BTreeMap<&str, &Expr> = sig
-                    .param_names
-                    .iter()
-                    .zip(ref_arg_exprs.iter())
-                    .map(|(name, expr)| (name.as_str(), expr))
-                    .collect();
+                let call_args = call_site_args(&sig.param_names, args, smt_facts);
+                let mut call_facts = Cow::Borrowed(&*smt_facts);
                 for (i, (param_ty, arg_info)) in sig.params.iter().zip(arg_infos.iter()).enumerate()
                 {
-                    let param_ty_subst = subst_refinement_args(param_ty, &param_arg_map);
+                    let param_ty = &instantiate_type(param_ty, &call_args, TypePosition::Expected);
                     if let Some(ref act_ty) = arg_info.ty {
                         if tp_set.is_empty() {
                             self.check_expr_satisfies_type(
-                                &param_ty_subst,
+                                param_ty,
                                 &args[i],
                                 act_ty,
                                 env,
-                                smt_facts,
+                                &call_facts,
                                 args[i].span(),
                                 &format!("call to `{callee}` arg {}", i + 1),
                             );
                         } else if !self.unify_type_params(
-                            &param_ty_subst,
+                            param_ty,
                             act_ty,
                             &tp_set,
                             &mut subst,
                         ) {
                             let expected_shown = if subst.is_empty() {
-                                param_ty_subst.clone()
+                                param_ty.clone()
                             } else {
-                                subst_type(&param_ty_subst, &subst)
+                                subst_type(param_ty, &subst)
                             };
                             self.check_expr_satisfies_type(
                                 &expected_shown,
                                 &args[i],
                                 act_ty,
                                 env,
-                                smt_facts,
+                                &call_facts,
                                 args[i].span(),
                                 &format!("call to `{callee}` arg {}", i + 1),
                             );
-                        } else if matches!(param_ty_subst.kind, TypeKind::Refined { .. }) {
-                            let expected_shown = subst_type(&param_ty_subst, &subst);
+                        } else if matches!(param_ty.kind, TypeKind::Refined { .. }) {
+                            let expected_shown = subst_type(param_ty, &subst);
                             self.check_refinement_predicate(
                                 &expected_shown,
                                 &args[i],
                                 act_ty,
                                 env,
-                                smt_facts,
+                                &call_facts,
                                 args[i].span(),
                                 &format!("call to `{callee}` arg {}", i + 1),
                             );
                         }
                     }
+                    record_opaque_arg(
+                        &sig.param_names[i],
+                        &call_args,
+                        [Some(param_ty), arg_info.ty.as_ref()],
+                        &mut call_facts,
+                    );
                     if ctx_universe == Universe::Exec {
                         let eff_param_mode = Mode::new(
                             param_ty.mode.uniqueness,
@@ -7615,23 +7669,9 @@ impl Checker {
             } else {
                 subst_type(&sig.ret_ty, &subst)
             };
-            // A length such as `Array<T, n>` in the return type names the CALLEE's parameter.
-            // Rewrite it in terms of the caller's argument, or forget it when the argument has
-            // no stable name here; left as is, it would be read as the caller's own `n`.
-            let index_args: BTreeMap<&str, Option<&Expr>> = sig
-                .param_names
-                .iter()
-                .zip(args)
-                .map(|(name, arg)| {
-                    let stable = match arg {
-                        Expr::Int(..) => true,
-                        Expr::Var(v, _) => env.get(v).is_some_and(|b| !b.mutable),
-                        _ => false,
-                    };
-                    (name.as_str(), stable.then_some(arg))
-                })
-                .collect();
-            let instantiated_ret = instantiate_value_indices(&instantiated_ret, &index_args);
+            let result_args = stable_args(&sig.param_names, args, env);
+            let instantiated_ret =
+                instantiate_type(&instantiated_ret, &result_args, TypePosition::Result);
             let ret_mode = instantiated_ret.mode;
             return (Some(instantiated_ret), ret_mode);
         }
@@ -10224,23 +10264,112 @@ fn array_type_with_len(elem: Option<TypeExpr>, len: Option<Expr>) -> TypeExpr {
     }
 }
 
-/// Rewrites the value indices of `ty` (array lengths) from callee parameters to caller
-/// arguments. An index that mentions a parameter without a stable argument is dropped, leaving
-/// that length unknown.
-fn instantiate_value_indices(ty: &TypeExpr, args: &BTreeMap<&str, Option<&Expr>>) -> TypeExpr {
-    fn index(expr: &Expr, args: &BTreeMap<&str, Option<&Expr>>) -> Option<Expr> {
+/// What each callee parameter stands for at one call site. `None` marks an argument that has no
+/// usable expression there.
+type ParamArgs = BTreeMap<String, Option<Expr>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypePosition {
+    /// The type is an obligation, so nothing in it may be dropped.
+    Expected,
+    /// The type is a fact, so any part that cannot be stated is dropped.
+    Result,
+}
+
+/// Stands for an argument the solver cannot express. `@` is not a token, so no program can
+/// declare a variable with this name.
+fn opaque_symbol(param: &str) -> String {
+    format!("{param}@")
+}
+
+/// Arguments for checking a call's parameter types, which happens in the caller's current state.
+fn call_site_args(names: &[String], args: &[Expr], facts: &SmtFactEnv) -> ParamArgs {
+    let linear = |arg: &Expr| lower_linear_expr(arg).is_some_and(|l| !facts.mentions_float(&l));
+    names
+        .iter()
+        .zip(args)
+        .map(|(name, arg)| (name.clone(), linear(arg).then(|| arg.clone())))
+        .collect()
+}
+
+/// Arguments for a call's result type. The type outlives the call, so only literals and immutable
+/// variables qualify.
+fn stable_args(names: &[String], args: &[Expr], env: &BTreeMap<String, Binding>) -> ParamArgs {
+    let stable = |arg: &Expr| match arg {
+        Expr::Int(..) => true,
+        Expr::Var(v, _) => env.get(v).is_some_and(|b| !b.mutable),
+        _ => false,
+    };
+    names
+        .iter()
+        .zip(args)
+        .map(|(name, arg)| (name.clone(), stable(arg).then(|| arg.clone())))
+        .collect()
+}
+
+/// Keeps what the types say about an argument that is only known by its opaque symbol.
+fn record_opaque_arg(
+    name: &str,
+    args: &ParamArgs,
+    types: [Option<&TypeExpr>; 2],
+    facts: &mut Cow<'_, SmtFactEnv>,
+) {
+    if !matches!(args.get(name), Some(None)) {
+        return;
+    }
+    for ty in types.into_iter().flatten() {
+        if is_int_family(ty) || is_float_ty(ty) {
+            record_type_smt_facts(&opaque_symbol(name), ty, facts.to_mut());
+        }
+    }
+}
+
+/// A function type has no parameter names, so its types must not mention them.
+fn hide_param_names(
+    names: &[String],
+    params: &[TypeExpr],
+    ret: &TypeExpr,
+) -> (Vec<TypeExpr>, TypeExpr) {
+    let hidden: ParamArgs = names.iter().map(|n| (n.clone(), None)).collect();
+    let params = params
+        .iter()
+        .map(|p| instantiate_type(p, &hidden, TypePosition::Expected))
+        .collect();
+    (params, instantiate_type(ret, &hidden, TypePosition::Result))
+}
+
+/// Restates `ty` in the caller's scope: array lengths and refinement predicates that name a callee
+/// parameter use the argument instead. Substitution is simultaneous and avoids capture.
+fn instantiate_type(ty: &TypeExpr, args: &ParamArgs, pos: TypePosition) -> TypeExpr {
+    fn instantiate_expr(expr: &Expr, args: &ParamArgs, pos: TypePosition) -> Option<Expr> {
         match expr {
-            Expr::Int(..) => Some(expr.clone()),
-            Expr::Var(name, _) => args.get(name.as_str()).copied().flatten().cloned(),
+            Expr::Int(..) | Expr::Bool(..) => Some(expr.clone()),
+            Expr::Var(name, span) => match args.get(name) {
+                Some(Some(arg)) => Some(arg.clone()),
+                Some(None) if pos == TypePosition::Expected => {
+                    Some(Expr::Var(opaque_symbol(name), *span))
+                }
+                Some(None) => None,
+                None => Some(expr.clone()),
+            },
+            Expr::Unary { op, operand, span } => Some(Expr::Unary {
+                op: *op,
+                operand: Box::new(instantiate_expr(operand, args, pos)?),
+                span: *span,
+            }),
             Expr::Binary { op, lhs, rhs, span } => Some(Expr::Binary {
                 op: *op,
-                lhs: Box::new(index(lhs, args)?),
-                rhs: Box::new(index(rhs, args)?),
+                lhs: Box::new(instantiate_expr(lhs, args, pos)?),
+                rhs: Box::new(instantiate_expr(rhs, args, pos)?),
                 span: *span,
             }),
             _ => None,
         }
     }
+    fn resolves(expr: &Expr, args: &ParamArgs) -> bool {
+        expr_free_var_names(expr).iter().all(|name| args.contains_key(name))
+    }
+    let recur = |t: &TypeExpr| instantiate_type(t, args, pos);
     let kind = match &ty.kind {
         TypeKind::Named {
             name,
@@ -10248,19 +10377,56 @@ fn instantiate_value_indices(ty: &TypeExpr, args: &BTreeMap<&str, Option<&Expr>>
             value_indices,
         } => TypeKind::Named {
             name: name.clone(),
-            type_args: type_args
-                .iter()
-                .map(|t| instantiate_value_indices(t, args))
-                .collect(),
+            type_args: type_args.iter().map(recur).collect(),
+            // Forgetting a length is always safe. A result must forget one it cannot resolve: an
+            // unbound `n` means "some length", not the caller's `n`.
             value_indices: value_indices
                 .iter()
-                .map(|e| index(e, args))
+                .filter(|e| pos == TypePosition::Expected || resolves(e, args))
+                .map(|e| instantiate_expr(e, args, pos))
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_default(),
         },
-        TypeKind::Tuple(elems) => {
-            TypeKind::Tuple(elems.iter().map(|t| instantiate_value_indices(t, args)).collect())
+        TypeKind::Refined { var, base, pred } => {
+            let base = recur(base);
+            // Rename the binder if an argument mentions a caller variable of the same name.
+            let captures = |arg: &Expr| expr_free_var_names(arg).contains(var);
+            let binder = if args.values().flatten().any(captures) {
+                opaque_symbol(var)
+            } else {
+                var.clone()
+            };
+            let mut inner = args.clone();
+            inner.insert(var.clone(), Some(Expr::Var(binder.clone(), pred.span())));
+            let pred = match instantiate_expr(pred, &inner, pos) {
+                Some(pred) => pred,
+                None if pos == TypePosition::Result => return base,
+                // Outside the linear fragment: the solver rejects the whole predicate.
+                None => (**pred).clone(),
+            };
+            TypeKind::Refined {
+                var: binder,
+                base: Box::new(base),
+                pred: Box::new(pred),
+            }
         }
+        TypeKind::Tuple(elems) => TypeKind::Tuple(elems.iter().map(recur).collect()),
+        TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(recur(inner))),
+        // A function type's parameters are obligations on whoever calls it, in either position.
+        TypeKind::Fn {
+            closure_mode,
+            params,
+            ret,
+            effects,
+        } => TypeKind::Fn {
+            closure_mode: *closure_mode,
+            params: params
+                .iter()
+                .map(|p| instantiate_type(p, args, TypePosition::Expected))
+                .collect(),
+            ret: Box::new(instantiate_type(ret, args, TypePosition::Result)),
+            effects: effects.clone(),
+        },
         other => other.clone(),
     };
     TypeExpr { kind, ..ty.clone() }
@@ -10401,150 +10567,6 @@ fn expr_free_var_names(expr: &Expr) -> BTreeSet<String> {
     let mut vars = Vec::new();
     collect_expr_free_vars_with_spans(expr, &mut BTreeSet::new(), &mut vars);
     vars.into_iter().map(|(n, _)| n).collect()
-}
-
-fn subst_expr_map(expr: &Expr, map: &BTreeMap<&str, &Expr>) -> Expr {
-    if map.is_empty() {
-        return expr.clone();
-    }
-    match expr {
-        Expr::Var(name, _) => map.get(name.as_str()).map_or_else(|| expr.clone(), |e| (*e).clone()),
-        Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
-            op: *op,
-            lhs: Box::new(subst_expr_map(lhs, map)),
-            rhs: Box::new(subst_expr_map(rhs, map)),
-            span: *span,
-        },
-        Expr::Unary { op, operand, span } => Expr::Unary {
-            op: *op,
-            operand: Box::new(subst_expr_map(operand, map)),
-            span: *span,
-        },
-        Expr::Call { callee, args, span } => Expr::Call {
-            callee: callee.clone(),
-            args: args.iter().map(|a| subst_expr_map(a, map)).collect(),
-            span: *span,
-        },
-        Expr::MethodCall {
-            receiver,
-            method,
-            args,
-            span,
-        } => Expr::MethodCall {
-            receiver: Box::new(subst_expr_map(receiver, map)),
-            method: method.clone(),
-            args: args.iter().map(|a| subst_expr_map(a, map)).collect(),
-            span: *span,
-        },
-        Expr::Field { base, field, span } => Expr::Field {
-            base: Box::new(subst_expr_map(base, map)),
-            field: field.clone(),
-            span: *span,
-        },
-        Expr::Index { base, index, span } => Expr::Index {
-            base: Box::new(subst_expr_map(base, map)),
-            index: Box::new(subst_expr_map(index, map)),
-            span: *span,
-        },
-        Expr::Forall {
-            var,
-            ty,
-            body,
-            span,
-        } => {
-            let mut inner = map.clone();
-            inner.remove(var.as_str());
-            Expr::Forall {
-                var: var.clone(),
-                ty: ty.clone(),
-                body: Box::new(subst_expr_map(body, &inner)),
-                span: *span,
-            }
-        }
-        Expr::Exists {
-            var,
-            ty,
-            body,
-            span,
-        } => {
-            let mut inner = map.clone();
-            inner.remove(var.as_str());
-            Expr::Exists {
-                var: var.clone(),
-                ty: ty.clone(),
-                body: Box::new(subst_expr_map(body, &inner)),
-                span: *span,
-            }
-        }
-        _ => expr.clone(),
-    }
-}
-
-fn subst_refinement_args(ty: &TypeExpr, param_map: &BTreeMap<&str, &Expr>) -> TypeExpr {
-    if param_map.is_empty() {
-        return ty.clone();
-    }
-    let kind = match &ty.kind {
-        TypeKind::Refined { var, base, pred } => {
-            let new_base = Box::new(subst_refinement_args(base, param_map));
-            let mut inner = param_map.clone();
-            inner.remove(var.as_str());
-            // Alpha-rename the refinement binder if any substituted argument mentions it free.
-            let captured = inner
-                .values()
-                .any(|arg_expr| expr_free_var_names(arg_expr).contains(var));
-            let (new_var, base_pred) = if captured {
-                let fresh = format!("__qme_bind_{var}");
-                let renamed = subst_expr_var(pred, var, &fresh);
-                (fresh, renamed)
-            } else {
-                (var.clone(), (**pred).clone())
-            };
-            TypeKind::Refined {
-                var: new_var,
-                base: new_base,
-                pred: Box::new(subst_expr_map(&base_pred, &inner)),
-            }
-        }
-        TypeKind::Tuple(elems) => TypeKind::Tuple(
-            elems
-                .iter()
-                .map(|e| subst_refinement_args(e, param_map))
-                .collect(),
-        ),
-        TypeKind::Named {
-            name,
-            type_args,
-            value_indices,
-        } => TypeKind::Named {
-            name: name.clone(),
-            type_args: type_args
-                .iter()
-                .map(|t| subst_refinement_args(t, param_map))
-                .collect(),
-            value_indices: value_indices
-                .iter()
-                .map(|idx| subst_expr_map(idx, param_map))
-                .collect(),
-        },
-        TypeKind::Fn {
-            closure_mode,
-            params,
-            ret,
-            effects,
-        } => TypeKind::Fn {
-            closure_mode: *closure_mode,
-            params: params
-                .iter()
-                .map(|p| subst_refinement_args(p, param_map))
-                .collect(),
-            ret: Box::new(subst_refinement_args(ret, param_map)),
-            effects: effects.clone(),
-        },
-        TypeKind::Lazy(inner) => TypeKind::Lazy(Box::new(subst_refinement_args(inner, param_map))),
-        _ => ty.kind.clone(),
-    };
-    TypeExpr { kind, ..ty.clone() }
 }
 
 fn expr_mentions_float(expr: &Expr, smt_facts: &SmtFactEnv) -> bool {

@@ -937,9 +937,10 @@ fn collect_deps_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | Expr::Bool(_, _)
         | Expr::Str(_, _) => {}
         Expr::Var(name, _) => {
-            if let Some((prefix, _)) = name.split_once("::") {
-                out.insert(prefix.to_string());
-            }
+            // `E::V` depends on the enum `E`; a plain name may be a function used as a value.
+            // Names of locals resolve to nothing and are filtered out by the engine.
+            let def = name.split_once("::").map_or(name.as_str(), |(head, _)| head);
+            out.insert(def.to_string());
         }
         Expr::Binary { lhs, rhs, .. } | Expr::DefEq { lhs, rhs, .. } => {
             collect_deps_expr(lhs, out);
