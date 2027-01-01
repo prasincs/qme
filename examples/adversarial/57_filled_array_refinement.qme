@@ -1,0 +1,11 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 57 (issue #28): every element of `b` is 1.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let b: Array<{ v: Int | v >= 100 }, 2> = Array::fill(2, 1);
+  return need(b[0]);
+}

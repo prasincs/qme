@@ -226,7 +226,7 @@ fn is_sorted_checked(arr: local Array<Int, n>) -> Bool {
 
 // Zero-arg runnable demo exercising recursion, median-of-three `region` borrow, Hoare partition,
 // insertion-sort fallback, and post-sort verification.
-fn demo_pdqsort_inplace() -> (Bool, unique Array<Int, 16>) {
+fn demo_pdqsort_inplace() -> (Bool, unique Array<Int>) {
   let mut a: unique Array<Int, 16> = Array::fill(16, 0);
   a = a.set_inplace(0, 42);
   a = a.set_inplace(1, -7);
@@ -245,7 +245,7 @@ fn demo_pdqsort_inplace() -> (Bool, unique Array<Int, 16>) {
   a = a.set_inplace(14, 7);
   a = a.set_inplace(15, 1);
 
-  let sorted: unique Array<Int, 16> = quicksort_range(a, 0, 15);
+  let sorted: unique Array<Int> = quicksort_range(a, 0, 15);
   let ok: Bool = is_sorted_checked(sorted);
   return (ok, sorted);
 }

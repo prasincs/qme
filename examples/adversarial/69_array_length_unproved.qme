@@ -1,0 +1,15 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 69 (issue #28): `n` is 2, so index 3 is out of bounds.
+
+fn last(a: local Array<Int, 4>) -> Int {
+  return a[3];
+}
+
+fn f(n: Nat, a: local Array<Int, n>) -> Int {
+  return last(a);
+}
+
+fn main() -> Int {
+  let b: Array<Int, 2> = [1, 2];
+  return f(2, b);
+}

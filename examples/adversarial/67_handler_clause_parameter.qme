@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 67 (issue #28): the operation passes any `Int`, here 1.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+effect Ask : LinearOneShot { op ask(x: Int) -> Int }
+
+fn main() -> Int {
+  return provide a : Cap<Ask> with {
+    op ask(x: { v: Int | v >= 100 }) -> Int { return resume(need(x)); }
+  } in { perform a.ask(1) };
+}

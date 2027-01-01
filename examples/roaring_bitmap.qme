@@ -25,7 +25,7 @@
 
 enum Container {
   ArrayC(len: Int, vals: unique Array<Int, n>),
-  BitmapC(card: Int, words: unique Array<Int, 4>),
+  BitmapC(card: Int, words: unique Array<Int>),
   RunC(n_runs: Int, intervals: unique Array<Int, m>),
 }
 

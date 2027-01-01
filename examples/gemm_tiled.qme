@@ -141,17 +141,17 @@ fn demo_gemm_layout_polymorphic() -> (Bool, Bool) {
   }
 
   // Schedule 1: Row-major scalar (1x1x1)
-  let c_rm: unique Array<Int, 16> = gemm_poly(a_rm, b_rm, 4, 4, 4, 0, 0, 0, 1, 1, 1);
+  let c_rm: unique Array<Int> = gemm_poly(a_rm, b_rm, 4, 4, 4, 0, 0, 0, 1, 1, 1);
 
   // Schedule 2: Column-major inputs + 2x2x2 cache-tiled
-  let a_cm: unique Array<Int, 16> = pack_matrix(a_rm, 4, 4, 1);
-  let b_cm: unique Array<Int, 16> = pack_matrix(b_rm, 4, 4, 1);
-  let c_cm: unique Array<Int, 16> = gemm_poly(a_cm, b_cm, 4, 4, 4, 1, 1, 1, 2, 2, 2);
+  let a_cm: unique Array<Int> = pack_matrix(a_rm, 4, 4, 1);
+  let b_cm: unique Array<Int> = pack_matrix(b_rm, 4, 4, 1);
+  let c_cm: unique Array<Int> = gemm_poly(a_cm, b_cm, 4, 4, 4, 1, 1, 1, 2, 2, 2);
 
   // Schedule 3: 2x2 Z-blocked micro-tile layout (BLIS/AMX style) + 2x2x4 blocking
-  let a_blk: unique Array<Int, 16> = pack_matrix(a_rm, 4, 4, 2);
-  let b_blk: unique Array<Int, 16> = pack_matrix(b_rm, 4, 4, 2);
-  let c_blk: unique Array<Int, 16> = gemm_poly(a_blk, b_blk, 4, 4, 4, 2, 2, 2, 2, 2, 4);
+  let a_blk: unique Array<Int> = pack_matrix(a_rm, 4, 4, 2);
+  let b_blk: unique Array<Int> = pack_matrix(b_rm, 4, 4, 2);
+  let c_blk: unique Array<Int> = gemm_poly(a_blk, b_blk, 4, 4, 4, 2, 2, 2, 2, 2, 4);
 
   let mut eq_cm: Bool = true;
   let mut eq_blk: Bool = true;

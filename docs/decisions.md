@@ -680,3 +680,37 @@ Status legend:
   - One pass, one solver operation and the `&&`/`||` case in `checker.rs`; no syntax, evaluation or codegen change.
 
 ---
+
+## ADR-042: One Dependent Subtyping Judgment
+- **Decision ID & Status:** `ADR-042` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The spec had submoding but no subtyping, and the checker compared types with refinements erased and with effects, modes, grades and secrecy inside function types ignored. `Array<Int>` passed as `Array<{v >= 100}>`, `fn(Int) -> Int ! IO` as `fn(Int) -> Int`, and `Nat` as `U8` (issue #28, cause 3). Spec §5.4 now defines `A <: B`, and `lang/subtype.rs` implements it.
+  - The module is pure. It returns a mismatch or the queries left to prove, so it cannot read "unknown" as "yes". Equal types need no query.
+  - Every use of a value goes through it (`T-Sub`), as do branches and array elements (`T-Join`) and handler clauses (`T-Clause`). The old comparison remains for inference and operators.
+  - A function name used as a value used to have no type, so nothing about it was checked. It now has its declared type. A closure that performs `IO` says so in its type, and calling a function variable with `IO` needs `! IO`.
+  - Components carry their mode, so a shared array cannot become `unique` by passing through a tuple, array or `Box`. A type argument keeps its mode too, except that a generic function borrows arguments of type `T`.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | A length that names nothing in scope (`Array<T, cap>`) means "some length" | 210 uses in `examples/` keep working | It claims nothing, so a misspelled length is not reported. Indexing is still bounds-checked at run time |
+    | An array of unknown length is rejected where a length is expected | No false static length | 10 examples had such annotations. Most now say `Array<Int>`; one, `BitmapC`'s 4 words, was false |
+    | Proofs live in `proofs/CoreQME/Subtyping.lean`, outside the frozen challenge | Nothing frozen is re-frozen | The comparator does not pin the theorem statements yet |
+    | Unknown, timeout and non-linear queries reject | Sound | Some true programs need a simpler refinement |
+    | `I64` and `Int` are interchangeable | Matches the default 64-bit `Int` | With `--int-width i128`, `I64` is not range-checked |
+    | A clause's result annotation must equal the operation's | `resume` and `perform` agree | A tighter annotation is rejected |
+    | Inferred type arguments keep no refinement, as before | Simple inference | `apply(f, x)` with a refined parameter needs a non-generic wrapper |
+    | A comptime call in a length equals only the same call | Checking stays before folding | Write the number, or the same call on both sides |
+    | Differing refinements are dropped when a join has no expected type | No disjunctive types | Annotate the binding to keep one |
+  - Alternative considered: fix each hole in the old comparison. It had 20 call sites and no statement of what it should accept.
+  - Tests: `lang/subtype.rs` compares the judgment with inclusion of value sets; `crates/qme-core/tests/subtyping.rs`; `examples/adversarial/55`–`71`.
+- **Assumptions / Backtrack Triggers:**
+  1. Arrays are covariant because passing a `unique` array consumes it. Trigger to revisit: a mutable borrow that returns the array, which would need invariance.
+  2. Lengths should become real implicit parameters. Trigger: a program that needs `f(xs: Array<T, n>) -> Array<T, n>` to keep `n`.
+  3. Not addressed: arithmetic on fixed-width integers keeps the operand type without a range proof (`U8` `255 + 1` is a `U8` holding 256). Upper bounds of these types are therefore never used as facts about a value.
+  4. `async_channel_l3.qme` reports 44 SMT discharges, not 50. The other 6 proved indices against a length of `ch.buf` that nothing established. Dependent field types (`ADR-040`) would prove them.
+  5. Not addressed: `Lazy<T>` has no effect row, so forcing a thunk someone else built can perform `IO` its type does not mention.
+  6. Not addressed: S-Secret is enforced for components, not for a whole value. Passing a `secret Int` to an `Int` parameter is accepted, and the callee may branch on it; only the caller's copy stays tainted. Until this is fixed, annotate the parameters of constant-time helpers `secret`.
+- **Backtrack / Migration Path:**
+  - One module, its callers in `checker.rs`, and one additive spec section. No syntax, evaluation or codegen change; emitted Rust for every example is byte-identical.
+
+---

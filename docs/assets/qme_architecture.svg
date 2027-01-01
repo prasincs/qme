@@ -151,7 +151,7 @@
   <text x="252" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#a7f3d0">Gate 2: 71 Lean 4 thms · con-ron · pinned doppio</text>
 
   <circle cx="574" cy="386" r="4.5" fill="#34d399"/>
-  <text x="586" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#a7f3d0">Gate 3: 29.38× LIVE Zoom · 50 SMT</text>
+  <text x="586" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#a7f3d0">Gate 3: 29.38× LIVE Zoom · 44 SMT</text>
 
   <circle cx="826" cy="386" r="4.5" fill="#fb7185"/>
   <text x="838" y="390" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="11.5" fill="#fecdd3">TCB: explicit (kernel · codegen · wasm_alloc)</text>

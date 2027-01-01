@@ -1,0 +1,15 @@
+// expect-error: E-Type-Mismatch
+// Adversarial 63 (issue #28): `app` is pure by its signature but would print.
+
+fn show(x: Int) -> Int ! IO {
+  print_int(x);
+  return x;
+}
+
+fn app(f: fn(Int) -> Int) -> Int {
+  return f(1);
+}
+
+fn main() -> Int {
+  return app(show);
+}

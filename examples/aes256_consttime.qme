@@ -547,7 +547,7 @@ fn demo_aes256_nist_fips197() -> (Bool, Bool) {
 
   let rk: unique Array<Int, 240> = aes256_expand_key(key);
   let ct_spec: unique Array<Int, 16> = aes256_encrypt_block_spec(rk, pt);
-  let ct_bs: unique Array<Int, 16> = aes256_encrypt_bitsliced_ct(key, pt, 1);
+  let ct_bs: unique Array<Int> = aes256_encrypt_bitsliced_ct(key, pt, 1);
 
   // Check NIST expected first/last bytes (8e a2 ... 60 89) and exact spec == bitsliced equality
   let nist_ok: Bool = ct_bs[0] == 0x8E && ct_bs[1] == 0xA2

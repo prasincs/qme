@@ -1,0 +1,15 @@
+// expect-error: E-Type-Mismatch
+// Adversarial 64 (issue #28): `app` calls `steal` twice with one array, which `steal` expects to own.
+
+fn steal(a: unique Array<Int, 2>) -> Int {
+  return a[0];
+}
+
+fn app(f: fn(Array<Int, 2>) -> Int, a: Array<Int, 2>) -> Int {
+  return f(a) + f(a);
+}
+
+fn main() -> Int {
+  let a: Array<Int, 2> = [1, 2];
+  return app(steal, a);
+}

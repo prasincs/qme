@@ -13,6 +13,7 @@ pub mod eval;
 mod exhaustive;
 pub mod lexer;
 pub mod parser;
+mod subtype;
 mod values;
 
 pub use ast::{

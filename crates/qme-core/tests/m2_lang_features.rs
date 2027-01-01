@@ -454,7 +454,8 @@ fn comptime_folding_evaluates_pure_ts_calls_and_rejects_impure_or_unbounded() {
 
         fn compute_runtime(x: Int) -> Int {
           comptime let limbs: Int = limb_count(255, 51);
-          let weights: Array<Int, limb_count(255, 51)> = make_weights(limbs);
+          let weights: Array<Int, 3> = make_weights(limbs);
+          let spare: Array<Int, limb_count(255, 51)> = Array::fill(limb_count(255, 51), 0);
           return weights[0] + weights[1] + weights[2] + x;
         }
 

@@ -1,0 +1,15 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 68 (issue #28): the second arm is 1, whatever the first one promises.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn big() -> { v: Int | v >= 100 } {
+  return 100;
+}
+
+fn main() -> Int {
+  let t = match 2 { 1 => big(), _ => 1 };
+  return need(t);
+}

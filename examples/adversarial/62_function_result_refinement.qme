@@ -1,0 +1,18 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 62 (issue #28): `id` does not promise a large result.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn id(x: Int) -> Int {
+  return x;
+}
+
+fn app(f: fn(Int) -> { v: Int | v >= 100 }) -> Int {
+  return need(f(1));
+}
+
+fn main() -> Int {
+  return app(id);
+}

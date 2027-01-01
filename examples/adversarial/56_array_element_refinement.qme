@@ -1,0 +1,12 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 56 (issue #28): the elements are only known to be `Int`s.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let a: Array<Int, 2> = [1, 2];
+  let b: Array<{ v: Int | v >= 100 }, 2> = a;
+  return need(b[0]);
+}
