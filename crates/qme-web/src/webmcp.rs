@@ -402,10 +402,35 @@ mod browser {
     }
 
     fn has_navigator_model_context(win: &web_sys::Window) -> bool {
-        let nav = win.navigator();
-        Reflect::get(&nav, &"modelContext".into())
+        Reflect::get(&win.navigator(), &"modelContext".into())
             .map(|v| !v.is_undefined() && !v.is_null())
             .unwrap_or(false)
+    }
+
+    fn has_document_model_context(win: &web_sys::Window) -> bool {
+        win.document()
+            .and_then(|doc| Reflect::get(&doc, &"modelContext".into()).ok())
+            .map(|v| !v.is_undefined() && !v.is_null())
+            .unwrap_or(false)
+    }
+
+    /// Resolves the browser's native WebMCP host object, preferring `navigator.modelContext`
+    /// and falling back to `document.modelContext` (used by Chrome 159 `--enable-features=WebMCP`).
+    fn get_model_context(win: &web_sys::Window) -> Option<(JsValue, &'static str)> {
+        if let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
+            && !mc.is_undefined()
+            && !mc.is_null()
+        {
+            return Some((mc, "navigator.modelContext"));
+        }
+        if let Some(doc) = win.document()
+            && let Ok(mc) = Reflect::get(&doc, &"modelContext".into())
+            && !mc.is_undefined()
+            && !mc.is_null()
+        {
+            return Some((mc, "document.modelContext"));
+        }
+        None
     }
 
     /// Ensure `window.__qmeWebMcp` is installed once on startup.
@@ -460,17 +485,35 @@ mod browser {
         let _ = Reflect::set(&obj, &"callTool".into(), call_fn.as_ref());
         call_fn.forget();
 
-        let has_mc = has_navigator_model_context(&win);
+        let has_nav_mc = has_navigator_model_context(&win);
+        let has_doc_mc = has_document_model_context(&win);
+        let mc_source = get_model_context(&win).map(|(_, src)| src);
         let _ = Reflect::set(
             &obj,
             &"navigatorModelContext".into(),
-            &JsValue::from_bool(has_mc),
+            &JsValue::from_bool(has_nav_mc),
+        );
+        let _ = Reflect::set(
+            &obj,
+            &"documentModelContext".into(),
+            &JsValue::from_bool(has_doc_mc),
+        );
+        let _ = Reflect::set(
+            &obj,
+            &"modelContextSource".into(),
+            &mc_source.map_or(JsValue::NULL, JsValue::from_str),
         );
 
         let diag_fn = Closure::<dyn Fn() -> JsValue>::new(|| {
-            let has_mc_now = web_sys::window()
-                .map(|w| has_navigator_model_context(&w))
-                .unwrap_or(false);
+            let (has_nav_now, has_doc_now, mc_src_now) = web_sys::window()
+                .map(|w| {
+                    (
+                        has_navigator_model_context(&w),
+                        has_document_model_context(&w),
+                        get_model_context(&w).map(|(_, src)| src),
+                    )
+                })
+                .unwrap_or((false, false, None));
             let tools: Vec<Value> = REGISTRY.with(|reg| {
                 reg.borrow()
                     .values()
@@ -486,7 +529,9 @@ mod browser {
             let registered = tools.iter().filter(|t| t["nativeState"] == "registered").count();
             let failed = tools.iter().filter(|t| t["nativeState"] == "failed").count();
             let payload = json!({
-                "navigatorModelContext": has_mc_now,
+                "navigatorModelContext": has_nav_now,
+                "documentModelContext": has_doc_now,
+                "modelContextSource": mc_src_now,
                 "totalTools": tools.len(),
                 "nativeRegisteredCount": registered,
                 "nativeFailedCount": failed,
@@ -511,9 +556,7 @@ mod browser {
         let owner = next_owner_id();
 
         if let Some(win) = web_sys::window()
-            && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-            && !mc.is_undefined()
-            && !mc.is_null()
+            && let Some((mc, _)) = get_model_context(&win)
             && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
             && let Ok(func) = unreg_fn.dyn_into::<Function>()
             && REGISTRY.with(|reg| reg.borrow().contains_key(name))
@@ -525,9 +568,7 @@ mod browser {
         let mut native_state = NativeRegistrationState::Unsupported;
         let mut pending_promise: Option<Promise> = None;
         if let Some(win) = web_sys::window()
-            && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-            && !mc.is_undefined()
-            && !mc.is_null()
+            && let Some((mc, mc_src)) = get_model_context(&win)
             && let Ok(reg_fn) = Reflect::get(&mc, &"registerTool".into())
         {
             match reg_fn.dyn_into::<Function>() {
@@ -567,9 +608,9 @@ mod browser {
                     }
                 }
                 Err(_) => {
-                    native_state = NativeRegistrationState::Failed(
-                        "navigator.modelContext.registerTool is not callable".to_string(),
-                    );
+                    native_state = NativeRegistrationState::Failed(format!(
+                        "{mc_src}.registerTool is not callable"
+                    ));
                 }
             }
         }
@@ -678,9 +719,7 @@ mod browser {
             return;
         }
         if let Some(win) = web_sys::window()
-            && let Ok(mc) = Reflect::get(&win.navigator(), &"modelContext".into())
-            && !mc.is_undefined()
-            && !mc.is_null()
+            && let Some((mc, _)) = get_model_context(&win)
             && let Ok(unreg_fn) = Reflect::get(&mc, &"unregisterTool".into())
             && let Ok(func) = unreg_fn.dyn_into::<Function>()
         {
