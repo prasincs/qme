@@ -69,11 +69,11 @@
       "description": "Full L0 ring-buffer + L1 owned seq + L2 colorless-async modal fibers with LIFO `defer` and 25 erased `obs` probes.",
       "erased_obs_stmts": 25,
       "folded_comptime_calls": 0,
-      "raw_bytes": 25955,
-      "gzip_bytes": 11100,
-      "code_section_bytes": 23120,
+      "raw_bytes": 25788,
+      "gzip_bytes": 11091,
+      "code_section_bytes": 22955,
       "rust_gzip_ref_bytes": null,
-      "sha256_hex": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a"
+      "sha256_hex": "fe60f59ef7daddc7b74c0857bbd4fc0c65e3ccf32518d78e5b01548f8489c321"
     },
     {
       "id": "effect_handler_bench",
@@ -118,15 +118,15 @@
     "with_obs_wasm": "async_channel_l3.wasm",
     "without_obs_wasm": "async_channel_l3_no_obs.wasm",
     "erased_obs_stmts": 25,
-    "with_obs_raw_bytes": 25955,
-    "without_obs_raw_bytes": 25955,
-    "with_obs_gzip_bytes": 11100,
-    "without_obs_gzip_bytes": 11100,
+    "with_obs_raw_bytes": 25788,
+    "without_obs_raw_bytes": 25788,
+    "with_obs_gzip_bytes": 11091,
+    "without_obs_gzip_bytes": 11091,
     "raw_diff_bytes": 0,
     "gzip_diff_bytes": 0,
-    "with_obs_sha256": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a",
-    "without_obs_sha256": "f1f8f1a1fe57b15f2804efa09075512e6d59b61dc6375df4694b64be9935ee9a",
+    "with_obs_sha256": "fe60f59ef7daddc7b74c0857bbd4fc0c65e3ccf32518d78e5b01548f8489c321",
+    "without_obs_sha256": "fe60f59ef7daddc7b74c0857bbd4fc0c65e3ccf32518d78e5b01548f8489c321",
     "sha256_identical": true,
-    "wasm_bench_full_l0_l1_l2_bytes": 27962
+    "wasm_bench_full_l0_l1_l2_bytes": 27804
   }
 }

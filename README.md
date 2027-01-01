@@ -387,7 +387,7 @@ flowchart TB
     direction LR
     M1["29.38× Compression<br/>382 L0 / 13 L3 LOC (≥ 10×)<br/>4 distinct Lean 4 models · WET"]:::proved
     M2["51 Tier-1 SMT Discharges<br/>Farkas/LRAT proof kernel<br/>bounds · Nat · ring math"]:::smt
-    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>27,962 B == 27,962 B SHA-256"]:::obs
+    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>27,804 B == 27,804 B SHA-256"]:::obs
     M4["Badge Lattice: TI ≺ TS ≺ LIVE<br/>Meet κ₁ ⊓ κ₂ · 100% coverage<br/>TI warning never laundered"]:::warn
   end
 

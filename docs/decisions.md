@@ -622,8 +622,32 @@ Status legend:
   - Tests: `crates/qme-harness/tests/cranelift_structs_enums.rs` requires Cranelift to print what the evaluator computes at 64-bit and 128-bit widths with leak checking enabled, and runs `scan_and_bitonic`, `tree_layout_poly`, `graph_semiring`, `ntt_kyber`, `clbg_binary_trees_arena` and `ct_secret_audit`.
   - Alternative considered: lowering from the shared MIR added on `main`. The Cranelift backend does not consume the MIR yet; moving it is a separate change.
 - **Assumptions / Backtrack Triggers:**
-  1. Rejected with an explicit error, not lowered: recursive types (`fbip_rbtree.qme`; they need boxing and an ownership story for the arena allocator), arrays whose elements contain arrays (`roaring_bitmap.qme`; the scope-release bookkeeping tracks only top-level array pointers), generic functions (`generic_collections.qme`), and printing a struct or enum returned by the entry function.
+  1. Rejected with an explicit error, not lowered: printing a struct or enum returned by the entry function. Recursive types, arrays whose elements contain arrays, and generic functions were rejected here and are lowered since `ADR-039`.
   2. An enum costs the sum of its variants' fields, not the largest. Trigger to revisit: an enum with many large variants on a hot path.
   3. Found while testing, not fixed: the Rust backend emits an `Int`-typed literal for an enum field declared `U8` (`Cell::Tagged(3, 100)` fails in `rustc`).
 - **Backtrack / Migration Path:**
   - Additive: programs without structs or enums lower as before, apart from the corrected size of tuple array elements.
+
+---
+
+## ADR-039: Linearity Checker Soundness Fixes, Cranelift Recursive Types/Nested Arrays/Generics, and Rust Backend Literal Typing
+- **Decision ID & Status:** `ADR-039` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Four follow-ups to `ADR-035`–`ADR-038`.
+  1. **Checker refactor (no behaviour change).** `checker.rs` lost about 290 lines: named rules replace ad-hoc flag tests, a constructor replaces 13 copies of a 17-field literal, the three loop forms share one scope helper. The lifecycle flags were found to be independent dimensions and were not merged into one enum. Output on all 85 examples was byte-identical before and after.
+  2. **Linearity soundness fixes (`tests/linearity_soundness.rs`).** The refactor exposed programs accepted with no diagnostic, now rejected:
+     - *Conditional consume:* `if c { close(h); } close(h);`. Consumption is now three-valued per binding (no path, some paths, every path); paths that exit early are excluded from merges.
+     - *Shadowing:* an inner `let h` hid a leak or double close of an outer linear `h`; shadowed bindings stay tracked and are restored at scope exit.
+     - *Same-name pattern variables* were credited to the outer binding; merges match by binding id.
+     - *Reassignment* of a `once` variable dropped the old value or leaked the new one.
+     - *Scope boundaries:* `break`/`continue` inside a closure, `lazy`, `thunk`, handler clause, `defer` cleanup or `obs` block; a region borrow made inside a branch was forgotten at the merge.
+     - *False proofs through shadowing:* SMT facts were keyed by name, so `let x = 3; let x = x + 1; proof { assert x == 100; }` was discharged.
+     - One rule is looser: a loop body may consume an outer linear variable if it reassigns it before every exit and before the end of the body.
+  3. **Cranelift (`tests/cranelift_structs_enums.rs`).** Generic functions are instantiated per set of type arguments. A recursive value is a pointer to an immutable heap cell. Every heap block records where its elements hold pointers, and scope release keeps what is reachable from live values, which also makes arrays whose elements contain arrays work; the growable-array builtins were added. `fbip_rbtree`, `generic_collections` and `roaring_bitmap` (at 128-bit) match the evaluator with leak checking on. The CLI ignored `--int-width` with `--backend cranelift`; fixed.
+  4. **Rust backend (`tests/rust_backend_literals_and_borrows.rs`).** Integer literals take the fixed-width type expected by their context (enum and struct fields, arguments, assignments, returns, operands). Comparing a fixed-width value with an `Int` widens both sides instead of truncating the `Int`. Read-only enum parameters whose only escaping uses are scalar copies are passed by reference: `.clone()` calls in the emitted roaring example fell from 46 to 2. No speed-up was measured.
+- **Assumptions / Backtrack Triggers:**
+  1. **Cranelift arrays are copied before a write when shared.** The checker accepts some programs in which one array has two live references (item 3 below); the backend now marks such arrays and copies before writing so results match the evaluator. Trigger to remove: the checker rejects those programs.
+  2. Known unsound and still accepted by the checker: an abort reached through a function call is not treated like a direct `perform`; a `defer` cleanup body need not consume its binding and may consume another; an array shared in a loop iteration is mutated in the next; an unused pattern variable or `_` in a tuple `let` drops a `once` value; borrowing through a renamed binding does not freeze the original; a borrow can outlive its region; a `match` payload can be taken as `unique` while the scrutinee is matched again; `f(v, g(v))` with `g` consuming `v`.
+  3. Fixed-width integers: out-of-range literals (`let x: U8 = 300`) and `Nat` flowing into `U8` pass the checker, and the compiled result then differs from the evaluator; fixed-width aggregates cannot be written with literals.
+  4. Rejected although sound: `loop { if c { close(h); return (); } }` at the end of a function; `return` inside a closure with outer linear bindings live; a linear binding declared outside a local abortive `provide` still needs a `defer`.
+- **Backtrack / Migration Path:**
+  - The four items touch disjoint files (`checker.rs`; `codegen_cranelift.rs` and `main.rs`; `codegen_rust.rs`) and can be reverted independently.

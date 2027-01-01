@@ -457,7 +457,7 @@ pub extern "C" fn run(iters: i32) -> i32 {
                 with_obs_sha256: with_sha,
                 without_obs_sha256: no_obs_stats.sha256_hex,
                 sha256_identical: sha_eq,
-                wasm_bench_full_l0_l1_l2_bytes: 27_962,
+                wasm_bench_full_l0_l1_l2_bytes: 27_804,
             },
         };
 
