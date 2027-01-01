@@ -1,9 +1,10 @@
-//! Interactive Verified Semantic Zoom Explorer & Animated Mapping Visualizer (`/zoom`).
+//! Interactive Semantic Zoom Explorer & Animated Mapping Visualizer (`/zoom`).
 //!
 //! Visually demonstrates HOW a real 382-LOC concrete Perceus ring-buffer channel (`L0`)
-//! refines step-by-step into an owned sequence (`L1`), a colorless-async modal fiber session (`L2`),
+//! maps step-by-step into an owned sequence (`L1`), a colorless-async modal fiber session (`L2`),
 //! and a 13-LOC pure mathematical FIFO specification (`L3` — `29.38×` compression) over
-//! live-verified `examples/async_channel_l3.qme`.
+//! `examples/async_channel_l3.qme` (`CONTRACT-CHECKED` per `ADR-031`; refinement proofs live in
+//! the separate Lean 4 calculus model, not machine-linked to `.qme` source).
 
 #![forbid(unsafe_code)]
 
@@ -174,7 +175,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
             "Context-local `provide y : Cap<Yield>` (`LinearOneShot`)",
             "Ambient `! Cancel` (`AbortiveOneShot`)",
             "Linear `1 once unique Sender/Receiver` + LIFO `defer` cleanup",
-            "Badge: `LIVE` (fair scheduler progress, verified in Lean 4)",
+            "Badge: `LIVE` (declared fair progress; model formalized separately in Lean 4)",
         ],
         mappings: &[
             MappingStep {
@@ -215,7 +216,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
         loc_label: "13 code LOC",
         compression_label: "29.38× compression",
         bar_pct: 6,
-        plain_english: "Zoom all the way out: because `Yield` is lexically private (`context_local`) and `tx`/`rx` are statically discharged on every normal and abortive path (`via lexical_defer`), BOTH collapse cleanly away. Ambient `! Cancel` stays honest — leaving a 13-line mathematical FIFO spec (`29.38×` smaller than L0) with composite `LIVE` refinement proven in Lean 4 + `doppio`.",
+        plain_english: "Zoom all the way out: because `Yield` is lexically private (`context_local`) and `tx`/`rx` are statically discharged on every normal and abortive path (`via lexical_defer`), BOTH collapse cleanly away. Ambient `! Cancel` stays honest — leaving a 13-line mathematical FIFO spec (`29.38×` smaller than L0) with composite `CONTRACT-CHECKED [LIVE]` status (structure checked; refinement proof lives in the separate Lean 4 calculus model, not machine-linked to this `.qme` source).",
         collapsed_items: &[
             "382 LOC circular ring buffer & modulo wrap-around (`L0 -> L1`)",
             "`unique` Perceus in-place reuse (`ch: unique -> pure`)",
@@ -226,7 +227,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
             "13-line pure FIFO contract (`push_back`, `tail`, `close_rx -> old(buf)`)",
             "Capacity & fairness invariants (`0 <= buf.len() <= cap && fair_log_fulfilled`)",
             "Ambient `! Cancel` explicitly preserved (`preserve effect Cancel`)",
-            "Composite `AsyncChannelFullChain <=[LIVE]` (71 Lean 4 thms, 0 sorry)",
+            "Composite `AsyncChannelFullChain <=[LIVE]` (`CONTRACT-CHECKED`, ADR-031; 71 thms cover the calculus model)",
         ],
         mappings: &[
             MappingStep {
@@ -237,7 +238,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
             MappingStep {
                 lower_code: "defer tx => close_tx(tx) { defer rx => close_rx(rx) { ... } }",
                 bridge_rule: "Asymmetric Mode Collapse: `tx/rx: once unique -> pure via lexical_defer`",
-                upper_view: "Zero-leak resource guarantee proven once, hidden in spec",
+                upper_view: "Lexical discharge checked by checker; hidden in spec",
             },
             MappingStep {
                 lower_code: "c: Cap<Cancel> -> Bool ! Cancel (ambient capability)",
@@ -250,7 +251,7 @@ pub const ZOOM_LAYERS: [ZoomLayerSpec; 4] = [
         edge_name: "Edge `ChannelL2ToL3` + Composite `AsyncChannelFullChain <=[LIVE]`",
         gluing_invariant: "`cap > 0 && buf.len() <= cap && fair_log_fulfilled && (completed => capacity_bound)`",
         witness_term: "`ghost_log := lion_fair_channel_trace(completed, closed)`",
-        collapse_rules: "Asymmetric Mode Collapse + Context-Local Handler Exclusion: `once` collapses ONLY via verified `lexical_defer`; `Yield` collapses because `provide y` is context-local; ambient `Cancel` is preserved!",
+        collapse_rules: "Asymmetric Mode Collapse + Context-Local Handler Exclusion: `once` collapses ONLY via checked `lexical_defer`; `Yield` collapses because `provide y` is context-local; ambient `Cancel` is preserved!",
         start_marker: "// === LAYER L3 START ===",
         end_marker: "// === LAYER L3 END ===",
         contract_start_marker: "zoom ChannelL2ToL3",
@@ -419,7 +420,7 @@ fn render_channel_visual_stage(layer: u8) -> AnyView {
                     <div class="zoom-visual-box dimmed-box">
                         <div class="zoom-visual-caption">
                             <span class="badge badge-ts">"Collapsed Across L0 → L2"</span>
-                            <span>"382 LOC proven equivalent & hidden"</span>
+                            <span>"382 LOC collapsed & hidden (contract-checked)"</span>
                         </div>
                         <div class="collapsed-pills-stack">
                             <span class="collapsed-pill"><s>"L0: head/tail/% cap + 25 obs"</s></span>
@@ -432,7 +433,7 @@ fn render_channel_visual_stage(layer: u8) -> AnyView {
                     <div class="zoom-bridge-arrow">
                         <div class="zoom-bridge-pill">"Blaze ctx-local + lexical_defer"</div>
                         <div class="zoom-arrow-glyph">"━━ ≤[LIVE] ━━▶"</div>
-                        <div class="zoom-bridge-sub">"29.38× compression · 71 Lean 4 thms"</div>
+                        <div class="zoom-bridge-sub">"29.38× compression · CONTRACT-CHECKED"</div>
                     </div>
 
                     <div class="zoom-visual-box active-spec-box">
@@ -533,17 +534,17 @@ pub fn ZoomExplorerPage() -> impl IntoView {
             <section class="hero" style="padding: 1.55rem 1.75rem; margin-bottom: 1.15rem;">
                 <div class="row" style="justify-content: space-between; align-items: flex-start;">
                     <div>
-                        <span class="hero-eyebrow">"Verified Semantic Zoom · L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3"</span>
+                        <span class="hero-eyebrow">"Semantic Zoom (CONTRACT-CHECKED) · L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3"</span>
                         <h1 style="font-size: clamp(1.5rem, 2.7vw, 2.15rem); margin: 0.6rem 0 0.4rem;">
-                            "How 382 Lines of Ring-Buffer Code Refine Into a 13-Line Spec"
+                            "How 382 Lines of Ring-Buffer Code Map to a 13-Line Spec"
                         </h1>
                         <p class="hero-sub" style="margin: 0; font-size: 0.94rem;">
-                            <InlineCodeText text="Semantic Zoom is NOT a lossy summary — every step up the slider applies a machine-checked mathematical rule (Event-B gluing witness, Asymmetric Mode Collapse, or Blaze context-local handler exclusion) over live-verified `examples/async_channel_l3.qme`. Click Play Zoom Tour or drag the slider to watch the exact same bounded channel transform from raw memory (`L0`) to pure math (`L3`)." />
+                            <InlineCodeText text="Semantic Zoom is NOT a lossy summary — every step up the slider applies a checked structural rule (Event-B gluing witness, Asymmetric Mode Collapse, or Blaze context-local handler exclusion) over `examples/async_channel_l3.qme`. Per `ADR-031`, refinement proofs live in the separate Lean 4 calculus model and are not yet machine-linked to `.qme` source." />
                         </p>
                     </div>
                     <div class="row" style="flex-shrink: 0;">
                         <span class=if zoom_ok { "badge badge-pass" } else { "badge badge-fail" }>
-                            {if zoom_ok { "LIVE VERIFIED (0 errors)" } else { "CHECK FAILED" }}
+                            {if zoom_ok { "CONTRACT-CHECKED [LIVE] (0 errors)" } else { "CHECK FAILED" }}
                         </span>
                         <span class="badge badge-ts">
                             {format!("{} SMT ProofCerts", smt_count)}
@@ -706,7 +707,7 @@ pub fn ZoomExplorerPage() -> impl IntoView {
 
                         <div class="zoom-diff-grid">
                             <div class="card-subtle zoom-diff-col collapsed-col">
-                                <div class="zoom-field-label">"Abstracted Away & Proven Equivalent"</div>
+                                <div class="zoom-field-label">"Abstracted Away (Contract-Checked)"</div>
                                 <ul class="zoom-bullet-list">
                                     {spec.collapsed_items.iter().map(|item| view! {
                                         <li><InlineCodeText text=*item /></li>
@@ -732,7 +733,7 @@ pub fn ZoomExplorerPage() -> impl IntoView {
                                     <thead>
                                         <tr>
                                             <th>"Concrete Construct (Lower)"</th>
-                                            <th>"Verified Proof Bridge"</th>
+                                            <th>"Structural Contract Rule"</th>
                                             <th>"Resulting View at This Layer"</th>
                                         </tr>
                                     </thead>
@@ -785,7 +786,7 @@ pub fn ZoomExplorerPage() -> impl IntoView {
                         <section class="card" style="display: flex; flex-direction: column; gap: 0.75rem;">
                             <div class="row" style="justify-content: space-between;">
                                 <h2 style="margin: 0; font-size: 1.04rem;">"Checked Formal Contract"</h2>
-                                <span class="badge badge-pass">"WET + Lean 4 Verified"</span>
+                                <span class="badge badge-pass">"CONTRACT-CHECKED (ADR-031)"</span>
                             </div>
 
                             <div class="card-subtle">
