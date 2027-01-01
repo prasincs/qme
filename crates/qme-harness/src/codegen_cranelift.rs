@@ -13,8 +13,13 @@
 //! - **Memory & Arithmetic Safety**: inline unsigned single-branch array bounds checks
 //!   (`0 <= idx < len`) and integer div/rem-by-zero checks trap cleanly with exit 101
 //!   (zero SIGSEGV/SIGFPE/UB).
-//! - **Zero-Leak Scope Reclamation**: frame- and loop-scoped allocation marks reclaim all
-//!   non-escaping heap arrays on loop iteration exit and function return (`0 B` leaked).
+//! - **Zero-Leak Scope Reclamation**: frame- and loop-scoped allocation marks reclaim heap blocks
+//!   on loop iteration exit and function return (`0 B` leaked): those not reachable, through
+//!   any chain of arrays and cells, from a live variable, the result, or an older block.
+//! - **Value Semantics for Arrays**: a block that may have two live references carries a `shared`
+//!   bit and is copied before the next write to it (see `Liveness` and `FnLowerer::mark`).
+//! - **Recursive Types & Generics**: a recursive `struct`/`enum` value is a pointer to an immutable
+//!   heap cell; generic functions are instantiated per distinct set of type arguments.
 //! - **Native Hardware Lowering**: IEEE-754 `f64` (`sqrt_f64` -> `sqrtsd`, `abs_f64` -> `fabs`),
 //!   multi-value register / `sret` tuple returns, unsigned `U8`/`U32`/`U64`/`Usize` ops,
 //!   value-producing tail `if`/`else`, abort-only `defer`, and `break`/`continue`.
@@ -29,19 +34,20 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 pub use qme_core::codegen_rust::IntWidth;
 use qme_core::lang::ast::{
-    BinOp, Block, EnumDecl, Expr, FnDecl, Item, MatchArm, Pattern, Program, Stmt, StructDecl,
-    TypeExpr, TypeKind, UnOp,
+    BinOp, Block, EnumDecl, Expr, FnDecl, Item, MatchArm, Param, Pattern, Program, Span, Stmt,
+    StructDecl, TypeExpr, TypeKind, UnOp,
 };
 use qme_core::lang::checker::{check_program, no_overflow_key};
 use qme_core::lang::comptime::fold_comptime_program;
 use qme_core::lang::eval::erase_fn_grade0;
 use qme_core::lang::parser::parse_program;
+use qme_core::modes::Uniqueness;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,87 +68,220 @@ const RUNTIME_SHIM_C: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 
+/* Every heap block: an array, or the one-element cell behind a value of a recursive type.
+ * `desc` is NULL for pointer-free elements, else { n, byte offsets of the n block pointers in an
+ * element }. `shared` means more than one live reference may exist: copy before writing.
+ * `pos` is the block's index in `g_allocs`; -1 marks a static cell, which is never freed. */
 typedef struct {
     int64_t len;
-    int64_t elem_size;
-} QmeArrayHeader;
+    int32_t elem_size;
+    int32_t shared;
+    const int32_t* desc;
+    int64_t pos;
+} QmeBlock;
 
-static QmeArrayHeader** g_allocs = NULL;
-static size_t g_alloc_count = 0;
+/* `newest` bounds the position of any block stored into this one after it was built (-1: none).
+ * `end_bytes` is the running total of block sizes up to and including this one. */
+typedef struct {
+    QmeBlock* hdr;
+    int64_t size;
+    int64_t end_bytes;
+    int64_t newest;
+    int64_t link;
+} QmeEntry;
+
+typedef struct {
+    int64_t mark;
+    int64_t allocated;
+} QmeSweep;
+
+static QmeEntry* g_allocs = NULL;
+static int64_t g_alloc_count = 0;
 static size_t g_alloc_cap = 0;
+static QmeBlock** g_dirty = NULL;
+static size_t g_dirty_count = 0;
+static size_t g_dirty_cap = 0;
+static int64_t g_dirty_max = -1;
+static int64_t g_dirty_bytes = 0;
+static QmeSweep* g_sweeps = NULL;
+static size_t g_sweep_count = 0;
+static size_t g_sweep_cap = 0;
+static int64_t g_total_bytes = 0;
 static int64_t g_live_allocs = 0;
 static int64_t g_live_bytes = 0;
 static int64_t g_peak_live_bytes = 0;
 
-static void qme_rt_track_push(QmeArrayHeader* hdr) {
-    if (g_alloc_count == g_alloc_cap) {
-        size_t next_cap = g_alloc_cap == 0 ? 64 : g_alloc_cap * 2;
-        QmeArrayHeader** next = (QmeArrayHeader**)realloc(g_allocs, next_cap * sizeof(QmeArrayHeader*));
-        if (!next) abort();
-        g_allocs = next;
-        g_alloc_cap = next_cap;
-    }
-    g_allocs[g_alloc_count++] = hdr;
+static void* qme_rt_grow(void* buf, size_t count, size_t* cap, size_t item) {
+    if (count < *cap) return buf;
+    *cap = *cap == 0 ? 64 : *cap * 2;
+    void* next = realloc(buf, *cap * item);
+    if (!next) abort();
+    return next;
+}
+
+static void qme_rt_track_push(QmeBlock* hdr, int64_t size) {
+    g_allocs = (QmeEntry*)qme_rt_grow(g_allocs, (size_t)g_alloc_count, &g_alloc_cap, sizeof(QmeEntry));
+    hdr->pos = g_alloc_count;
+    hdr->shared = 0;
     g_live_allocs += 1;
-    g_live_bytes += (int64_t)sizeof(QmeArrayHeader) + hdr->len * hdr->elem_size;
+    g_live_bytes += size;
+    g_total_bytes += size;
+    g_allocs[g_alloc_count++] = (QmeEntry){ hdr, size, g_live_bytes, -1, -2 };
     if (g_live_bytes > g_peak_live_bytes) {
         g_peak_live_bytes = g_live_bytes;
     }
 }
 
-void qme_rt_array_free(void* ptr) {
-    if (!ptr) return;
-    QmeArrayHeader* hdr = (QmeArrayHeader*)ptr;
+static void qme_rt_free_entry(const QmeEntry* e) {
     g_live_allocs -= 1;
-    g_live_bytes -= (int64_t)sizeof(QmeArrayHeader) + hdr->len * hdr->elem_size;
-    free(hdr);
+    g_live_bytes -= e->size;
+    free(e->hdr);
 }
 
 int64_t qme_rt_scope_mark(void) {
-    return (int64_t)g_alloc_count;
+    return g_alloc_count;
+}
+
+/* Records that `ptr` had block pointers stored into it after it was built. */
+void qme_rt_note_store(void* ptr) {
+    QmeBlock* hdr = (QmeBlock*)ptr;
+    QmeEntry* e = &g_allocs[hdr->pos];
+    if (e->newest < 0) {
+        g_dirty = (QmeBlock**)qme_rt_grow(g_dirty, g_dirty_count, &g_dirty_cap, sizeof(QmeBlock*));
+        g_dirty[g_dirty_count++] = hdr;
+        g_dirty_bytes += e->size;
+    }
+    e->newest = g_alloc_count - 1;
+    g_dirty_max = g_alloc_count - 1;
+}
+
+/* Marks the block `p` live and queues it, if it belongs to the region being swept. */
+static void qme_rt_reach(QmeBlock* p, int64_t mark, int64_t* queue) {
+    if (p && p->pos >= mark && g_allocs[p->pos].link == -2) {
+        g_allocs[p->pos].link = *queue;
+        *queue = p->pos;
+    }
+}
+
+static void qme_rt_reach_children(const QmeBlock* hdr, int64_t mark, int64_t* queue) {
+    if (!hdr->desc) return;
+    const char* elem = (const char*)(hdr + 1);
+    for (int64_t i = 0; i < hdr->len; ++i, elem += hdr->elem_size) {
+        for (int32_t k = 1; k <= hdr->desc[0]; ++k) {
+            qme_rt_reach(*(QmeBlock* const*)(elem + hdr->desc[k]), mark, queue);
+        }
+    }
+}
+
+/* Total size of the blocks at positions below `pos`. */
+static int64_t qme_rt_bytes_below(int64_t pos) {
+    if (pos >= g_alloc_count) return g_live_bytes;
+    return pos > 0 ? g_allocs[pos - 1].end_bytes : 0;
+}
+
+/* Bytes in the region from `mark` on that no sweep has examined: after a sweep of the region from
+ * `s.mark`, those are the blocks below `s.mark` and whatever was allocated since. Takes the best
+ * of the recorded sweeps, and forgets the others that began inside the region. */
+static int64_t qme_rt_unexamined(int64_t mark) {
+    int64_t best = INT64_MAX;
+    QmeSweep best_inner = { -1, 0 };
+    while (g_sweep_count > 0 && g_sweeps[g_sweep_count - 1].mark > mark) {
+        QmeSweep s = g_sweeps[--g_sweep_count];
+        int64_t n = qme_rt_bytes_below(s.mark) - qme_rt_bytes_below(mark) + g_total_bytes - s.allocated;
+        if (n < best) {
+            best = n;
+            best_inner = s;
+        }
+    }
+    int64_t outer = g_total_bytes - (g_sweep_count > 0 ? g_sweeps[g_sweep_count - 1].allocated : 0);
+    if (best_inner.mark >= 0) g_sweeps[g_sweep_count++] = best_inner;
+    return outer < best ? outer : best;
+}
+
+/* Frees the blocks allocated since `mark` that are reachable neither from `keeps` nor from an
+ * older block written to in the meantime. While less than half of the region is unexamined, the
+ * garbage is left for a later release, so the total work stays proportional to allocation and the
+ * garbage to live memory. */
+void qme_rt_scope_release_keep_many(int64_t mark, void* const* keeps, int64_t n_keeps) {
+    if (g_alloc_count <= mark) return;
+    int old_roots = g_dirty_max >= mark;
+    if (n_keeps == 0 && (mark == 0 || !old_roots)) {
+        while (g_alloc_count > mark) qme_rt_free_entry(&g_allocs[--g_alloc_count]);
+        if (old_roots) {
+            g_dirty_count = 0;
+            g_dirty_bytes = 0;
+            g_dirty_max = -1;
+        }
+        return;
+    }
+    int64_t base = qme_rt_bytes_below(mark);
+    int64_t cost = g_live_bytes - base + (old_roots ? g_dirty_bytes : 0);
+    if (qme_rt_unexamined(mark) * 2 < cost) return;
+
+    int64_t queue = -1;
+    for (int64_t k = 0; k < n_keeps; ++k) qme_rt_reach((QmeBlock*)keeps[k], mark, &queue);
+    if (old_roots) {
+        for (size_t d = 0; d < g_dirty_count; ++d) {
+            int64_t pos = g_dirty[d]->pos;
+            if (pos < mark && g_allocs[pos].newest >= mark) {
+                qme_rt_reach_children(g_dirty[d], mark, &queue);
+            }
+        }
+    }
+    while (queue >= 0) {
+        const QmeBlock* hdr = g_allocs[queue].hdr;
+        int64_t next = g_allocs[queue].link;
+        /* A visited entry must stay distinguishable from an unvisited one (-2). */
+        g_allocs[queue].link = -1;
+        queue = next;
+        qme_rt_reach_children(hdr, mark, &queue);
+    }
+
+    size_t dirty = 0;
+    if (old_roots) {
+        for (size_t d = 0; d < g_dirty_count; ++d) {
+            int64_t pos = g_dirty[d]->pos;
+            if (pos < mark || g_allocs[pos].link != -2) g_dirty[dirty++] = g_dirty[d];
+        }
+        g_dirty_count = dirty;
+    }
+    int64_t kept = mark;
+    int64_t end_bytes = base;
+    for (int64_t i = mark; i < g_alloc_count; ++i) {
+        QmeEntry e = g_allocs[i];
+        if (e.link == -2) {
+            qme_rt_free_entry(&e);
+            continue;
+        }
+        end_bytes += e.size;
+        e.end_bytes = end_bytes;
+        e.link = -2;
+        e.hdr->pos = kept;
+        g_allocs[kept++] = e;
+    }
+    g_alloc_count = kept;
+    if (old_roots) {
+        g_dirty_max = -1;
+        g_dirty_bytes = 0;
+        for (size_t d = 0; d < g_dirty_count; ++d) {
+            QmeEntry* e = &g_allocs[g_dirty[d]->pos];
+            if (e->newest >= kept) e->newest = kept - 1;
+            int64_t top = e->newest > e->hdr->pos ? e->newest : e->hdr->pos;
+            if (top > g_dirty_max) g_dirty_max = top;
+            g_dirty_bytes += e->size;
+        }
+    }
+    while (g_sweep_count > 0 && g_sweeps[g_sweep_count - 1].mark >= mark) g_sweep_count--;
+    g_sweeps = (QmeSweep*)qme_rt_grow(g_sweeps, g_sweep_count, &g_sweep_cap, sizeof(QmeSweep));
+    g_sweeps[g_sweep_count++] = (QmeSweep){ mark, g_total_bytes };
 }
 
 void qme_rt_scope_release(int64_t mark) {
-    size_t m = (size_t)mark;
-    while (g_alloc_count > m) {
-        QmeArrayHeader* hdr = g_allocs[--g_alloc_count];
-        qme_rt_array_free(hdr);
-    }
+    qme_rt_scope_release_keep_many(mark, NULL, 0);
 }
 
 void qme_rt_scope_release_keep1(int64_t mark, void* keep) {
-    size_t m = (size_t)mark;
-    size_t write_idx = m;
-    for (size_t i = m; i < g_alloc_count; ++i) {
-        QmeArrayHeader* hdr = g_allocs[i];
-        if ((void*)hdr == keep) {
-            g_allocs[write_idx++] = hdr;
-        } else {
-            qme_rt_array_free(hdr);
-        }
-    }
-    g_alloc_count = write_idx;
-}
-
-void qme_rt_scope_release_keep_many(int64_t mark, void* const* keeps, int64_t n_keeps) {
-    size_t m = (size_t)mark;
-    size_t write_idx = m;
-    for (size_t i = m; i < g_alloc_count; ++i) {
-        QmeArrayHeader* hdr = g_allocs[i];
-        int kept = 0;
-        for (int64_t k = 0; k < n_keeps; ++k) {
-            if ((void*)hdr == keeps[k]) {
-                kept = 1;
-                break;
-            }
-        }
-        if (kept) {
-            g_allocs[write_idx++] = hdr;
-        } else {
-            qme_rt_array_free(hdr);
-        }
-    }
-    g_alloc_count = write_idx;
+    qme_rt_scope_release_keep_many(mark, &keep, 1);
 }
 
 void qme_rt_finish_main(int8_t entry_returns_array) {
@@ -155,11 +294,12 @@ void qme_rt_finish_main(int8_t entry_returns_array) {
         }
     }
     qme_rt_scope_release(0);
-    if (g_allocs) {
-        free(g_allocs);
-        g_allocs = NULL;
-        g_alloc_cap = 0;
-    }
+    free(g_allocs);
+    free(g_dirty);
+    free(g_sweeps);
+    g_allocs = NULL;
+    g_dirty = NULL;
+    g_sweeps = NULL;
     if (check && check[0] == '1') {
         if (g_live_allocs != 0 || g_live_bytes != 0) {
             fprintf(stderr, "qme runtime leak check failed after cleanup: live_allocs=%lld live_bytes=%lld\n",
@@ -243,36 +383,44 @@ void qme_rt_srem_i128(
     *out_hi = (int64_t)(ur >> 64);
 }
 
-void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
+static QmeBlock* qme_rt_block_new(int64_t len, int64_t cap, int64_t elem_size, const int32_t* desc) {
     if (len < 0) {
         fprintf(stderr, "qme runtime error: negative array length %lld\n", (long long)len);
         exit(101);
     }
-    if (elem_size <= 0) {
+    if (elem_size <= 0 || elem_size > INT32_MAX) {
         fprintf(stderr, "qme runtime error: invalid array element size %lld\n", (long long)elem_size);
         exit(101);
     }
-    uint64_t ulen = (uint64_t)len;
-    uint64_t uesz = (uint64_t)elem_size;
-    if (ulen > (SIZE_MAX - sizeof(QmeArrayHeader)) / uesz) {
+    if ((uint64_t)cap > (INT64_MAX - sizeof(QmeBlock)) / (uint64_t)elem_size) {
         fprintf(stderr, "qme runtime error: array allocation size overflow (len=%lld, elem_size=%lld)\n",
                 (long long)len, (long long)elem_size);
         exit(101);
     }
-    size_t total = sizeof(QmeArrayHeader) + (size_t)(ulen * uesz);
-    QmeArrayHeader* hdr = (QmeArrayHeader*)calloc(1, total);
+    size_t total = sizeof(QmeBlock) + (size_t)cap * (size_t)elem_size;
+    QmeBlock* hdr = (QmeBlock*)calloc(1, total);
     if (!hdr) {
         fprintf(stderr, "qme runtime error: array allocation failed (out of memory, bytes=%zu)\n", total);
         exit(101);
     }
     hdr->len = len;
-    hdr->elem_size = elem_size;
-    qme_rt_track_push(hdr);
-    return (void*)hdr;
+    hdr->elem_size = (int32_t)elem_size;
+    hdr->desc = desc;
+    qme_rt_track_push(hdr, (int64_t)total);
+    return hdr;
+}
+
+void* qme_rt_array_alloc(int64_t len, int64_t elem_size) {
+    return (void*)qme_rt_block_new(len, len, elem_size, NULL);
+}
+
+/* A block whose elements hold block pointers at the offsets in `desc`. */
+void* qme_rt_block_alloc(int64_t len, int64_t elem_size, const int32_t* desc) {
+    return (void*)qme_rt_block_new(len, len, elem_size, desc);
 }
 
 void* qme_rt_array_fill_i64(int64_t len, int64_t val) {
-    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 8);
+    QmeBlock* hdr = (QmeBlock*)qme_rt_array_alloc(len, 8);
     int64_t* data = (int64_t*)(hdr + 1);
     for (int64_t i = 0; i < len; ++i) {
         data[i] = val;
@@ -281,7 +429,7 @@ void* qme_rt_array_fill_i64(int64_t len, int64_t val) {
 }
 
 void* qme_rt_array_fill_i128(int64_t len, uint64_t lo, int64_t hi) {
-    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 16);
+    QmeBlock* hdr = (QmeBlock*)qme_rt_array_alloc(len, 16);
     unsigned __int128 val = ((unsigned __int128)(uint64_t)hi << 64) | (unsigned __int128)lo;
     unsigned __int128* data = (unsigned __int128*)(hdr + 1);
     for (int64_t i = 0; i < len; ++i) {
@@ -291,7 +439,7 @@ void* qme_rt_array_fill_i128(int64_t len, uint64_t lo, int64_t hi) {
 }
 
 void* qme_rt_array_fill_f64(int64_t len, double val) {
-    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 8);
+    QmeBlock* hdr = (QmeBlock*)qme_rt_array_alloc(len, 8);
     double* data = (double*)(hdr + 1);
     for (int64_t i = 0; i < len; ++i) {
         data[i] = val;
@@ -300,7 +448,7 @@ void* qme_rt_array_fill_f64(int64_t len, double val) {
 }
 
 void* qme_rt_array_fill_i32(int64_t len, int32_t val) {
-    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 4);
+    QmeBlock* hdr = (QmeBlock*)qme_rt_array_alloc(len, 4);
     int32_t* data = (int32_t*)(hdr + 1);
     for (int64_t i = 0; i < len; ++i) {
         data[i] = val;
@@ -309,7 +457,7 @@ void* qme_rt_array_fill_i32(int64_t len, int32_t val) {
 }
 
 void* qme_rt_array_fill_i8(int64_t len, int8_t val) {
-    QmeArrayHeader* hdr = (QmeArrayHeader*)qme_rt_array_alloc(len, 1);
+    QmeBlock* hdr = (QmeBlock*)qme_rt_array_alloc(len, 1);
     int8_t* data = (int8_t*)(hdr + 1);
     if (len > 0) {
         memset(data, (unsigned char)val, (size_t)len);
@@ -317,22 +465,63 @@ void* qme_rt_array_fill_i8(int64_t len, int8_t val) {
     return (void*)hdr;
 }
 
-void* qme_rt_array_clone(void* src_ptr) {
-    QmeArrayHeader* src = (QmeArrayHeader*)src_ptr;
-    if (src->len < 0 || src->elem_size <= 0
-        || (uint64_t)src->len > (SIZE_MAX - sizeof(QmeArrayHeader)) / (uint64_t)src->elem_size) {
-        fprintf(stderr, "qme runtime error: array clone size overflow\n");
-        exit(101);
+void qme_rt_mark_shared(void* ptr) {
+    if (ptr) ((QmeBlock*)ptr)->shared = 1;
+}
+
+/* `child` was read out of `parent` by moving it: it has a second reference iff `parent` does. */
+void qme_rt_inherit_shared(const void* parent, void* child) {
+    if (((const QmeBlock*)parent)->shared) qme_rt_mark_shared(child);
+}
+
+/* Copies `src` with room for `cap` elements. Unless `src` is being abandoned, every block its
+ * elements point to gains a second reference. */
+static QmeBlock* qme_rt_copy(const QmeBlock* src, int64_t cap, int abandoned) {
+    QmeBlock* dst = qme_rt_block_new(src->len, cap, src->elem_size, src->desc);
+    memcpy(dst + 1, src + 1, (size_t)src->len * (size_t)src->elem_size);
+    if (src->desc && !abandoned) {
+        char* elem = (char*)(dst + 1);
+        for (int64_t i = 0; i < src->len; ++i, elem += src->elem_size) {
+            for (int32_t k = 1; k <= src->desc[0]; ++k) {
+                qme_rt_mark_shared(*(void**)(elem + src->desc[k]));
+            }
+        }
     }
-    size_t total = sizeof(QmeArrayHeader) + (size_t)((uint64_t)src->len * (uint64_t)src->elem_size);
-    QmeArrayHeader* dst = (QmeArrayHeader*)malloc(total);
-    if (!dst) {
-        fprintf(stderr, "qme runtime error: array clone failed (out of memory)\n");
-        exit(101);
+    return dst;
+}
+
+void* qme_rt_array_clone(void* src) {
+    return (void*)qme_rt_copy((QmeBlock*)src, ((QmeBlock*)src)->len, 0);
+}
+
+/* The vector `ptr` one element longer (the new last element is for the caller to store),
+ * in place when it is unshared and has room. */
+void* qme_rt_vec_extend(void* ptr) {
+    QmeBlock* v = (QmeBlock*)ptr;
+    int64_t cap = (g_allocs[v->pos].size - (int64_t)sizeof(QmeBlock)) / v->elem_size;
+    if (v->shared || v->len >= cap) {
+        v = qme_rt_copy(v, v->len < 4 ? 4 : v->len * 2, !v->shared);
     }
-    memcpy(dst, src, total);
-    qme_rt_track_push(dst);
-    return (void*)dst;
+    v->len += 1;
+    return (void*)v;
+}
+
+/* Removes the last element into `out`. An empty vector yields zeros, except that there is no
+ * zero value for an element holding block pointers. */
+void* qme_rt_vec_pop(void* ptr, void* out) {
+    QmeBlock* v = (QmeBlock*)ptr;
+    if (v->len == 0) {
+        if (v->desc) {
+            fprintf(stderr, "qme runtime error: vec_pop on an empty vector\n");
+            exit(101);
+        }
+        memset(out, 0, (size_t)v->elem_size);
+        return ptr;
+    }
+    if (v->shared) v = qme_rt_copy(v, v->len, 0);
+    v->len -= 1;
+    memcpy(out, (char*)(v + 1) + v->len * v->elem_size, (size_t)v->elem_size);
+    return (void*)v;
 }
 
 void qme_rt_print_i64(int64_t v) {
@@ -553,7 +742,47 @@ pub fn compile_to_object(
         None
     };
 
-    // 6. Initialize Cranelift target ISA & ObjectModule.
+    // 6. Lower. Copy-on-write checks are emitted only if some block can gain a second live
+    // reference, which the first lowering finds out.
+    let decls = TypeDecls::from_program(&folded_program);
+    let lower = |cow| {
+        emit_module(&fns, &decls, &report.proven_no_overflow, opts, entry_fn_name.as_deref(), cow)
+    };
+    let mut emitted = lower(false)?;
+    if emitted.sharing {
+        emitted = lower(true)?;
+    }
+    let sha256_hex = sha256_hex(&emitted.object_bytes);
+    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(CraneliftObjectArtifact {
+        object_bytes: emitted.object_bytes,
+        sha256_hex,
+        erased_obs_stmts,
+        folded_comptime_calls,
+        compiled_functions: emitted.compiled_functions,
+        entry_fn: entry_fn_name,
+        compile_ms,
+    })
+}
+
+struct EmittedModule {
+    object_bytes: Vec<u8>,
+    compiled_functions: Vec<String>,
+    /// Some heap block may have had two live references.
+    sharing: bool,
+}
+
+/// Lowers every function (and every instance of a generic function reached from one) into one
+/// object file, plus a C `main` calling `entry` when given.
+fn emit_module(
+    fns: &[FnDecl],
+    decls: &TypeDecls,
+    proven_no_overflow: &BTreeSet<String>,
+    opts: &CraneliftOptions,
+    entry: Option<&str>,
+    cow: bool,
+) -> Result<EmittedModule, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", &opts.opt_level)
@@ -568,6 +797,7 @@ pub fn compile_to_object(
         .map_err(|e| format!("failed finalizing target ISA: {e}"))?;
     let call_conv = isa.default_call_conv();
     let ptr_ty = isa.pointer_type();
+    let int_width = opts.int_width;
 
     let obj_builder = ObjectBuilder::new(
         isa,
@@ -577,118 +807,54 @@ pub fn compile_to_object(
     .map_err(|e| format!("ObjectBuilder::new failed: {e}"))?;
     let mut module = ObjectModule::new(obj_builder);
 
-    // 7. Declare runtime helper imports lazily via RuntimeImports.
+    // Runtime helper imports are declared lazily.
     let mut runtime = RuntimeImports::new(call_conv, ptr_ty);
 
-    // 8. Pre-declare all `.qme` functions with their Cranelift signatures.
-    let int_width = opts.int_width;
-    let decls = TypeDecls::from_program(&folded_program);
-    let mut fn_sigs: BTreeMap<String, FnSigInfo> = BTreeMap::new();
-    for f in &fns {
-        let mut param_tys = Vec::with_capacity(f.params.len());
-        for p in &f.params {
-            param_tys.push(decls.resolve(&p.ty)?);
-        }
-        let ret_ty = decls.resolve(&f.ret_ty)?;
-        let mut ret_flat = Vec::new();
-        ret_ty.flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
-        let uses_sret = ret_uses_sret(&ret_flat);
-
-        let mut sig = Signature::new(call_conv);
-        if uses_sret {
-            sig.params.push(AbiParam::new(ptr_ty));
-        }
-        for pt in &param_tys {
-            let mut flat = Vec::new();
-            pt.flatten_ir_types(ptr_ty, int_width, &mut flat);
-            let mut abi_flat = Vec::new();
-            flatten_abi_types(&flat, &mut abi_flat);
-            for t in abi_flat {
-                sig.params.push(AbiParam::new(t));
-            }
-        }
-        if !uses_sret {
-            let mut abi_ret = Vec::new();
-            flatten_abi_types(&ret_flat, &mut abi_ret);
-            for t in abi_ret {
-                sig.returns.push(AbiParam::new(t));
-            }
-        }
-
-        let symbol = format!("qme_fn_{}", f.name);
-        let linkage = if opts.emit_main {
-            Linkage::Local
-        } else {
-            Linkage::Export
-        };
-        let func_id = module
-            .declare_function(&symbol, linkage, &sig)
-            .map_err(|e| format!("declare_function `{}` failed: {e}", f.name))?;
-
-        fn_sigs.insert(
-            f.name.clone(),
-            FnSigInfo {
-                func_id,
-                param_tys,
-                ret_ty,
-                uses_sret,
-            },
-        );
+    // Pre-declare all non-generic functions; generic ones are instantiated by their callers.
+    let mut table = FnTable {
+        decls: fns.iter().map(|f| (f.name.as_str(), f)).collect(),
+        sigs: BTreeMap::new(),
+        queue: VecDeque::new(),
+        call_conv,
+        ptr_ty,
+        int_width,
+        linkage: if opts.emit_main { Linkage::Local } else { Linkage::Export },
+    };
+    for f in fns.iter().filter(|f| f.type_params.is_empty()) {
+        table.declare(&mut module, decls, &f.name, f, BTreeMap::new())?;
     }
 
-    // 8b. Compute which functions may allocate or return freshly-allocated Arrays so
-    // non-allocating leaf functions emit ZERO scope-mark overhead.
-    let allocating_fns = compute_allocating_fns(&fns, &fn_sigs);
+    let liveness: BTreeMap<&str, Liveness> =
+        fns.iter().map(|f| (f.name.as_str(), Liveness::analyze(f))).collect();
+    // Which functions may allocate: non-allocating leaf functions emit ZERO scope-mark overhead.
+    let grows = liveness.values().any(|l| l.grows);
+    let alloc = AllocInfo::compute(fns, &table.sigs, decls, cow, grows);
 
-    // 9. Compile every `.qme` function body into Cranelift IR and define it in the ObjectModule.
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut compiled_functions = Vec::with_capacity(fns.len());
+    let mut sharing = false;
 
-    for f in &fns {
-        let sig_info = fn_sigs
-            .get(&f.name)
-            .ok_or_else(|| format!("missing declared signature for `{}`", f.name))?;
-        let mut sig = Signature::new(call_conv);
-        if sig_info.uses_sret {
-            sig.params.push(AbiParam::new(ptr_ty));
-        }
-        for pt in &sig_info.param_tys {
-            let mut flat = Vec::new();
-            pt.flatten_ir_types(ptr_ty, int_width, &mut flat);
-            let mut abi_flat = Vec::new();
-            flatten_abi_types(&flat, &mut abi_flat);
-            for t in abi_flat {
-                sig.params.push(AbiParam::new(t));
-            }
-        }
-        if !sig_info.uses_sret {
-            let mut ret_flat = Vec::new();
-            sig_info
-                .ret_ty
-                .flatten_ir_types(ptr_ty, int_width, &mut ret_flat);
-            let mut abi_ret = Vec::new();
-            flatten_abi_types(&ret_flat, &mut abi_ret);
-            for t in abi_ret {
-                sig.returns.push(AbiParam::new(t));
-            }
-        }
-
+    while let Some((key, f, ty_params)) = table.queue.pop_front() {
+        let sig_info = table.sigs[&key].clone();
         ctx.func = Function::with_name_signature(
             cranelift_codegen::ir::UserFuncName::user(0, sig_info.func_id.as_u32()),
-            sig,
+            table.signature(&sig_info.param_tys, &sig_info.ret_ty),
         );
-
-        let needs_scope_mark = allocating_fns.contains(&f.name);
         {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let mut lowerer = FnLowerer {
                 builder: &mut builder,
                 module: &mut module,
                 runtime: &mut runtime,
-                fn_sigs: &fn_sigs,
-                decls: &decls,
-                allocating_fns: &allocating_fns,
+                fns: &mut table,
+                decls,
+                alloc: &alloc,
+                ty_params,
+                live_after: &liveness[f.name.as_str()].live_after,
+                reaching: BTreeMap::new(),
+                cow,
+                sharing: &mut sharing,
                 ptr_ty,
                 int_width,
                 ret_ty: sig_info.ret_ty.clone(),
@@ -698,28 +864,26 @@ pub fn compile_to_object(
                 loop_stack: Vec::new(),
                 terminated: false,
                 overflow_trap: opts.overflow_trap,
-                proven_no_overflow: &report.proven_no_overflow,
+                proven_no_overflow,
             };
-            lowerer.lower_fn(f, &sig_info.param_tys, sig_info.uses_sret, needs_scope_mark)?;
+            lowerer.lower_fn(f, &sig_info, alloc.fns.contains(&f.name))?;
             builder.seal_all_blocks();
             builder.finalize(module.isa().frontend_config());
         }
-
         module
             .define_function(sig_info.func_id, &mut ctx)
-            .map_err(|e| format!("cranelift define_function `{}` failed: {e:?}", f.name))?;
+            .map_err(|e| format!("cranelift define_function `{key}` failed: {e:?}"))?;
         module.clear_context(&mut ctx);
-        compiled_functions.push(f.name.clone());
+        compiled_functions.push(key);
     }
 
-    // 10. If `emit_main`, emit exported C-ABI `main() -> i32` calling the entry function & printing its result.
-    if let Some(ref entry_name) = entry_fn_name {
+    if let Some(entry_name) = entry {
         emit_main_wrapper(
             &mut module,
             &mut ctx,
             &mut fb_ctx,
             &mut runtime,
-            &fn_sigs,
+            &table.sigs,
             call_conv,
             ptr_ty,
             int_width,
@@ -727,23 +891,116 @@ pub fn compile_to_object(
         )?;
     }
 
-    // 11. Emit ELF `.o` bytes and compute deterministic SHA-256.
-    let product = module.finish();
-    let object_bytes = product
+    let object_bytes = module
+        .finish()
         .emit()
         .map_err(|e| format!("cranelift object emit failed: {e}"))?;
-    let sha256_hex = sha256_hex(&object_bytes);
-    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(EmittedModule { object_bytes, compiled_functions, sharing })
+}
 
-    Ok(CraneliftObjectArtifact {
-        object_bytes,
-        sha256_hex,
-        erased_obs_stmts,
-        folded_comptime_calls,
-        compiled_functions,
-        entry_fn: entry_fn_name,
-        compile_ms,
-    })
+/// The program's functions: source declarations, signatures of everything declared so far
+/// (keyed by name, or `name<types>` for an instance), and bodies still to be lowered.
+struct FnTable<'p> {
+    decls: BTreeMap<&'p str, &'p FnDecl>,
+    sigs: BTreeMap<String, FnSigInfo>,
+    queue: VecDeque<(String, &'p FnDecl, BTreeMap<String, ClType>)>,
+    call_conv: CallConv,
+    ptr_ty: Type,
+    int_width: IntWidth,
+    linkage: Linkage,
+}
+
+/// Limits on the instances of generic functions per program, and on the number of scalars and
+/// the spelling of one type argument: recursion at an ever-growing type never stops asking.
+const MAX_INSTANCES: usize = 2000;
+const MAX_TYPE_ARG_SCALARS: usize = 256;
+const MAX_TYPE_ARG_KEY: usize = 400;
+
+impl<'p> FnTable<'p> {
+    fn signature(&self, param_tys: &[ClType], ret_ty: &ClType) -> Signature {
+        let abi = |tys: &[ClType]| {
+            let (mut flat, mut out) = (Vec::new(), Vec::new());
+            for t in tys {
+                t.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat);
+            }
+            flatten_abi_types(&flat, &mut out);
+            (flat, out)
+        };
+        let mut sig = Signature::new(self.call_conv);
+        let (ret_flat, ret_abi) = abi(std::slice::from_ref(ret_ty));
+        if ret_uses_sret(&ret_flat) {
+            sig.params.push(AbiParam::new(self.ptr_ty));
+        } else {
+            sig.returns.extend(ret_abi.into_iter().map(AbiParam::new));
+        }
+        sig.params.extend(abi(param_tys).1.into_iter().map(AbiParam::new));
+        sig
+    }
+
+    fn declare(
+        &mut self,
+        module: &mut ObjectModule,
+        decls: &TypeDecls,
+        key: &str,
+        f: &'p FnDecl,
+        ty_params: BTreeMap<String, ClType>,
+    ) -> Result<(), String> {
+        let param_tys = f
+            .params
+            .iter()
+            .map(|p| decls.resolve_in(&p.ty, &ty_params))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret_ty = decls.resolve_in(&f.ret_ty, &ty_params)?;
+        let mut ret_flat = Vec::new();
+        ret_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut ret_flat);
+        let sig = self.signature(&param_tys, &ret_ty);
+        let func_id = module
+            .declare_function(&format!("qme_fn_{key}"), self.linkage, &sig)
+            .map_err(|e| format!("declare_function `{key}` failed: {e}"))?;
+        let info = FnSigInfo {
+            func_id,
+            param_tys,
+            owned_params: f.params.iter().map(param_is_owned).collect(),
+            ret_ty,
+            uses_sret: ret_uses_sret(&ret_flat),
+        };
+        self.sigs.insert(key.to_string(), info);
+        self.queue.push_back((key.to_string(), f, ty_params));
+        Ok(())
+    }
+
+    /// The signature of generic `f` at `ty_params`, declaring that instance on first use.
+    fn instance(
+        &mut self,
+        module: &mut ObjectModule,
+        decls: &TypeDecls,
+        f: &'p FnDecl,
+        ty_params: BTreeMap<String, ClType>,
+    ) -> Result<FnSigInfo, String> {
+        let args: Vec<String> = f.type_params.iter().map(|p| ty_params[p].key()).collect();
+        let key = format!("{}<{}>", f.name, args.join(","));
+        if !self.sigs.contains_key(&key) {
+            let too_large = f.type_params.iter().zip(&args).any(|(p, key)| {
+                let mut flat = Vec::new();
+                ty_params[p].flatten_ir_types(self.ptr_ty, self.int_width, &mut flat);
+                flat.len() > MAX_TYPE_ARG_SCALARS || key.len() > MAX_TYPE_ARG_KEY
+            });
+            if self.sigs.len() > MAX_INSTANCES || too_large {
+                return Err(format!(
+                    "generic function `{}` is instantiated at too many or too large types in the \
+                     Cranelift backend (recursion at a growing type?)",
+                    f.name
+                ));
+            }
+            self.declare(module, decls, &key, f, ty_params)?;
+        }
+        Ok(self.sigs[&key].clone())
+    }
+}
+
+/// Whether the callee takes over the caller's reference (`unique`), rather than borrowing it.
+fn param_is_owned(p: &Param) -> bool {
+    p.mode.uniqueness == Uniqueness::Unique || p.ty.mode.uniqueness == Uniqueness::Unique
 }
 
 /// Ensures the tiny C runtime shim `.o` is compiled once and cached in the temp directory.
@@ -952,9 +1209,14 @@ enum ClType {
     /// meaningful; the rest hold defaults (zero, or a null array pointer never dereferenced).
     Nominal {
         name: String,
+        args: Vec<ClType>,
         shape: Shape,
         layout: Vec<ClType>,
     },
+    /// A `struct` or `enum` that (transitively) contains itself: a pointer to an immutable
+    /// one-element heap block holding the layout above ([`TypeDecls::unfold`]). "Updating" one
+    /// builds a new cell, so cells may be shared freely; field-free variants are static cells.
+    Boxed { name: String, args: Vec<ClType> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -976,33 +1238,79 @@ struct EnumArm {
 struct TypeDecls {
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
+    /// Declarations that mention themselves, directly or through others.
+    recursive: BTreeSet<String>,
+    /// Declarations that mention an array, directly or through others.
+    array_holding: BTreeSet<String>,
+}
+
+fn is_array_name(name: &str) -> bool {
+    matches!(name, "Array" | "Vec")
 }
 
 impl TypeDecls {
     fn from_program(program: &Program) -> Self {
-        let mut decls = Self { structs: BTreeMap::new(), enums: BTreeMap::new() };
-        for item in &program.items {
-            match item {
-                Item::Struct(s) => drop(decls.structs.insert(s.name.clone(), s.clone())),
-                Item::Enum(e) => drop(decls.enums.insert(e.name.clone(), e.clone())),
+        fn mentions(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+            match &ty.kind {
+                TypeKind::Refined { base, .. } => mentions(base, out),
+                TypeKind::Tuple(elems) => elems.iter().for_each(|e| mentions(e, out)),
+                TypeKind::Named { name, type_args, .. } => {
+                    out.insert(name.clone());
+                    type_args.iter().for_each(|t| mentions(t, out));
+                }
                 _ => {}
+            }
+        }
+        let mut decls = Self {
+            structs: BTreeMap::new(),
+            enums: BTreeMap::new(),
+            recursive: BTreeSet::new(),
+            array_holding: BTreeSet::new(),
+        };
+        let mut reach: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for item in &program.items {
+            let mut out = BTreeSet::new();
+            match item {
+                Item::Struct(s) => {
+                    s.fields.iter().for_each(|f| mentions(&f.ty, &mut out));
+                    decls.structs.insert(s.name.clone(), s.clone());
+                    reach.insert(s.name.clone(), out);
+                }
+                Item::Enum(e) => {
+                    e.variants.iter().flat_map(|v| &v.fields).for_each(|f| mentions(f, &mut out));
+                    decls.enums.insert(e.name.clone(), e.clone());
+                    reach.insert(e.name.clone(), out);
+                }
+                _ => {}
+            }
+        }
+        loop {
+            let mut changed = false;
+            for name in reach.keys().cloned().collect::<Vec<_>>() {
+                let wider: BTreeSet<String> =
+                    reach[&name].iter().filter_map(|n| reach.get(n)).flatten().cloned().collect();
+                let set = reach.get_mut(&name).expect("key just listed");
+                let before = set.len();
+                set.extend(wider);
+                changed |= set.len() != before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (name, set) in reach {
+            if set.contains(&name) {
+                decls.recursive.insert(name.clone());
+            }
+            if set.iter().any(|n| is_array_name(n)) {
+                decls.array_holding.insert(name);
             }
         }
         decls
     }
 
-    fn resolve(&self, ty: &TypeExpr) -> Result<ClType, String> {
-        self.resolve_in(ty, &BTreeMap::new(), &mut Vec::new())
-    }
-
-    /// `params` binds the type parameters of the declaration being expanded; `open` lists the
-    /// declarations currently being expanded, to reject recursive types (they need boxing).
-    fn resolve_in(
-        &self,
-        ty: &TypeExpr,
-        params: &BTreeMap<String, ClType>,
-        open: &mut Vec<String>,
-    ) -> Result<ClType, String> {
+    /// `params` binds the type parameters of the declaration or function being expanded.
+    fn resolve_in(&self, ty: &TypeExpr, params: &BTreeMap<String, ClType>) -> Result<ClType, String> {
         match &ty.kind {
             TypeKind::Unit => Ok(ClType::Unit),
             TypeKind::Bool => Ok(ClType::Bool),
@@ -1011,26 +1319,15 @@ impl TypeDecls {
             TypeKind::U64 | TypeKind::Usize => Ok(ClType::U64),
             TypeKind::Int | TypeKind::I64 | TypeKind::Nat => Ok(ClType::Int),
             TypeKind::Float => Ok(ClType::Float),
-            TypeKind::Refined { base, .. } => self.resolve_in(base, params, open),
+            TypeKind::Refined { base, .. } => self.resolve_in(base, params),
             TypeKind::Tuple(elems) => Ok(ClType::Tuple(
-                elems
-                    .iter()
-                    .map(|e| self.resolve_in(e, params, open))
-                    .collect::<Result<_, _>>()?,
+                elems.iter().map(|e| self.resolve_in(e, params)).collect::<Result<_, _>>()?,
             )),
-            TypeKind::Named { name, type_args, .. } if name == "Array" => {
+            TypeKind::Named { name, type_args, .. } if is_array_name(name) => {
                 let elem = match type_args.first() {
-                    Some(t) => self.resolve_in(t, params, open)?,
+                    Some(t) => self.resolve_in(t, params)?,
                     None => ClType::Int,
                 };
-                // An element is stored inline, field by field. One that itself holds an array
-                // would hide that array from the scope-release bookkeeping.
-                if matches!(elem, ClType::Tuple(_) | ClType::Nominal { .. }) && elem.contains_array() {
-                    return Err(format!(
-                        "arrays whose elements contain arrays (`{elem:?}`) are not supported by \
-                         the Cranelift backend"
-                    ));
-                }
                 Ok(ClType::Array(Box::new(elem)))
             }
             TypeKind::Named { name, type_args, .. } => {
@@ -1041,61 +1338,124 @@ impl TypeDecls {
                 }
                 let args = type_args
                     .iter()
-                    .map(|t| self.resolve_in(t, params, open))
+                    .map(|t| self.resolve_in(t, params))
                     .collect::<Result<Vec<_>, _>>()?;
-                self.nominal(name, &args, open)
+                self.nominal(name, &args)
             }
             other => Err(format!("unsupported type `{other:?}` in Cranelift backend")),
         }
     }
 
+    /// The type parameters of `name`, or `None` if it is not a declared struct or enum.
+    fn type_params(&self, name: &str) -> Option<&[String]> {
+        match (self.structs.get(name), self.enums.get(name)) {
+            (Some(s), _) => Some(&s.type_params),
+            (None, Some(e)) => Some(&e.type_params),
+            (None, None) => None,
+        }
+    }
+
     /// The struct or enum `name` instantiated with `args`.
-    fn nominal(&self, name: &str, args: &[ClType], open: &mut Vec<String>) -> Result<ClType, String> {
-        let type_params = match (self.structs.get(name), self.enums.get(name)) {
-            (Some(s), _) => &s.type_params,
-            (None, Some(e)) => &e.type_params,
-            (None, None) => {
-                return Err(format!("unsupported type `{name}` in Cranelift backend"));
-            }
-        };
+    fn nominal(&self, name: &str, args: &[ClType]) -> Result<ClType, String> {
+        let type_params = self
+            .type_params(name)
+            .ok_or_else(|| format!("unsupported type `{name}` in Cranelift backend"))?;
         if type_params.len() != args.len() {
             return Err(format!(
                 "cannot infer the type arguments of generic `{name}` here in the Cranelift \
                  backend; annotate the binding or parameter"
             ));
         }
-        if open.iter().any(|n| n == name) {
-            return Err(format!(
-                "recursive type `{name}` is not supported by the Cranelift backend (needs boxing)"
-            ));
+        if self.recursive.contains(name) {
+            return Ok(ClType::Boxed { name: name.to_string(), args: args.to_vec() });
         }
-        let bound: BTreeMap<String, ClType> =
-            type_params.iter().cloned().zip(args.iter().cloned()).collect();
-        open.push(name.to_string());
-        let built = (|| {
-            if let Some(decl) = self.structs.get(name) {
-                let layout = decl
-                    .fields
-                    .iter()
-                    .map(|f| self.resolve_in(&f.ty, &bound, open))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let names = decl.fields.iter().map(|f| f.name.clone()).collect();
-                return Ok((Shape::Struct(names), layout));
-            }
+        self.laid_out(name, args)
+    }
+
+    /// The flat form of a struct or enum: for a recursive type, the contents of its heap cell.
+    fn unfold(&self, ty: &ClType) -> Result<ClType, String> {
+        match ty {
+            ClType::Boxed { name, args } => self.laid_out(name, args),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn laid_out(&self, name: &str, args: &[ClType]) -> Result<ClType, String> {
+        let params = self.type_params(name).unwrap_or_default();
+        let bound: BTreeMap<String, ClType> = params.iter().cloned().zip(args.iter().cloned()).collect();
+        let (shape, layout) = if let Some(decl) = self.structs.get(name) {
+            let layout = decl
+                .fields
+                .iter()
+                .map(|f| self.resolve_in(&f.ty, &bound))
+                .collect::<Result<Vec<_>, _>>()?;
+            (Shape::Struct(decl.fields.iter().map(|f| f.name.clone()).collect()), layout)
+        } else {
             let decl = &self.enums[name];
             let mut layout = vec![ClType::U64];
             let mut arms = Vec::with_capacity(decl.variants.len());
             for v in &decl.variants {
                 arms.push(EnumArm { name: v.name.clone(), first: layout.len(), arity: v.fields.len() });
                 for f in &v.fields {
-                    layout.push(self.resolve_in(f, &bound, open)?);
+                    layout.push(self.resolve_in(f, &bound)?);
                 }
             }
-            Ok::<_, String>((Shape::Enum(arms), layout))
-        })();
-        open.pop();
-        let (shape, layout) = built?;
-        Ok(ClType::Nominal { name: name.to_string(), shape, layout })
+            (Shape::Enum(arms), layout)
+        };
+        Ok(ClType::Nominal { name: name.to_string(), args: args.to_vec(), shape, layout })
+    }
+
+    /// Whether a mutable block (an array) is reachable from a value of this type, so that
+    /// duplicating the value must be recorded.
+    fn reaches_array(&self, ty: &ClType) -> bool {
+        match ty {
+            ClType::Array(_) => true,
+            ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
+                elems.iter().any(|e| self.reaches_array(e))
+            }
+            ClType::Boxed { name, args } => {
+                self.array_holding.contains(name) || args.iter().any(|a| self.reaches_array(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// Binds the type parameters `params` occurring in `pat` by matching it against `actual`.
+    /// Parameters already bound keep their binding.
+    fn unify(
+        &self,
+        pat: &TypeExpr,
+        actual: &ClType,
+        params: &[String],
+        bound: &mut BTreeMap<String, ClType>,
+    ) {
+        match (&pat.kind, actual) {
+            (TypeKind::Refined { base, .. }, _) => self.unify(base, actual, params, bound),
+            (TypeKind::Named { name, type_args, .. }, _)
+                if type_args.is_empty() && params.contains(name) =>
+            {
+                bound.entry(name.clone()).or_insert_with(|| actual.clone());
+            }
+            (TypeKind::Named { type_args, .. }, ClType::Array(elem)) => {
+                if let Some(t) = type_args.first() {
+                    self.unify(t, elem, params, bound);
+                }
+            }
+            (
+                TypeKind::Named { name, type_args, .. },
+                ClType::Nominal { name: n, args, .. } | ClType::Boxed { name: n, args },
+            ) if name == n => {
+                for (t, a) in type_args.iter().zip(args) {
+                    self.unify(t, a, params, bound);
+                }
+            }
+            (TypeKind::Tuple(pats), ClType::Tuple(elems)) => {
+                for (t, a) in pats.iter().zip(elems) {
+                    self.unify(t, a, params, bound);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1108,14 +1468,48 @@ impl ClType {
         matches!(self, Self::U8 | Self::U32 | Self::U64)
     }
 
-    fn contains_array(&self) -> bool {
+    /// Whether a value of this type holds a pointer to a heap block.
+    fn contains_ptr(&self) -> bool {
         match self {
-            Self::Array(_) => true,
+            Self::Array(_) | Self::Boxed { .. } => true,
             Self::Tuple(elems) | Self::Nominal { layout: elems, .. } => {
-                elems.iter().any(Self::contains_array)
+                elems.iter().any(Self::contains_ptr)
             }
             _ => false,
         }
+    }
+
+    /// Source-like spelling, unique per type: names instances of generic functions.
+    fn key(&self) -> String {
+        let list = |tys: &[ClType]| tys.iter().map(Self::key).collect::<Vec<_>>().join(",");
+        match self {
+            Self::Array(elem) => format!("Array<{}>", elem.key()),
+            Self::Tuple(elems) => format!("({})", list(elems)),
+            Self::Nominal { name, args, .. } | Self::Boxed { name, args } if args.is_empty() => {
+                name.clone()
+            }
+            Self::Nominal { name, args, .. } | Self::Boxed { name, args } => {
+                format!("{name}<{}>", list(args))
+            }
+            scalar => format!("{scalar:?}"),
+        }
+    }
+
+    /// Byte offsets, within one inline element of this type, of its heap block pointers.
+    fn ptr_offsets(&self, int_width: IntWidth) -> Vec<i32> {
+        fn walk(ty: &ClType, out: &mut Vec<bool>) {
+            match ty {
+                ClType::Unit => {}
+                ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
+                    elems.iter().for_each(|e| walk(e, out));
+                }
+                scalar => out.push(scalar.contains_ptr()),
+            }
+        }
+        let mut is_ptr = Vec::new();
+        walk(self, &mut is_ptr);
+        let (offsets, _) = self.inline_layout(int_width);
+        offsets.into_iter().zip(is_ptr).filter_map(|(off, p)| p.then_some(off)).collect()
     }
 
     fn ir_scalar_type(&self, ptr_ty: Type, int_width: IntWidth) -> Result<Type, String> {
@@ -1125,7 +1519,7 @@ impl ClType {
             Self::Int => Ok(int_ir_type(int_width)),
             Self::U64 => Ok(types::I64),
             Self::Float => Ok(types::F64),
-            Self::Array(_) => Ok(ptr_ty),
+            Self::Array(_) | Self::Boxed { .. } => Ok(ptr_ty),
             Self::Unit | Self::Tuple(_) | Self::Nominal { .. } => {
                 Err(format!("type `{self:?}` is not a single Cranelift scalar"))
             }
@@ -1140,7 +1534,7 @@ impl ClType {
             Self::Int => out.push(int_ir_type(int_width)),
             Self::U64 => out.push(types::I64),
             Self::Float => out.push(types::F64),
-            Self::Array(_) => out.push(ptr_ty),
+            Self::Array(_) | Self::Boxed { .. } => out.push(ptr_ty),
             Self::Tuple(elems) | Self::Nominal { layout: elems, .. } => {
                 for e in elems {
                     e.flatten_ir_types(ptr_ty, int_width, out);
@@ -1157,7 +1551,7 @@ impl ClType {
                 IntWidth::I64 => 8,
                 IntWidth::I128 => 16,
             },
-            Self::U64 | Self::Float | Self::Array(_) => 8,
+            Self::U64 | Self::Float | Self::Array(_) | Self::Boxed { .. } => 8,
             Self::Tuple(_) | Self::Nominal { .. } => self.inline_layout(int_width).1.max(1),
         }
     }
@@ -1337,12 +1731,12 @@ impl ClVal {
         }
     }
 
-    fn collect_array_ptrs(&self, ty: &ClType, out: &mut Vec<Value>) {
+    fn collect_block_ptrs(&self, ty: &ClType, out: &mut Vec<Value>) {
         match (ty, self) {
-            (ClType::Array(_), Self::Scalar(v)) => out.push(*v),
+            (ClType::Array(_) | ClType::Boxed { .. }, Self::Scalar(v)) => out.push(*v),
             (ClType::Tuple(ts) | ClType::Nominal { layout: ts, .. }, Self::Tuple(vs)) => {
                 for (t, v) in ts.iter().zip(vs.iter()) {
-                    v.collect_array_ptrs(t, out);
+                    v.collect_block_ptrs(t, out);
                 }
             }
             _ => {}
@@ -1358,7 +1752,8 @@ impl ClVal {
             | ClType::U64
             | ClType::Int
             | ClType::Float
-            | ClType::Array(_) => {
+            | ClType::Array(_)
+            | ClType::Boxed { .. } => {
                 let v = *flat
                     .get(*cursor)
                     .ok_or_else(|| "missing flattened Cranelift value".to_string())?;
@@ -1383,12 +1778,32 @@ enum VarSlot {
     Tuple(Vec<VarSlot>),
 }
 
+type TypedVal = (ClType, ClVal);
+
+/// A variable bound by a pattern, before it is declared.
+struct Bind {
+    name: String,
+    local: TypedVal,
+    owned: bool,
+}
+
 #[derive(Debug, Clone)]
 struct FnSigInfo {
     func_id: FuncId,
     param_tys: Vec<ClType>,
+    /// Parallel to `param_tys`; see [`param_is_owned`].
+    owned_params: Vec<bool>,
     ret_ty: ClType,
     uses_sret: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Local {
+    ty: ClType,
+    slot: VarSlot,
+    /// The variable holds a reference of its own, counted by `shared` bits. Otherwise it borrows:
+    /// a parameter's caller, or the place it was bound to, still refers to the same block.
+    owned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1403,6 +1818,7 @@ struct RuntimeImports {
     call_conv: CallConv,
     ptr_ty: Type,
     cache: BTreeMap<&'static str, FuncId>,
+    statics: BTreeMap<String, DataId>,
 }
 
 impl RuntimeImports {
@@ -1411,6 +1827,7 @@ impl RuntimeImports {
             call_conv,
             ptr_ty,
             cache: BTreeMap::new(),
+            statics: BTreeMap::new(),
         }
     }
 
@@ -1546,6 +1963,64 @@ impl RuntimeImports {
         )
     }
 
+    fn block_alloc(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_block_alloc",
+            &[types::I64, types::I64, self.ptr_ty],
+            &[self.ptr_ty],
+        )
+    }
+
+    fn note_store(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_note_store", &[self.ptr_ty], &[])
+    }
+
+    fn mark_shared(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_mark_shared", &[self.ptr_ty], &[])
+    }
+
+    fn inherit_shared(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_inherit_shared", &[self.ptr_ty, self.ptr_ty], &[])
+    }
+
+    fn vec_extend(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(module, "qme_rt_vec_extend", &[self.ptr_ty], &[self.ptr_ty])
+    }
+
+    fn vec_pop(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
+        self.get_or_declare(
+            module,
+            "qme_rt_vec_pop",
+            &[self.ptr_ty, self.ptr_ty],
+            &[self.ptr_ty],
+        )
+    }
+
+    /// A module-local data object named `name` with the given contents.
+    fn static_data(
+        &mut self,
+        module: &mut ObjectModule,
+        name: &str,
+        writable: bool,
+        bytes: Vec<u8>,
+    ) -> Result<DataId, String> {
+        if let Some(&id) = self.statics.get(name) {
+            return Ok(id);
+        }
+        let id = module
+            .declare_data(name, Linkage::Local, writable, false)
+            .map_err(|e| format!("declare data `{name}` failed: {e}"))?;
+        let mut data = DataDescription::new();
+        data.define(bytes.into_boxed_slice());
+        data.set_align(16);
+        module
+            .define_data(id, &data)
+            .map_err(|e| format!("define data `{name}` failed: {e}"))?;
+        self.statics.insert(name.to_string(), id);
+        Ok(id)
+    }
+
     fn array_fill_i64(&mut self, module: &mut ObjectModule) -> Result<FuncId, String> {
         self.get_or_declare(
             module,
@@ -1645,59 +2120,89 @@ impl RuntimeImports {
 // Allocation Analysis (Zero Scope-Mark Overhead for Non-Allocating Functions)
 // ============================================================================
 
-fn compute_allocating_fns(
-    fns: &[FnDecl],
-    fn_sigs: &BTreeMap<String, FnSigInfo>,
-) -> BTreeSet<String> {
-    let mut allocs = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for f in fns {
-            if allocs.contains(&f.name) {
-                continue;
+struct AllocInfo {
+    /// Functions whose body may allocate a block (generic functions under their source name).
+    fns: BTreeSet<String>,
+    /// Functions whose result holds a block pointer.
+    ret_ptr: BTreeSet<String>,
+    /// Recursive types, whose constructors allocate.
+    recursive: BTreeSet<String>,
+    /// Whether an element store may copy the array first.
+    cow: bool,
+    /// Some vector grows or shrinks in place, so a block's length is not constant.
+    grows: bool,
+}
+
+impl AllocInfo {
+    fn compute(
+        fns: &[FnDecl],
+        sigs: &BTreeMap<String, FnSigInfo>,
+        decls: &TypeDecls,
+        cow: bool,
+        grows: bool,
+    ) -> Self {
+        let mut info = Self {
+            fns: BTreeSet::new(),
+            ret_ptr: sigs
+                .iter()
+                .filter(|(_, sig)| sig.ret_ty.contains_ptr())
+                .map(|(name, _)| name.clone())
+                .collect(),
+            recursive: decls.recursive.clone(),
+            cow,
+            grows,
+        };
+        loop {
+            let before = info.fns.len();
+            for f in fns {
+                if !info.fns.contains(&f.name) && block_may_alloc(&f.body, &info) {
+                    info.fns.insert(f.name.clone());
+                }
             }
-            if block_may_alloc(&f.body, &allocs, fn_sigs) {
-                allocs.insert(f.name.clone());
-                changed = true;
+            if info.fns.len() == before {
+                return info;
             }
-        }
-        if !changed {
-            break;
         }
     }
-    allocs
+
+    fn call_allocates(&self, callee: &str) -> bool {
+        matches!(
+            callee,
+            "Array::fill" | "Array::clone" | "vec_new" | "vec_push" | "vec_pop" | "vec_set"
+        ) || self.fns.contains(callee)
+            || self.ret_ptr.contains(callee)
+            || callee.rsplit_once("::").is_some_and(|(owner, _)| self.recursive.contains(owner))
+    }
 }
 
 fn block_may_alloc(
     block: &Block,
-    alloc_fns: &BTreeSet<String>,
-    fn_sigs: &BTreeMap<String, FnSigInfo>,
+    info: &AllocInfo,
 ) -> bool {
     for stmt in &block.stmts {
-        if stmt_may_alloc(stmt, alloc_fns, fn_sigs) {
+        if stmt_may_alloc(stmt, info) {
             return true;
         }
     }
     block
         .tail_expr
         .as_deref()
-        .is_some_and(|e| expr_may_alloc(e, alloc_fns, fn_sigs))
+        .is_some_and(|e| expr_may_alloc(e, info))
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
 fn stmt_may_alloc(
     stmt: &Stmt,
-    alloc_fns: &BTreeSet<String>,
-    fn_sigs: &BTreeMap<String, FnSigInfo>,
+    info: &AllocInfo,
 ) -> bool {
     match stmt {
         Stmt::Let { value, .. }
         | Stmt::LetTuple { value, .. }
         | Stmt::Assign { value, .. }
         | Stmt::FieldAssign { value, .. }
-        | Stmt::Return { value, .. } => expr_may_alloc(value, alloc_fns, fn_sigs),
+        | Stmt::Return { value, .. } => expr_may_alloc(value, info),
         Stmt::IndexAssign { index, value, .. } => {
-            expr_may_alloc(index, alloc_fns, fn_sigs) || expr_may_alloc(value, alloc_fns, fn_sigs)
+            info.cow || expr_may_alloc(index, info) || expr_may_alloc(value, info)
         }
         Stmt::If {
             cond,
@@ -1705,27 +2210,27 @@ fn stmt_may_alloc(
             else_block,
             ..
         } => {
-            expr_may_alloc(cond, alloc_fns, fn_sigs)
-                || block_may_alloc(then_block, alloc_fns, fn_sigs)
+            expr_may_alloc(cond, info)
+                || block_may_alloc(then_block, info)
                 || else_block
                     .as_ref()
-                    .is_some_and(|eb| block_may_alloc(eb, alloc_fns, fn_sigs))
+                    .is_some_and(|eb| block_may_alloc(eb, info))
         }
         Stmt::While { cond, body, .. } => {
-            expr_may_alloc(cond, alloc_fns, fn_sigs) || block_may_alloc(body, alloc_fns, fn_sigs)
+            expr_may_alloc(cond, info) || block_may_alloc(body, info)
         }
         Stmt::For {
             start, end, body, ..
         } => {
-            expr_may_alloc(start, alloc_fns, fn_sigs)
-                || expr_may_alloc(end, alloc_fns, fn_sigs)
-                || block_may_alloc(body, alloc_fns, fn_sigs)
+            expr_may_alloc(start, info)
+                || expr_may_alloc(end, info)
+                || block_may_alloc(body, info)
         }
         Stmt::Defer { cleanup, body, .. } => {
-            expr_may_alloc(cleanup, alloc_fns, fn_sigs) || block_may_alloc(body, alloc_fns, fn_sigs)
+            expr_may_alloc(cleanup, info) || block_may_alloc(body, info)
         }
-        Stmt::Loop { body, .. } => block_may_alloc(body, alloc_fns, fn_sigs),
-        Stmt::Expr { expr, .. } => expr_may_alloc(expr, alloc_fns, fn_sigs),
+        Stmt::Loop { body, .. } => block_may_alloc(body, info),
+        Stmt::Expr { expr, .. } => expr_may_alloc(expr, info),
         Stmt::Break { .. }
         | Stmt::Continue { .. }
         | Stmt::ProofBlock { .. }
@@ -1736,8 +2241,7 @@ fn stmt_may_alloc(
 #[deny(clippy::wildcard_enum_match_arm)]
 fn expr_may_alloc(
     expr: &Expr,
-    alloc_fns: &BTreeSet<String>,
-    fn_sigs: &BTreeMap<String, FnSigInfo>,
+    info: &AllocInfo,
 ) -> bool {
     match expr {
         Expr::Unit(_)
@@ -1758,47 +2262,38 @@ fn expr_may_alloc(
         | Expr::Lazy { .. }
         | Expr::Perform { .. } => true,
         Expr::Call { callee, args, .. } => {
-            if matches!(callee.as_str(), "Array::fill" | "Array::clone") {
-                return true;
-            }
-            if alloc_fns.contains(callee)
-                || fn_sigs
-                    .get(callee)
-                    .is_some_and(|s| s.ret_ty.contains_array())
-            {
-                return true;
-            }
-            args.iter().any(|a| expr_may_alloc(a, alloc_fns, fn_sigs))
+            info.call_allocates(callee) || args.iter().any(|a| expr_may_alloc(a, info))
         }
-        Expr::MethodCall { receiver, args, .. } => {
-            expr_may_alloc(receiver, alloc_fns, fn_sigs)
-                || args.iter().any(|a| expr_may_alloc(a, alloc_fns, fn_sigs))
+        Expr::MethodCall { receiver, method, args, .. } => {
+            (info.cow && method == "set_inplace")
+                || expr_may_alloc(receiver, info)
+                || args.iter().any(|a| expr_may_alloc(a, info))
         }
         Expr::Binary { lhs, rhs, .. } => {
-            expr_may_alloc(lhs, alloc_fns, fn_sigs) || expr_may_alloc(rhs, alloc_fns, fn_sigs)
+            expr_may_alloc(lhs, info) || expr_may_alloc(rhs, info)
         }
-        Expr::Unary { operand, .. } => expr_may_alloc(operand, alloc_fns, fn_sigs),
-        Expr::Field { base, .. } => expr_may_alloc(base, alloc_fns, fn_sigs),
+        Expr::Unary { operand, .. } => expr_may_alloc(operand, info),
+        Expr::Field { base, .. } => expr_may_alloc(base, info),
         Expr::Index { base, index, .. } => {
-            expr_may_alloc(base, alloc_fns, fn_sigs) || expr_may_alloc(index, alloc_fns, fn_sigs)
+            expr_may_alloc(base, info) || expr_may_alloc(index, info)
         }
-        Expr::Tuple(elems, _) => elems.iter().any(|e| expr_may_alloc(e, alloc_fns, fn_sigs)),
-        Expr::Region { body, .. } | Expr::Block(body) => block_may_alloc(body, alloc_fns, fn_sigs),
+        Expr::Tuple(elems, _) => elems.iter().any(|e| expr_may_alloc(e, info)),
+        Expr::Region { body, .. } | Expr::Block(body) => block_may_alloc(body, info),
         Expr::Provide { clauses, body, .. } => {
             clauses
                 .iter()
-                .any(|c| block_may_alloc(&c.body, alloc_fns, fn_sigs))
-                || block_may_alloc(body, alloc_fns, fn_sigs)
+                .any(|c| block_may_alloc(&c.body, info))
+                || block_may_alloc(body, info)
         }
         Expr::Match {
             scrutinee, arms, ..
         } => {
-            expr_may_alloc(scrutinee, alloc_fns, fn_sigs)
+            expr_may_alloc(scrutinee, info)
                 || arms.iter().any(|arm| {
                     arm.guard
                         .as_ref()
-                        .is_some_and(|g| expr_may_alloc(g, alloc_fns, fn_sigs))
-                        || expr_may_alloc(&arm.body, alloc_fns, fn_sigs)
+                        .is_some_and(|g| expr_may_alloc(g, info))
+                        || expr_may_alloc(&arm.body, info)
                 })
         }
     }
@@ -1942,29 +2437,453 @@ fn expr_assigns_any(expr: &Expr, outer_array_vars: &BTreeSet<String>) -> bool {
 }
 
 // ============================================================================
+// Liveness: which reads of a variable are its last
+// ============================================================================
+
+/// The direct operands of `e` in evaluation order, or `None` if it contains statements.
+fn operands(e: &Expr) -> Option<Vec<&Expr>> {
+    Some(match e {
+        Expr::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+        Expr::Unary { operand, .. } => vec![operand],
+        Expr::Call { args, .. } => args.iter().collect(),
+        Expr::MethodCall { receiver, args, .. } => {
+            std::iter::once(&**receiver).chain(args).collect()
+        }
+        Expr::Field { base, .. } => vec![base],
+        Expr::Index { base, index, .. } => vec![base, index],
+        Expr::Tuple(elems, _) | Expr::ArrayLit(elems, _) => elems.iter().collect(),
+        Expr::StructLit { fields, base, .. } => {
+            base.as_deref().into_iter().chain(fields.iter().map(|(_, e)| e)).collect()
+        }
+        Expr::Region { .. }
+        | Expr::Block(_)
+        | Expr::Match { .. }
+        | Expr::Provide { .. }
+        | Expr::Perform { .. }
+        | Expr::Closure { .. }
+        | Expr::Thunk { .. }
+        | Expr::Lazy { .. } => return None,
+        _ => Vec::new(),
+    })
+}
+
+fn is_statement_free(e: &Expr) -> bool {
+    operands(e).is_some_and(|ops| ops.into_iter().all(is_statement_free))
+}
+
+/// For a functional update of a vector or array held in a variable, the variable is read after
+/// the other operands: nothing in them can write it, and `v = vec_push(v, v[0])` then sees its
+/// last read where the update happens, which is what lets it run in place.
+fn reads_receiver_last(receiver: &Expr, rest: &[Expr]) -> bool {
+    matches!(receiver, Expr::Var(..)) && rest.iter().all(is_statement_free)
+}
+
+fn is_functional_update(callee: &str) -> bool {
+    matches!(callee, "vec_push" | "vec_set")
+}
+
+/// The variable a place expression (`x`, `x.f`, `x[i]`, ...) reads from.
+fn place_root(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Var(name, _) => Some(name),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => place_root(base),
+        Expr::MethodCall { receiver, method, .. } if matches!(method.as_str(), "get" | "borrow") => {
+            place_root(receiver)
+        }
+        Expr::Call { callee, args, .. } if callee == "vec_get" => args.first().and_then(place_root),
+        _ => None,
+    }
+}
+
+/// An immutable `let` of a place: the variable borrows, and so costs no copy by itself.
+fn borrowing_let(stmt: &Stmt) -> Option<(&Expr, Span)> {
+    match stmt {
+        Stmt::Let { mutable: false, value, span, .. } if place_root(value).is_some() => {
+            Some((value, *span))
+        }
+        _ => None,
+    }
+}
+
+fn borrow_site(at: Span) -> String {
+    format!("@{}:{}", at.line, at.col)
+}
+
+/// Names one declaration of a variable.
+fn binding_key(name: &str, at: Span) -> String {
+    format!("{name}@{}:{}", at.line, at.col)
+}
+
+type ReadKey = (usize, usize, String);
+
+/// Recorded for an element assignment to an array that another variable still borrows.
+fn written_while_borrowed(target: &str, at: Span) -> ReadKey {
+    (at.line, at.col, format!("{target}[]"))
+}
+
+/// Backward liveness over one function body. The result holds every read (by position and
+/// source spelling, `x` or `x.f`) after which the same storage may be read again.
+///
+/// A set element is a variable `x#n` (numbered per declaration, so shadowing cannot confuse
+/// two of them), one field of it `x#n.f`, or a borrow `&x#n@site|y@decl`: the variable `y`, bound
+/// at that site by a pattern or an immutable `let`, still refers into `x#n`.
+struct Liveness {
+    /// For each such read, why: `""` for a later read, else the borrower `y@decl`. A borrower
+    /// counts only if an array can be reached from it, which the lowerer knows.
+    live_after: BTreeMap<ReadKey, BTreeSet<String>>,
+    /// The function calls `vec_push` or `vec_pop`.
+    grows: bool,
+    scopes: Vec<BTreeMap<String, String>>,
+    declared: usize,
+    /// For a variable bound to a place, the variables that place refers into, ...
+    roots: BTreeMap<String, BTreeSet<String>>,
+    /// ... and the borrows of them that its use keeps alive.
+    borrows: BTreeMap<String, BTreeSet<String>>,
+    /// Live sets at the targets of `break` and `continue`.
+    loops: Vec<(BTreeSet<String>, BTreeSet<String>)>,
+}
+
+impl Liveness {
+    fn analyze(f: &FnDecl) -> Self {
+        let mut this = Self {
+            live_after: BTreeMap::new(),
+            grows: false,
+            roots: BTreeMap::new(),
+            scopes: vec![BTreeMap::new()],
+            declared: 0,
+            borrows: BTreeMap::new(),
+            loops: Vec::new(),
+        };
+        for p in &f.params {
+            this.declare(&p.name);
+        }
+        this.block(&f.body, BTreeSet::new());
+        this
+    }
+
+    fn declare(&mut self, name: &str) -> String {
+        self.declared += 1;
+        let id = format!("{name}#{}", self.declared);
+        self.scopes.last_mut().expect("scope").insert(name.to_string(), id.clone());
+        id
+    }
+
+    fn id(&self, name: &str) -> Option<String> {
+        self.scopes.iter().rev().find_map(|s| s.get(name)).cloned()
+    }
+
+    /// The live borrowers of `id`.
+    fn borrowers(set: &BTreeSet<String>, id: &str) -> BTreeSet<String> {
+        let borrow = format!("&{id}@");
+        set.range(borrow.clone()..)
+            .take_while(|s| s.starts_with(&borrow))
+            .filter_map(|s| s.split_once('|'))
+            .map(|(_, borrower)| borrower.to_string())
+            .collect()
+    }
+
+    /// The variables that the place `e` refers into.
+    fn roots_of(&self, e: &Expr) -> BTreeSet<String> {
+        let Some(root) = place_root(e).and_then(|r| self.id(r)) else {
+            return BTreeSet::new();
+        };
+        let mut roots = self.roots.get(&root).cloned().unwrap_or_default();
+        roots.insert(root);
+        roots
+    }
+
+    /// Declares `name` as bound at `site` to a place with these `roots`.
+    fn declare_borrower(
+        &mut self,
+        name: &str,
+        at: Span,
+        site: &str,
+        roots: &BTreeSet<String>,
+    ) -> String {
+        let id = self.declare(name);
+        let borrower = binding_key(name, at);
+        let borrows = roots.iter().map(|r| format!("&{r}{site}|{borrower}")).collect();
+        self.borrows.insert(id.clone(), borrows);
+        self.roots.insert(id.clone(), roots.clone());
+        id
+    }
+
+    /// A borrow begins where it is taken, so it does not keep that read from being the last.
+    fn end_borrows(live: &mut BTreeSet<String>, site: &str) {
+        let site = format!("{site}|");
+        live.retain(|s| !(s.starts_with('&') && s.contains(&site)));
+    }
+
+    fn is_read(set: &BTreeSet<String>, id: &str, field: Option<&str>) -> bool {
+        set.contains(id)
+            || match field {
+                Some(f) => set.contains(&format!("{id}.{f}")),
+                None => {
+                    let fields = format!("{id}.");
+                    set.range(fields.clone()..).next().is_some_and(|s| s.starts_with(&fields))
+                }
+            }
+    }
+
+    fn read(&mut self, name: &str, field: Option<&str>, at: Span, live: &mut BTreeSet<String>) {
+        let Some(id) = self.id(name) else { return };
+        let path = |base: &str| field.map_or(base.to_string(), |f| format!("{base}.{f}"));
+        let mut why = Self::borrowers(live, &id);
+        if Self::is_read(live, &id, field) {
+            why.insert(String::new());
+        }
+        if !why.is_empty() {
+            self.live_after.entry((at.line, at.col, path(name))).or_default().extend(why);
+        }
+        live.insert(path(&id));
+        live.extend(self.borrows.get(&id).into_iter().flatten().cloned());
+    }
+
+    fn kill(live: &mut BTreeSet<String>, id: &str) {
+        let fields = format!("{id}.");
+        live.retain(|s| s != id && !s.starts_with(&fields));
+    }
+
+    /// Statements run first to last but are analysed last to first, so names are resolved by a
+    /// forward walk that records the scope in force at each statement.
+    fn block(&mut self, b: &Block, mut live: BTreeSet<String>) -> BTreeSet<String> {
+        let depth = self.scopes.len();
+        let mut declared: Vec<Vec<String>> = Vec::with_capacity(b.stmts.len());
+        for stmt in &b.stmts {
+            let roots = borrowing_let(stmt).map(|(place, _)| self.roots_of(place)).unwrap_or_default();
+            self.scopes.push(BTreeMap::new());
+            declared.push(match stmt {
+                Stmt::Let { name, span, .. } => {
+                    vec![self.declare_borrower(name, *span, &borrow_site(*span), &roots)]
+                }
+                Stmt::LetTuple { bindings, .. } => {
+                    bindings.iter().map(|b| self.declare(&b.name)).collect()
+                }
+                _ => Vec::new(),
+            });
+        }
+        if let Some(tail) = &b.tail_expr {
+            live = self.expr(tail, live);
+        }
+        for (stmt, ids) in b.stmts.iter().zip(declared).rev() {
+            // The statement itself does not see what it declares.
+            self.scopes.pop();
+            for id in &ids {
+                Self::kill(&mut live, id);
+            }
+            if let Some((_, at)) = borrowing_let(stmt) {
+                Self::end_borrows(&mut live, &borrow_site(at));
+            }
+            live = self.stmt(stmt, live);
+        }
+        self.scopes.truncate(depth);
+        live
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, mut live: BTreeSet<String>) -> BTreeSet<String> {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::Expr { expr: value, .. } => {
+                self.expr(value, live)
+            }
+            Stmt::Assign { name, value, .. } => {
+                if let Some(id) = self.id(name) {
+                    Self::kill(&mut live, &id);
+                }
+                self.expr(value, live)
+            }
+            Stmt::FieldAssign { target, field, value, .. } => {
+                if let Some(id) = self.id(target) {
+                    live.remove(&format!("{id}.{field}"));
+                }
+                self.expr(value, live)
+            }
+            Stmt::IndexAssign { target, index, value, span } => {
+                if let Some(id) = self.id(target) {
+                    let why = Self::borrowers(&live, &id);
+                    if !why.is_empty() {
+                        self.live_after
+                            .entry(written_while_borrowed(target, *span))
+                            .or_default()
+                            .extend(why);
+                    }
+                    live.insert(id);
+                }
+                let live = self.expr(value, live);
+                self.expr(index, live)
+            }
+            Stmt::Return { value, .. } => self.expr(value, BTreeSet::new()),
+            Stmt::Break { .. } => self.loops.last().map(|l| l.0.clone()).unwrap_or_default(),
+            Stmt::Continue { .. } => self.loops.last().map(|l| l.1.clone()).unwrap_or_default(),
+            Stmt::If { cond, then_block, else_block, .. } => {
+                let mut before = self.block(then_block, live.clone());
+                before.extend(match else_block {
+                    Some(eb) => self.block(eb, live),
+                    None => live,
+                });
+                self.expr(cond, before)
+            }
+            Stmt::While { cond, body, .. } => self.repeated(Some(cond), body, live),
+            Stmt::Loop { body, .. } => self.repeated(None, body, live),
+            Stmt::For { var, start, end, body, .. } => {
+                self.scopes.push(BTreeMap::new());
+                self.declare(var);
+                let head = self.repeated(None, body, live);
+                self.scopes.pop();
+                let live = self.expr(end, head);
+                self.expr(start, live)
+            }
+            // `defer` cleanup runs only on abort, which this backend does not lower.
+            Stmt::Defer { body, .. } => self.block(body, live),
+            Stmt::ProofBlock { .. } | Stmt::ObsBlock { .. } => live,
+        }
+    }
+
+    /// The live set at a loop head: a fixed point, since an iteration is followed by the next.
+    fn repeated(
+        &mut self,
+        cond: Option<&Expr>,
+        body: &Block,
+        exit: BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut head = exit.clone();
+        let declared = self.declared;
+        loop {
+            self.loops.push((exit.clone(), head.clone()));
+            // Number declarations identically on every pass, or the sets would never converge.
+            self.declared = declared;
+            let mut before = self.block(body, head.clone());
+            self.loops.pop();
+            before.extend(exit.iter().cloned());
+            if let Some(cond) = cond {
+                before = self.expr(cond, before);
+            }
+            before.extend(head.iter().cloned());
+            if before == head {
+                return head;
+            }
+            head = before;
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, mut live: BTreeSet<String>) -> BTreeSet<String> {
+        if let Expr::Call { callee, .. } = e {
+            self.grows |= matches!(callee.as_str(), "vec_push" | "vec_pop");
+        }
+        match e {
+            Expr::Var(name, at) => {
+                self.read(name, None, *at, &mut live);
+                live
+            }
+            Expr::Field { base, field, span } if matches!(**base, Expr::Var(..)) => {
+                let Expr::Var(name, _) = &**base else { unreachable!("guarded") };
+                self.read(name, Some(field), *span, &mut live);
+                live
+            }
+            Expr::Region { body, .. } | Expr::Block(body) => self.block(body, live),
+            Expr::Match { scrutinee, arms, span } => self.match_(scrutinee, arms, *span, live),
+            Expr::Call { callee, args, .. }
+                if is_functional_update(callee)
+                    && args.len() > 1
+                    && reads_receiver_last(&args[0], &args[1..]) =>
+            {
+                live = self.expr(&args[0], live);
+                args[1..].iter().rev().fold(live, |live, a| self.expr(a, live))
+            }
+            Expr::MethodCall { receiver, method, args, .. }
+                if method == "set_inplace" && reads_receiver_last(receiver, args) =>
+            {
+                live = self.expr(receiver, live);
+                args.iter().rev().fold(live, |live, a| self.expr(a, live))
+            }
+            _ => operands(e)
+                .unwrap_or_default()
+                .into_iter()
+                .rev()
+                .fold(live, |live, op| self.expr(op, live)),
+        }
+    }
+
+    fn match_(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        at: Span,
+        live: BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let site = borrow_site(at);
+        let roots = self.roots_of(scrutinee);
+        let mut before = BTreeSet::new();
+        for arm in arms.iter().rev() {
+            self.scopes.push(BTreeMap::new());
+            let mut names = Vec::new();
+            pattern_vars(&arm.pattern, &mut names);
+            let ids: Vec<String> = names
+                .iter()
+                .map(|(n, at)| self.declare_borrower(n, *at, &site, &roots))
+                .collect();
+            let mut arm_live = self.expr(&arm.body, live.clone());
+            if let Some(guard) = &arm.guard {
+                arm_live.extend(before.iter().cloned());
+                arm_live = self.expr(guard, arm_live);
+            }
+            for id in &ids {
+                Self::kill(&mut arm_live, id);
+            }
+            self.scopes.pop();
+            before.extend(arm_live);
+        }
+        Self::end_borrows(&mut before, &site);
+        self.expr(scrutinee, before)
+    }
+}
+
+fn pattern_vars<'p>(pat: &'p Pattern, out: &mut Vec<(&'p str, Span)>) {
+    match pat {
+        Pattern::Var(name, at) => out.push((name, *at)),
+        Pattern::Tuple(pats, _) | Pattern::Enum { fields: pats, .. } => {
+            pats.iter().for_each(|p| pattern_vars(p, out));
+        }
+        Pattern::Struct { fields, .. } => fields.iter().for_each(|(_, p)| pattern_vars(p, out)),
+        Pattern::Wildcard(_) | Pattern::Unit(_) | Pattern::Int(..) | Pattern::Bool(..) => {}
+    }
+}
+
+// ============================================================================
 // Function Lowering (AST -> Cranelift IR)
 // ============================================================================
 
-struct FnLowerer<'a, 'b> {
+struct FnLowerer<'a, 'b, 'p> {
     builder: &'a mut FunctionBuilder<'b>,
     module: &'a mut ObjectModule,
     runtime: &'a mut RuntimeImports,
-    fn_sigs: &'a BTreeMap<String, FnSigInfo>,
+    fns: &'a mut FnTable<'p>,
     decls: &'a TypeDecls,
-    allocating_fns: &'a BTreeSet<String>,
+    alloc: &'a AllocInfo,
+    /// The concrete types of this instance's type parameters.
+    ty_params: BTreeMap<String, ClType>,
+    /// See [`Liveness`].
+    live_after: &'a BTreeMap<ReadKey, BTreeSet<String>>,
+    /// Whether an array can be reached from each variable bound so far, by [`binding_key`].
+    reaching: BTreeMap<String, bool>,
+    /// Maintain `shared` bits and copy a shared array before writing to it. Together with
+    /// [`Self::mark`] this keeps the invariant that a block with a clear bit has exactly one live
+    /// reference, so arrays keep the evaluator's value semantics.
+    cow: bool,
+    /// Set when a second reference may have been created, whether or not `cow` is on.
+    sharing: &'a mut bool,
     ptr_ty: Type,
     int_width: IntWidth,
     ret_ty: ClType,
     sret_ptr: Option<Value>,
     fn_scope_mark: Option<Value>,
-    scopes: Vec<BTreeMap<String, (ClType, VarSlot)>>,
+    scopes: Vec<BTreeMap<String, Local>>,
     loop_stack: Vec<LoopFrame>,
     terminated: bool,
     overflow_trap: bool,
     proven_no_overflow: &'a BTreeSet<String>,
 }
 
-impl FnLowerer<'_, '_> {
+impl<'p> FnLowerer<'_, '_, 'p> {
     fn int_ir_ty(&self) -> Type {
         int_ir_type(self.int_width)
     }
@@ -1977,20 +2896,23 @@ impl FnLowerer<'_, '_> {
         self.scopes.pop();
     }
 
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
     fn lookup_var(&self, name: &str) -> Option<(ClType, VarSlot)> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(entry) = scope.get(name) {
-                return Some(entry.clone());
-            }
-        }
-        None
+        self.local(name).map(|l| (l.ty.clone(), l.slot.clone()))
+    }
+
+    fn resolve(&self, ty: &TypeExpr) -> Result<ClType, String> {
+        self.decls.resolve_in(ty, &self.ty_params)
     }
 
     fn current_array_var_names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         for scope in &self.scopes {
-            for (k, (ty, _)) in scope {
-                if ty.contains_array() {
+            for (k, local) in scope {
+                if local.ty.contains_ptr() {
                     names.insert(k.clone());
                 }
             }
@@ -2001,9 +2923,9 @@ impl FnLowerer<'_, '_> {
     fn current_outer_array_slots(&self) -> Vec<(ClType, VarSlot)> {
         let mut slots = Vec::new();
         for scope in &self.scopes {
-            for (ty, slot) in scope.values() {
-                if ty.contains_array() {
-                    slots.push((ty.clone(), slot.clone()));
+            for local in scope.values() {
+                if local.ty.contains_ptr() {
+                    slots.push((local.ty.clone(), local.slot.clone()));
                 }
             }
         }
@@ -2066,7 +2988,7 @@ impl FnLowerer<'_, '_> {
         let mut keep_ptrs = Vec::new();
         for (ty, slot) in outer_slots {
             let val = self.read_slot(slot);
-            val.collect_array_ptrs(ty, &mut keep_ptrs);
+            val.collect_block_ptrs(ty, &mut keep_ptrs);
         }
         self.emit_scope_release_keep_ptrs(mark, &keep_ptrs)
     }
@@ -2076,7 +2998,7 @@ impl FnLowerer<'_, '_> {
             return Ok(());
         };
         let mut keep_ptrs = Vec::new();
-        ret_val.collect_array_ptrs(&self.ret_ty, &mut keep_ptrs);
+        ret_val.collect_block_ptrs(&self.ret_ty, &mut keep_ptrs);
         self.emit_scope_release_keep_ptrs(mark, &keep_ptrs)
     }
 
@@ -2089,7 +3011,8 @@ impl FnLowerer<'_, '_> {
             | ClType::U64
             | ClType::Int
             | ClType::Float
-            | ClType::Array(_) => {
+            | ClType::Array(_)
+            | ClType::Boxed { .. } => {
                 let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
                 let var = self.builder.declare_var(ir_ty);
                 Ok(VarSlot::Scalar(var))
@@ -2133,14 +3056,20 @@ impl FnLowerer<'_, '_> {
         }
     }
 
-    fn declare_binding(&mut self, name: &str, ty: ClType, val: &ClVal) -> Result<(), String> {
+    fn declare_binding(
+        &mut self,
+        name: &str,
+        ty: ClType,
+        val: &ClVal,
+        owned: bool,
+    ) -> Result<(), String> {
         if name == "_" {
             return Ok(());
         }
         let slot = self.alloc_slot(&ty)?;
         self.write_slot(&slot, val)?;
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), (ty, slot));
+            scope.insert(name.to_string(), Local { ty, slot, owned });
         }
         Ok(())
     }
@@ -2171,8 +3100,7 @@ impl FnLowerer<'_, '_> {
     fn lower_fn(
         &mut self,
         f: &FnDecl,
-        param_tys: &[ClType],
-        uses_sret: bool,
+        sig: &FnSigInfo,
         needs_scope_mark: bool,
     ) -> Result<(), String> {
         let entry_block = self.builder.create_block();
@@ -2190,21 +3118,21 @@ impl FnLowerer<'_, '_> {
 
         // Bind function parameters from entry block params (skipping hidden sret pointer if present).
         let block_params: Vec<Value> = self.builder.block_params(entry_block).to_vec();
-        let abi_params = if uses_sret {
+        let abi_params = if sig.uses_sret {
             self.sret_ptr = Some(block_params[0]);
             &block_params[1..]
         } else {
             &block_params[..]
         };
         let mut flat_param_tys = Vec::new();
-        for p_ty in param_tys {
+        for p_ty in &sig.param_tys {
             p_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut flat_param_tys);
         }
         let joined_params = join_abi_values(self.builder, &flat_param_tys, abi_params)?;
         let mut cursor = 0usize;
-        for (p, p_ty) in f.params.iter().zip(param_tys.iter()) {
+        for ((p, p_ty), owned) in f.params.iter().zip(&sig.param_tys).zip(&sig.owned_params) {
             let val = ClVal::unflatten(p_ty, &joined_params, &mut cursor)?;
-            self.declare_binding(&p.name, p_ty.clone(), &val)?;
+            self.declare_binding(&p.name, p_ty.clone(), &val, *owned)?;
         }
 
         let tail = self.lower_block(&f.body, Some(&self.ret_ty.clone()))?;
@@ -2237,7 +3165,9 @@ impl FnLowerer<'_, '_> {
             ))),
             ClType::U64 => Ok(ClVal::Scalar(self.builder.ins().iconst(types::I64, 0))),
             ClType::Float => Ok(ClVal::Scalar(self.builder.ins().f64const(0.0))),
-            ClType::Array(_) => Ok(ClVal::Scalar(self.builder.ins().iconst(self.ptr_ty, 0))),
+            ClType::Array(_) | ClType::Boxed { .. } => {
+                Ok(ClVal::Scalar(self.builder.ins().iconst(self.ptr_ty, 0)))
+            }
             ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
@@ -2414,19 +3344,29 @@ impl FnLowerer<'_, '_> {
                 grade,
                 ty,
                 value,
+                span,
                 ..
             } => {
                 if grade.is_erased() || ty.as_ref().is_some_and(TypeExpr::is_view) {
                     return Ok(());
                 }
                 let hint = match ty {
-                    Some(t) => Some(self.decls.resolve(t)?),
+                    Some(t) => Some(self.resolve(t)?),
                     None => None,
                 };
-                let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
+                let local_place = borrowing_let(stmt)
+                    .and_then(|(place, _)| place_root(place))
+                    .is_some_and(|root| self.local(root).is_some());
+                let (val_ty, val, owned) = if local_place {
+                    self.lower_place(value)?
+                } else {
+                    let (ty, val) = self.lower_expr(value, hint.as_ref())?;
+                    (ty, val, true)
+                };
                 let target_ty = hint.unwrap_or_else(|| val_ty.clone());
                 let coerced = self.coerce_val(val, &val_ty, &target_ty)?;
-                self.declare_binding(name, target_ty, &coerced)
+                self.note_binding(name, *span, &target_ty);
+                self.declare_binding(name, target_ty, &coerced, owned)
             }
             Stmt::LetTuple {
                 bindings,
@@ -2439,7 +3379,7 @@ impl FnLowerer<'_, '_> {
                     return Ok(());
                 }
                 let hint = match ty {
-                    Some(t) => Some(self.decls.resolve(t)?),
+                    Some(t) => Some(self.resolve(t)?),
                     None => None,
                 };
                 let (val_ty, val) = self.lower_expr(value, hint.as_ref())?;
@@ -2453,7 +3393,7 @@ impl FnLowerer<'_, '_> {
                     }
                 };
                 for ((b, et), ev) in bindings.iter().zip(elem_tys).zip(elem_vals) {
-                    self.declare_binding(&b.name, et, &ev)?;
+                    self.declare_binding(&b.name, et, &ev, true)?;
                 }
                 Ok(())
             }
@@ -2461,11 +3401,8 @@ impl FnLowerer<'_, '_> {
                 let (var_ty, slot) = self
                     .lookup_var(target)
                     .ok_or_else(|| format!("field assign to unknown variable `{target}`"))?;
-                let (
-                    ClType::Nominal { shape: Shape::Struct(names), layout, .. },
-                    VarSlot::Tuple(slots),
-                ) = (&var_ty, &slot)
-                else {
+                let flat = self.decls.unfold(&var_ty)?;
+                let ClType::Nominal { shape: Shape::Struct(names), layout, .. } = &flat else {
                     return Err(format!("field assign on non-struct `{target}`"));
                 };
                 let idx = names
@@ -2474,7 +3411,14 @@ impl FnLowerer<'_, '_> {
                     .ok_or_else(|| format!("`{target}` has no field `{field}`"))?;
                 let (val_ty, val) = self.lower_expr(value, Some(&layout[idx]))?;
                 let coerced = self.coerce_val(val, &val_ty, &layout[idx])?;
-                self.write_slot(&slots[idx], &coerced)
+                if let VarSlot::Tuple(slots) = &slot {
+                    return self.write_slot(&slots[idx], &coerced);
+                }
+                let old = self.read_slot(&slot);
+                let mut fields = self.unboxed_fields(&var_ty, &old, true)?;
+                fields[idx] = coerced;
+                let updated = self.boxed(&var_ty, fields)?;
+                self.write_slot(&slot, &updated)
             }
             Stmt::Assign { name, value, .. } => {
                 let (var_ty, slot) = self
@@ -2488,7 +3432,7 @@ impl FnLowerer<'_, '_> {
                 target,
                 index,
                 value,
-                ..
+                span,
             } => {
                 let (arr_ty, slot) = self
                     .lookup_var(target)
@@ -2501,11 +3445,20 @@ impl FnLowerer<'_, '_> {
                         ));
                     }
                 };
-                let arr_ptr = self.read_slot(&slot).as_scalar()?;
                 let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
                 let idx_s = idx_val.as_scalar()?;
                 let (val_ty, val) = self.lower_expr(value, Some(&elem_ty))?;
                 let coerced = self.coerce_val(val, &val_ty, &elem_ty)?;
+                let held = self.read_slot(&slot);
+                if !self.local(target).is_some_and(|l| l.owned)
+                    || self.is_live_after(&written_while_borrowed(target, *span))
+                {
+                    self.mark(&arr_ty, &held)?;
+                }
+                let arr_ptr = self.writable(held.as_scalar()?)?;
+                if self.cow {
+                    self.write_slot(&slot, &ClVal::Scalar(arr_ptr))?;
+                }
                 self.emit_array_store(arr_ptr, idx_s, &idx_ty, &elem_ty, &coerced)
             }
             Stmt::Return { value, .. } => {
@@ -2565,7 +3518,7 @@ impl FnLowerer<'_, '_> {
             Stmt::While { cond, body, .. } => {
                 let outer_arr_names = self.current_array_var_names();
                 let body_allocs = self.fn_scope_mark.is_some()
-                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                    && block_may_alloc(body, self.alloc);
                 let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
                 {
                     self.current_outer_array_slots()
@@ -2627,7 +3580,7 @@ impl FnLowerer<'_, '_> {
             } => {
                 let outer_arr_names = self.current_array_var_names();
                 let body_allocs = self.fn_scope_mark.is_some()
-                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                    && block_may_alloc(body, self.alloc);
                 let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
                 {
                     self.current_outer_array_slots()
@@ -2674,7 +3627,8 @@ impl FnLowerer<'_, '_> {
                 if var != "_"
                     && let Some(scope) = self.scopes.last_mut()
                 {
-                    scope.insert(var.clone(), (ClType::Int, VarSlot::Scalar(iter_var)));
+                    let slot = VarSlot::Scalar(iter_var);
+                    scope.insert(var.clone(), Local { ty: ClType::Int, slot, owned: true });
                 }
                 self.loop_stack.push(LoopFrame {
                     continue_blk: step_cl,
@@ -2710,7 +3664,7 @@ impl FnLowerer<'_, '_> {
             Stmt::Loop { body, .. } => {
                 let outer_arr_names = self.current_array_var_names();
                 let body_allocs = self.fn_scope_mark.is_some()
-                    && block_may_alloc(body, self.allocating_fns, self.fn_sigs);
+                    && block_may_alloc(body, self.alloc);
                 let outer_array_slots = if body_allocs && block_assigns_any(body, &outer_arr_names)
                 {
                     self.current_outer_array_slots()
@@ -2817,28 +3771,29 @@ impl FnLowerer<'_, '_> {
                 Ok((ClType::Float, ClVal::Scalar(v)))
             }
             Expr::Var(name, _) => {
-                let Some((ty, slot)) = self.lookup_var(name) else {
+                if self.local(name).is_none() {
                     if self.is_enum_path(name) {
                         return self.lower_enum_ctor(name, &[], hint);
                     }
                     return Err(format!("unknown variable `{name}` in Cranelift lowering"));
-                };
-                let val = self.read_slot(&slot);
-                Ok((ty, val))
+                }
+                self.lower_place_value(expr)
             }
             Expr::Match { scrutinee, arms, .. } => self.lower_match(scrutinee, arms, hint),
             Expr::StructLit { name, fields, base, .. } => {
-                let ty = self.nominal_type(name, hint)?;
-                let ClType::Nominal { shape: Shape::Struct(names), layout, .. } = &ty else {
+                let ty = match self.nominal_type(name, hint) {
+                    Ok(ty) => ty,
+                    Err(e) => self.infer(expr, true).ok_or(e)?,
+                };
+                let flat = self.decls.unfold(&ty)?;
+                let ClType::Nominal { shape: Shape::Struct(names), layout, .. } = &flat else {
                     return Err(format!("`{name}` is not a struct"));
                 };
                 let mut vals: Vec<Option<ClVal>> = match base {
                     Some(b) => {
                         let (b_ty, b_val) = self.lower_expr(b, Some(&ty))?;
-                        match self.coerce_val(b_val, &b_ty, &ty)? {
-                            ClVal::Tuple(vs) => vs.into_iter().map(Some).collect(),
-                            other => return Err(format!("struct base lowered to `{other:?}`")),
-                        }
+                        let b_val = self.coerce_val(b_val, &b_ty, &ty)?;
+                        self.unboxed_fields(&ty, &b_val, true)?.into_iter().map(Some).collect()
                     }
                     None => vec![None; layout.len()],
                 };
@@ -2855,7 +3810,8 @@ impl FnLowerer<'_, '_> {
                     .zip(names)
                     .map(|(v, n)| v.ok_or_else(|| format!("struct `{name}` literal omits `{n}`")))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((ty, ClVal::Tuple(vals)))
+                let val = self.boxed(&ty, vals)?;
+                Ok((ty, val))
             }
             Expr::Unary { op, operand, .. } => {
                 let (ty, val) = self.lower_expr(operand, hint)?;
@@ -2900,28 +3856,14 @@ impl FnLowerer<'_, '_> {
                 let proven = self.proven_no_overflow.contains(&no_overflow_key(expr));
                 self.lower_binary(*op, lhs, rhs, hint, proven)
             }
-            Expr::Call { callee, args, .. } => self.lower_call(callee, args, hint),
+            Expr::Call { callee, args, .. } => self.lower_call(expr, callee, args, hint),
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
                 ..
-            } => self.lower_method_call(receiver, method, args),
-            Expr::Index { base, index, .. } => {
-                let (base_ty, base_val) = self.lower_expr(base, None)?;
-                let elem_ty = match base_ty {
-                    ClType::Array(et) => *et,
-                    other => {
-                        return Err(format!(
-                            "cannot index into non-Array type `{other:?}` in Cranelift backend"
-                        ));
-                    }
-                };
-                let arr_ptr = base_val.as_scalar()?;
-                let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
-                let loaded = self.emit_array_load(arr_ptr, idx_val.as_scalar()?, &idx_ty, &elem_ty)?;
-                Ok((elem_ty, loaded))
-            }
+            } => self.lower_method_call(expr, receiver, method, args),
+            Expr::Index { .. } | Expr::Field { .. } => self.lower_place_value(expr),
             Expr::Tuple(elems, _) => {
                 let hint_elems = match hint {
                     Some(ClType::Tuple(ts)) if ts.len() == elems.len() => Some(ts.as_slice()),
@@ -2936,36 +3878,6 @@ impl FnLowerer<'_, '_> {
                     vals.push(v);
                 }
                 Ok((ClType::Tuple(tys), ClVal::Tuple(vals)))
-            }
-            Expr::Field { base, field, .. } => {
-                let (base_ty, base_val) = self.lower_expr(base, None)?;
-                match (base_ty, base_val) {
-                    (ClType::Tuple(ts), ClVal::Tuple(vs)) => {
-                        let idx: usize = field.parse().map_err(|_| {
-                            format!("invalid tuple field `.{field}` in Cranelift backend")
-                        })?;
-                        if idx >= ts.len() || idx >= vs.len() {
-                            return Err(format!(
-                                "tuple field `.{idx}` out of bounds (len {})",
-                                ts.len()
-                            ));
-                        }
-                        Ok((ts[idx].clone(), vs[idx].clone()))
-                    }
-                    (
-                        ClType::Nominal { name, shape: Shape::Struct(names), layout },
-                        ClVal::Tuple(vs),
-                    ) => {
-                        let idx = names
-                            .iter()
-                            .position(|n| n == field)
-                            .ok_or_else(|| format!("struct `{name}` has no field `{field}`"))?;
-                        Ok((layout[idx].clone(), vs[idx].clone()))
-                    }
-                    (other, _) => Err(format!(
-                        "unsupported field access `.{field}` on `{other:?}` in Cranelift backend"
-                    )),
-                }
             }
             Expr::ArrayLit(elems, _) => {
                 let elem_hint = match hint {
@@ -2985,14 +3897,7 @@ impl FnLowerer<'_, '_> {
                 }
                 let final_elem_ty = elem_ty.unwrap_or(ClType::Int);
                 let len_val = self.builder.ins().iconst(types::I64, elems.len() as i64);
-                let esz_val = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, final_elem_ty.elem_size_bytes(self.int_width));
-                let alloc_id = self.runtime.array_alloc(self.module)?;
-                let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
-                let call = self.builder.ins().call(alloc_ref, &[len_val, esz_val]);
-                let arr_ptr = self.builder.inst_results(call)[0];
+                let arr_ptr = self.emit_alloc(len_val, &final_elem_ty)?;
                 for (i, val) in lowered.into_iter().enumerate() {
                     let idx_v = self.builder.ins().iconst(types::I64, i as i64);
                     self.emit_array_store_unchecked(arr_ptr, idx_v, &final_elem_ty, &val)?;
@@ -3026,9 +3931,532 @@ impl FnLowerer<'_, '_> {
     /// The struct or enum `name`, with type arguments taken from `hint` when it is generic.
     fn nominal_type(&self, name: &str, hint: Option<&ClType>) -> Result<ClType, String> {
         match hint {
-            Some(h @ ClType::Nominal { name: n, .. }) if n == name => Ok(h.clone()),
-            _ => self.decls.nominal(name, &[], &mut Vec::new()),
+            Some(h @ (ClType::Nominal { name: n, .. } | ClType::Boxed { name: n, .. })) if n == name => {
+                Ok(h.clone())
+            }
+            _ => self.decls.nominal(name, &[]),
         }
+    }
+
+    /// The static type of `e` as far as it is evident without an expected type. With `literals`,
+    /// integer literals count as `Int`; otherwise their type is left open.
+    fn infer(&self, e: &Expr, literals: bool) -> Option<ClType> {
+        match e {
+            Expr::Unit(_) => Some(ClType::Unit),
+            Expr::Int(..) => literals.then_some(ClType::Int),
+            Expr::Bool(..) => Some(ClType::Bool),
+            Expr::Float(..) => Some(ClType::Float),
+            Expr::Var(name, _) => match self.local(name) {
+                Some(l) => Some(l.ty.clone()),
+                None => self.infer_ctor(name, &[], literals),
+            },
+            Expr::Unary { operand, .. } => self.infer(operand, literals),
+            Expr::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    self.infer(lhs, false).or_else(|| self.infer(rhs, literals))
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    self.infer(lhs, literals)
+                }
+                _ => Some(ClType::Bool),
+            },
+            Expr::Tuple(elems, _) => Some(ClType::Tuple(
+                elems.iter().map(|e| self.infer(e, literals)).collect::<Option<_>>()?,
+            )),
+            Expr::ArrayLit(elems, _) => {
+                Some(ClType::Array(Box::new(self.infer(elems.first()?, literals)?)))
+            }
+            Expr::StructLit { name, fields, base, .. } => {
+                if let Some(b) = base {
+                    return self.infer(b, literals);
+                }
+                let decl = self.decls.structs.get(name)?;
+                let mut bound = BTreeMap::new();
+                for (fname, e) in fields {
+                    if let (Some(f), Some(t)) =
+                        (decl.fields.iter().find(|f| f.name == *fname), self.infer(e, literals))
+                    {
+                        self.decls.unify(&f.ty, &t, &decl.type_params, &mut bound);
+                    }
+                }
+                self.instantiated(name, &decl.type_params, &bound)
+            }
+            Expr::Field { base, field, .. } => {
+                let flat = self.decls.unfold(&self.infer(base, literals)?).ok()?;
+                let i = field_index(&flat, field).ok()?;
+                match flat {
+                    ClType::Tuple(elems) | ClType::Nominal { layout: elems, .. } => elems.get(i).cloned(),
+                    _ => None,
+                }
+            }
+            Expr::Index { base, .. } => array_elem(&self.infer(base, literals)?).ok().cloned(),
+            Expr::MethodCall { receiver, method, .. } => match method.as_str() {
+                "len" => Some(ClType::Int),
+                "get" => array_elem(&self.infer(receiver, literals)?).ok().cloned(),
+                _ => self.infer(receiver, literals),
+            },
+            Expr::Call { callee, args, .. } => self.infer_call(callee, args, literals),
+            Expr::Block(b) | Expr::Region { body: b, .. } if b.stmts.is_empty() => {
+                self.infer(b.tail_expr.as_deref()?, literals)
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_call(&self, callee: &str, args: &[Expr], literals: bool) -> Option<ClType> {
+        let arg = |i: usize| args.get(i).and_then(|a| self.infer(a, literals));
+        match callee {
+            "sqrt_f64" | "abs_f64" | "int_to_float" => Some(ClType::Float),
+            "float_to_int" | "Array::len" | "vec_len" => Some(ClType::Int),
+            "declassify_ct" | "Array::clone" | "vec_push" | "vec_set" => arg(0),
+            "Array::fill" => Some(ClType::Array(Box::new(arg(1)?))),
+            "vec_get" => array_elem(&arg(0)?).ok().cloned(),
+            "vec_pop" => {
+                let arr = arg(0)?;
+                let elem = array_elem(&arr).ok()?.clone();
+                Some(ClType::Tuple(vec![arr, elem]))
+            }
+            "carry_split" | "carry_split_signed" => {
+                Some(ClType::Tuple(vec![ClType::Int, ClType::Int]))
+            }
+            _ => {
+                if self.is_enum_path(callee) {
+                    return self.infer_ctor(callee, args, literals);
+                }
+                let f = *self.fns.decls.get(callee)?;
+                if f.type_params.is_empty() {
+                    return Some(self.fns.sigs.get(callee)?.ret_ty.clone());
+                }
+                let mut bound = BTreeMap::new();
+                self.bind_from_args(f, args, literals, &mut bound);
+                self.decls.resolve_in(&f.ret_ty, &bound).ok()
+            }
+        }
+    }
+
+    fn infer_ctor(&self, path: &str, args: &[Expr], literals: bool) -> Option<ClType> {
+        let (owner, variant) = path.rsplit_once("::")?;
+        let decl = self.decls.enums.get(owner)?;
+        let fields = &decl.variants.iter().find(|v| v.name == variant)?.fields;
+        let mut bound = BTreeMap::new();
+        for (f, a) in fields.iter().zip(args) {
+            if let Some(t) = self.infer(a, literals) {
+                self.decls.unify(f, &t, &decl.type_params, &mut bound);
+            }
+        }
+        self.instantiated(owner, &decl.type_params, &bound)
+    }
+
+    fn instantiated(
+        &self,
+        name: &str,
+        type_params: &[String],
+        bound: &BTreeMap<String, ClType>,
+    ) -> Option<ClType> {
+        let args: Vec<ClType> =
+            type_params.iter().map(|p| bound.get(p).cloned()).collect::<Option<_>>()?;
+        self.decls.nominal(name, &args).ok()
+    }
+
+    fn bind_from_args(
+        &self,
+        f: &FnDecl,
+        args: &[Expr],
+        literals: bool,
+        bound: &mut BTreeMap<String, ClType>,
+    ) {
+        for (p, a) in f.params.iter().zip(args) {
+            if let Some(t) = self.infer(a, literals) {
+                self.decls.unify(&p.ty, &t, &f.type_params, bound);
+            }
+        }
+    }
+
+    /// Lowers the arguments of a call to a user function, picking the instance to call when it is
+    /// generic: type arguments come from the arguments' types, then from the expected result,
+    /// then from literals.
+    fn lower_fn_args(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        hint: Option<&ClType>,
+    ) -> Result<(FnSigInfo, Vec<Value>), String> {
+        let f: &'p FnDecl = self
+            .fns
+            .decls
+            .get(callee)
+            .copied()
+            .ok_or_else(|| format!("unknown function `{callee}` in Cranelift backend"))?;
+        if f.params.len() != args.len() {
+            return Err(format!(
+                "function `{callee}` expects {} arg(s), got {}",
+                f.params.len(),
+                args.len()
+            ));
+        }
+        let mut bound = BTreeMap::new();
+        if !f.type_params.is_empty() {
+            self.bind_from_args(f, args, false, &mut bound);
+            if let Some(h) = hint {
+                self.decls.unify(&f.ret_ty, h, &f.type_params, &mut bound);
+            }
+            self.bind_from_args(f, args, true, &mut bound);
+        }
+        let mut flat = Vec::new();
+        for (i, (arg, p)) in args.iter().zip(&f.params).enumerate() {
+            let known = self.decls.resolve_in(&p.ty, &bound);
+            let hint = known.as_ref().ok();
+            let (at, av) = if param_is_owned(p) {
+                self.lower_expr(arg, hint)?
+            } else {
+                self.lower_borrow(arg, &args[i + 1..], hint)?
+            };
+            let param_ty = match known {
+                Ok(t) => t,
+                Err(_) => {
+                    self.decls.unify(&p.ty, &at, &f.type_params, &mut bound);
+                    self.decls.resolve_in(&p.ty, &bound)?
+                }
+            };
+            self.coerce_val(av, &at, &param_ty)?.flatten_values(&mut flat);
+        }
+        let sig = if f.type_params.is_empty() {
+            self.fns.sigs[callee].clone()
+        } else {
+            if let Some(p) = f.type_params.iter().find(|p| !bound.contains_key(*p)) {
+                return Err(format!(
+                    "cannot infer type parameter `{p}` of generic function `{callee}` here in the \
+                     Cranelift backend; annotate the binding or an argument"
+                ));
+            }
+            self.fns.instance(self.module, self.decls, f, bound)?
+        };
+        Ok((sig, flat))
+    }
+
+    /// Lowers `v` and the operands of `vec_push(v, x)`, `vec_set(v, i, x)` or
+    /// `v.set_inplace(i, x)`; the last operand is the element.
+    fn lower_update_operands(
+        &mut self,
+        receiver: &Expr,
+        rest: &[Expr],
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, Value, Vec<TypedVal>), String> {
+        let receiver_last = reads_receiver_last(receiver, rest);
+        let before = if receiver_last { None } else { Some(self.lower_expr(receiver, hint)?) };
+        let arr_ty = match &before {
+            Some((ty, _)) => ty.clone(),
+            None => self.infer(receiver, true).ok_or("unknown vector in Cranelift backend")?,
+        };
+        let elem_ty = array_elem(&arr_ty)?;
+        let mut operands = Vec::with_capacity(rest.len());
+        for (i, e) in rest.iter().enumerate() {
+            let want = if i + 1 == rest.len() { elem_ty } else { &ClType::Int };
+            let (ty, val) = self.lower_expr(e, Some(want))?;
+            operands.push(if i + 1 == rest.len() {
+                (elem_ty.clone(), self.coerce_val(val, &ty, elem_ty)?)
+            } else {
+                (ty, val)
+            });
+        }
+        let (_, val) = match before {
+            Some(lowered) => lowered,
+            None => self.lower_expr(receiver, hint)?,
+        };
+        Ok((arr_ty, val.as_scalar()?, operands))
+    }
+
+    fn is_live_after(&self, key: &ReadKey) -> bool {
+        self.live_after.get(key).is_some_and(|why| {
+            why.iter().any(|b| b.is_empty() || self.reaching.get(b).copied().unwrap_or(true))
+        })
+    }
+
+    fn note_binding(&mut self, name: &str, at: Span, ty: &ClType) {
+        self.reaching.insert(binding_key(name, at), self.decls.reaches_array(ty));
+    }
+
+    /// Lowers a place expression without creating a reference. The flag says whether the result
+    /// is the storage's only reference left (the variable it came from is not read again), i.e.
+    /// whether the caller may take it over.
+    fn lower_place(&mut self, e: &Expr) -> Result<(ClType, ClVal, bool), String> {
+        match e {
+            Expr::Var(name, at) if self.local(name).is_some() => {
+                let Local { ty, slot, owned } = self.local(name).expect("guarded").clone();
+                let owned = owned && !self.is_live_after(&(at.line, at.col, name.clone()));
+                Ok((ty, self.read_slot(&slot), owned))
+            }
+            Expr::Field { base, field, span } => {
+                let (base_ty, base_val, owned) = match &**base {
+                    Expr::Var(name, _) if self.local(name).is_some() => {
+                        let Local { ty, slot, owned } = self.local(name).expect("guarded").clone();
+                        let key = (span.line, span.col, format!("{name}.{field}"));
+                        let owned = owned && !self.is_live_after(&key);
+                        (ty, self.read_slot(&slot), owned)
+                    }
+                    _ => self.lower_place(base)?,
+                };
+                let flat = self.decls.unfold(&base_ty)?;
+                let idx = field_index(&flat, field)?;
+                let (ClType::Tuple(tys) | ClType::Nominal { layout: tys, .. }) = &flat else {
+                    return Err(format!("field access `.{field}` on `{base_ty:?}`"));
+                };
+                let val = match &base_val {
+                    ClVal::Tuple(vals) => vals[idx].clone(),
+                    _ => self.load_cell_field(base_val.as_scalar()?, &flat, idx, owned)?,
+                };
+                Ok((tys[idx].clone(), val, owned))
+            }
+            Expr::MethodCall { receiver, method, .. } if method == "borrow" => {
+                self.lower_place(receiver)
+            }
+            Expr::MethodCall { receiver, method, args, .. } if method == "get" && args.len() == 1 => {
+                self.lower_element(receiver, &args[0])
+            }
+            Expr::Index { base, index, .. } => self.lower_element(base, index),
+            Expr::Call { callee, args, .. } if callee == "vec_get" && args.len() == 2 => {
+                self.lower_element(&args[0], &args[1])
+            }
+            _ => self.lower_expr(e, None).map(|(ty, val)| (ty, val, true)),
+        }
+    }
+
+    fn lower_element(&mut self, base: &Expr, index: &Expr) -> Result<(ClType, ClVal, bool), String> {
+        let (base_ty, base_val) = self.lower_borrow(base, std::slice::from_ref(index), None)?;
+        let elem_ty = array_elem(&base_ty)?.clone();
+        let (idx_ty, idx_val) = self.lower_expr(index, Some(&ClType::Int))?;
+        let val = self.emit_array_load(base_val.as_scalar()?, idx_val.as_scalar()?, &idx_ty, &elem_ty)?;
+        Ok((elem_ty, val, false))
+    }
+
+    /// Lowers a place expression used as a value: a new reference, unless it can be taken over.
+    fn lower_place_value(&mut self, e: &Expr) -> Result<(ClType, ClVal), String> {
+        let (ty, val, owned) = self.lower_place(e)?;
+        if !owned {
+            self.mark(&ty, &val)?;
+        }
+        Ok((ty, val))
+    }
+
+    /// Lowers an operand that is only read while `rest` is evaluated and the operation performed.
+    /// If `rest` could take over (and so overwrite) the same storage, it counts as a reference.
+    fn lower_borrow(
+        &mut self,
+        e: &Expr,
+        rest: &[Expr],
+        hint: Option<&ClType>,
+    ) -> Result<(ClType, ClVal), String> {
+        match place_root(e) {
+            Some(root) if self.local(root).is_some() && !rest.iter().any(|r| self.may_move(r, root)) => {
+                self.lower_place(e).map(|(ty, val, _)| (ty, val))
+            }
+            _ => self.lower_expr(e, hint),
+        }
+    }
+
+    /// Whether evaluating `e` may read `var` as a value (rather than borrow from it) or assign it.
+    fn may_move(&self, e: &Expr, var: &str) -> bool {
+        match e {
+            Expr::Var(name, _) => {
+                name == var && self.local(name).is_none_or(|l| self.decls.reaches_array(&l.ty))
+            }
+            Expr::Field { .. } | Expr::Index { .. }
+                if self.infer(e, true).is_some_and(|t| !self.decls.reaches_array(&t)) =>
+            {
+                self.borrow_may_move(e, var)
+            }
+            Expr::Call { callee, args, .. } => args.iter().enumerate().any(|(i, a)| {
+                let borrowed = match self.fns.decls.get(callee.as_str()) {
+                    Some(f) => f.params.get(i).is_some_and(|p| !param_is_owned(p)),
+                    None => {
+                        i == 0
+                            && matches!(
+                                callee.as_str(),
+                                "Array::len" | "Array::clone" | "vec_len" | "vec_get"
+                            )
+                    }
+                };
+                if borrowed { self.borrow_may_move(a, var) } else { self.may_move(a, var) }
+            }),
+            Expr::MethodCall { receiver, method, args, .. } if method == "len" => {
+                self.borrow_may_move(receiver, var) || args.iter().any(|a| self.may_move(a, var))
+            }
+            _ => operands(e).is_none_or(|ops| ops.into_iter().any(|op| self.may_move(op, var))),
+        }
+    }
+
+    fn borrow_may_move(&self, e: &Expr, var: &str) -> bool {
+        match e {
+            Expr::Var(..) => false,
+            Expr::Field { base, .. } => self.borrow_may_move(base, var),
+            Expr::Index { base, index, .. } => {
+                self.borrow_may_move(base, var) || self.may_move(index, var)
+            }
+            _ => self.may_move(e, var),
+        }
+    }
+
+    fn call_rt(&mut self, id: FuncId, args: &[Value]) -> Vec<Value> {
+        let fref = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(fref, args);
+        self.builder.inst_results(call).to_vec()
+    }
+
+    /// The pointers in `val` through which an array can be reached.
+    fn sharable_ptrs(&self, ty: &ClType, val: &ClVal, out: &mut Vec<Value>) {
+        match (ty, val) {
+            (ClType::Tuple(ts) | ClType::Nominal { layout: ts, .. }, ClVal::Tuple(vs)) => {
+                for (t, v) in ts.iter().zip(vs) {
+                    self.sharable_ptrs(t, v, out);
+                }
+            }
+            (_, ClVal::Scalar(v)) if self.decls.reaches_array(ty) => out.push(*v),
+            _ => {}
+        }
+    }
+
+    /// Records that `val` now has a second live reference. Only the blocks it points to directly
+    /// are flagged; those further down are flagged when they are read out of a flagged one.
+    fn mark(&mut self, ty: &ClType, val: &ClVal) -> Result<(), String> {
+        let mut ptrs = Vec::new();
+        self.sharable_ptrs(ty, val, &mut ptrs);
+        *self.sharing |= !ptrs.is_empty();
+        if self.cow {
+            let id = self.runtime.mark_shared(self.module)?;
+            for ptr in ptrs {
+                self.call_rt(id, &[ptr]);
+            }
+        }
+        Ok(())
+    }
+
+    /// The array `ptr`, or a fresh copy of it if it is shared, ready to be written in place.
+    fn writable(&mut self, ptr: Value) -> Result<Value, String> {
+        if !self.cow {
+            return Ok(ptr);
+        }
+        let shared =
+            self.builder.ins().load(types::I32, MemFlagsData::trusted(), ptr, BLOCK_SHARED_OFFSET);
+        let copy = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.append_block_param(done, self.ptr_ty);
+        self.builder.set_cold_block(copy);
+        self.builder.ins().brif(shared, copy, &[], done, &[BlockArg::Value(ptr)]);
+        self.builder.seal_block(copy);
+        self.builder.switch_to_block(copy);
+        let clone = self.runtime.array_clone(self.module)?;
+        let fresh = self.call_rt(clone, &[ptr])[0];
+        self.builder.ins().jump(done, &[BlockArg::Value(fresh)]);
+        self.builder.seal_block(done);
+        self.builder.switch_to_block(done);
+        Ok(self.builder.block_params(done)[0])
+    }
+
+    /// An existing block was given a new element; if that holds block pointers, scope release must
+    /// look for live blocks in it.
+    fn note_store(&mut self, ptr: Value, elem_ty: &ClType) -> Result<(), String> {
+        if elem_ty.contains_ptr() {
+            let id = self.runtime.note_store(self.module)?;
+            self.call_rt(id, &[ptr]);
+        }
+        Ok(())
+    }
+
+    fn load_len(&mut self, ptr: Value) -> Value {
+        // A read-only load may be moved past a call that grows the vector in place.
+        let flags = if self.alloc.grows {
+            MemFlagsData::trusted()
+        } else {
+            MemFlagsData::trusted().with_readonly()
+        };
+        self.builder.ins().load(types::I64, flags, ptr, 0)
+    }
+
+    /// Allocates a zeroed block of `len` elements, describing where its elements hold pointers.
+    fn emit_alloc(&mut self, len: Value, elem_ty: &ClType) -> Result<Value, String> {
+        let size = self.builder.ins().iconst(types::I64, elem_ty.elem_size_bytes(self.int_width));
+        let offsets = elem_ty.ptr_offsets(self.int_width);
+        if offsets.is_empty() {
+            let id = self.runtime.array_alloc(self.module)?;
+            return Ok(self.call_rt(id, &[len, size])[0]);
+        }
+        let words: Vec<i32> = std::iter::once(offsets.len() as i32).chain(offsets).collect();
+        let name = words.iter().fold("qme_desc".to_string(), |n, w| format!("{n}_{w}"));
+        let bytes = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let desc = self.static_addr(&name, false, bytes)?;
+        let id = self.runtime.block_alloc(self.module)?;
+        Ok(self.call_rt(id, &[len, size, desc])[0])
+    }
+
+    fn static_addr(&mut self, name: &str, writable: bool, bytes: Vec<u8>) -> Result<Value, String> {
+        let id = self.runtime.static_data(self.module, name, writable, bytes)?;
+        let gv = self.module.declare_data_in_func(id, self.builder.func);
+        Ok(self.builder.ins().symbol_value(self.ptr_ty, gv))
+    }
+
+    /// The value of type `ty` with the given fields (for an enum, tag first): a fresh heap cell if
+    /// `ty` is recursive.
+    fn boxed(&mut self, ty: &ClType, fields: Vec<ClVal>) -> Result<ClVal, String> {
+        if !matches!(ty, ClType::Boxed { .. }) {
+            return Ok(ClVal::Tuple(fields));
+        }
+        let cell = self.decls.unfold(ty)?;
+        let one = self.builder.ins().iconst(types::I64, 1);
+        let ptr = self.emit_alloc(one, &cell)?;
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        self.emit_array_store_unchecked(ptr, zero, &cell, &ClVal::Tuple(fields))?;
+        Ok(ClVal::Scalar(ptr))
+    }
+
+    /// The inverse of [`Self::boxed`]. `owned`: `val` is given up in the process.
+    fn unboxed_fields(&mut self, ty: &ClType, val: &ClVal, owned: bool) -> Result<Vec<ClVal>, String> {
+        if let ClVal::Tuple(fields) = val {
+            return Ok(fields.clone());
+        }
+        let cell = self.decls.unfold(ty)?;
+        let ClType::Nominal { layout, .. } = &cell else {
+            return Err(format!("expected a struct or enum, got `{ty:?}`"));
+        };
+        let ptr = val.as_scalar()?;
+        (0..layout.len()).map(|i| self.load_cell_field(ptr, &cell, i, owned)).collect()
+    }
+
+    /// Field `i` of the heap cell `ptr`. When the cell is being given up (`owned`), a second
+    /// reference to the cell amounts to a second reference to the field.
+    fn load_cell_field(
+        &mut self,
+        ptr: Value,
+        cell: &ClType,
+        i: usize,
+        owned: bool,
+    ) -> Result<ClVal, String> {
+        let ClType::Nominal { layout, .. } = cell else {
+            return Err(format!("`{cell:?}` is not a heap cell"));
+        };
+        let (mut before, mut ir_tys) = (Vec::new(), Vec::new());
+        for t in &layout[..i] {
+            t.flatten_ir_types(self.ptr_ty, self.int_width, &mut before);
+        }
+        layout[i].flatten_ir_types(self.ptr_ty, self.int_width, &mut ir_tys);
+        let (offsets, _) = cell.inline_layout(self.int_width);
+        let loaded: Vec<Value> = ir_tys
+            .into_iter()
+            .zip(&offsets[before.len()..])
+            .map(|(ir_ty, off)| {
+                let at = BLOCK_HEADER_BYTES as i32 + off;
+                self.builder.ins().load(ir_ty, MemFlagsData::trusted(), ptr, at)
+            })
+            .collect();
+        let val = ClVal::unflatten(&layout[i], &loaded, &mut 0)?;
+        if owned && self.cow {
+            let mut ptrs = Vec::new();
+            self.sharable_ptrs(&layout[i], &val, &mut ptrs);
+            let id = self.runtime.inherit_shared(self.module)?;
+            for child in ptrs {
+                self.call_rt(id, &[ptr, child]);
+            }
+        }
+        Ok(val)
     }
 
     /// `Enum::Variant` or `Enum::Variant(args)`: the tag, this variant's fields, and defaults
@@ -3040,8 +4468,12 @@ impl FnLowerer<'_, '_> {
         hint: Option<&ClType>,
     ) -> Result<(ClType, ClVal), String> {
         let (owner, variant) = path.rsplit_once("::").expect("checked by is_enum_path");
-        let ty = self.nominal_type(owner, hint)?;
-        let ClType::Nominal { shape: Shape::Enum(arms), layout, .. } = &ty else {
+        let ty = match self.nominal_type(owner, hint) {
+            Ok(ty) => ty,
+            Err(e) => self.infer_ctor(path, args, true).ok_or(e)?,
+        };
+        let flat = self.decls.unfold(&ty)?;
+        let ClType::Nominal { shape: Shape::Enum(arms), layout, .. } = &flat else {
             return Err(format!("`{owner}` is not an enum"));
         };
         let (tag, arm) = arms
@@ -3051,6 +4483,17 @@ impl FnLowerer<'_, '_> {
             .ok_or_else(|| format!("enum `{owner}` has no variant `{variant}`"))?;
         if arm.arity != args.len() {
             return Err(format!("`{path}` takes {} argument(s), got {}", arm.arity, args.len()));
+        }
+        if matches!(ty, ClType::Boxed { .. }) && args.is_empty() {
+            // A static cell: a `QmeBlock` with `len` 1 and `pos` -1, then the tag.
+            let size = flat.elem_size_bytes(self.int_width);
+            let mut bytes = vec![0u8; BLOCK_HEADER_BYTES as usize + size as usize];
+            bytes[..8].copy_from_slice(&1i64.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&(size as i32).to_ne_bytes());
+            bytes[24..32].copy_from_slice(&(-1i64).to_ne_bytes());
+            bytes[32..40].copy_from_slice(&(tag as u64).to_ne_bytes());
+            let ptr = self.static_addr(&format!("qme_cell_{}::{variant}", ty.key()), true, bytes)?;
+            return Ok((ty, ClVal::Scalar(ptr)));
         }
         let mut vals = Vec::with_capacity(layout.len());
         for t in layout {
@@ -3062,37 +4505,55 @@ impl FnLowerer<'_, '_> {
             let (t, v) = self.lower_expr(arg, Some(slot_ty))?;
             vals[arm.first + i] = self.coerce_val(v, &t, slot_ty)?;
         }
-        Ok((ty, ClVal::Tuple(vals)))
+        let val = self.boxed(&ty, vals)?;
+        Ok((ty, val))
     }
 
-    /// Emits the test for `pat` against `val`, recording the variables it binds. Returns `None`
-    /// when the pattern always matches. Sub-tests read only scalars already in hand, so
-    /// evaluating them for an inactive enum variant is harmless.
+    /// Branches to `fail` unless the conditions gathered so far hold.
+    fn require(&mut self, pending: &mut Option<Value>, fail: ClBlock) {
+        if let Some(cond) = pending.take() {
+            let ok = self.builder.create_block();
+            self.builder.ins().brif(cond, ok, &[], fail, &[]);
+            self.builder.seal_block(ok);
+            self.builder.switch_to_block(ok);
+        }
+    }
+
+    /// Emits the test for `pat` against `val`, recording the variables it binds. Conditions accumulate in `pending`: tests read only scalars already in hand,
+    /// so evaluating them for an inactive enum variant is harmless. A heap cell is different: its
+    /// pointer is meaningful only once everything before it has been checked, so those conditions
+    /// are branched on first.
+    #[allow(clippy::too_many_arguments)]
     fn pattern_test(
         &mut self,
         pat: &Pattern,
         ty: &ClType,
         val: &ClVal,
-        binds: &mut Vec<(String, ClType, ClVal)>,
-    ) -> Result<Option<Value>, String> {
+        owned: bool,
+        pending: &mut Option<Value>,
+        fail: ClBlock,
+        binds: &mut Vec<Bind>,
+    ) -> Result<(), String> {
         let mismatch = || format!("pattern `{pat:?}` does not fit a value of type `{ty:?}`");
-        let mut conds: Vec<Value> = Vec::new();
-        match pat {
-            Pattern::Wildcard(_) | Pattern::Unit(_) => {}
-            Pattern::Var(name, _) => {
+        let cond = match pat {
+            Pattern::Wildcard(_) | Pattern::Unit(_) => return Ok(()),
+            Pattern::Var(name, at) => {
                 if name != "_" {
-                    binds.push((name.clone(), ty.clone(), val.clone()));
+                    self.note_binding(name, *at, ty);
+                    let local = (ty.clone(), val.clone());
+                    binds.push(Bind { name: name.clone(), local, owned });
                 }
+                return Ok(());
             }
             Pattern::Int(n, _) => {
                 let scalar = val.as_scalar()?;
                 let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
                 let want = emit_int_const(self.builder, ir_ty, *n);
-                conds.push(self.builder.ins().icmp(IntCC::Equal, scalar, want));
+                self.builder.ins().icmp(IntCC::Equal, scalar, want)
             }
             Pattern::Bool(b, _) => {
                 let scalar = val.as_scalar()?;
-                conds.push(self.builder.ins().icmp_imm_u(IntCC::Equal, scalar, i64::from(*b)));
+                self.builder.ins().icmp_imm_u(IntCC::Equal, scalar, i64::from(*b))
             }
             Pattern::Tuple(pats, _) => {
                 let (ClType::Tuple(ts), ClVal::Tuple(vs)) = (ty, val) else {
@@ -3102,24 +4563,25 @@ impl FnLowerer<'_, '_> {
                     return Err(mismatch());
                 }
                 for ((p, t), v) in pats.iter().zip(ts).zip(vs) {
-                    conds.extend(self.pattern_test(p, t, v, binds)?);
+                    self.pattern_test(p, t, v, owned, pending, fail, binds)?;
                 }
+                return Ok(());
             }
             Pattern::Struct { fields, .. } => {
-                let (ClType::Nominal { shape: Shape::Struct(names), layout, .. }, ClVal::Tuple(vs)) =
-                    (ty, val)
-                else {
+                let flat = self.decls.unfold(ty)?;
+                let ClType::Nominal { shape: Shape::Struct(names), .. } = &flat else {
                     return Err(mismatch());
                 };
-                for (fname, p) in fields {
-                    let idx = names.iter().position(|n| n == fname).ok_or_else(mismatch)?;
-                    conds.extend(self.pattern_test(p, &layout[idx], &vs[idx], binds)?);
-                }
+                let fields = fields
+                    .iter()
+                    .map(|(n, p)| Some((names.iter().position(|m| m == n)?, p)))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(mismatch)?;
+                return self.field_tests(&fields, &flat, val, owned, pending, fail, binds);
             }
             Pattern::Enum { variant, fields, .. } => {
-                let (ClType::Nominal { shape: Shape::Enum(arms), layout, .. }, ClVal::Tuple(vs)) =
-                    (ty, val)
-                else {
+                let flat = self.decls.unfold(ty)?;
+                let ClType::Nominal { shape: Shape::Enum(arms), .. } = &flat else {
                     return Err(mismatch());
                 };
                 let (tag, arm) = arms
@@ -3130,14 +4592,60 @@ impl FnLowerer<'_, '_> {
                 if arm.arity != fields.len() {
                     return Err(mismatch());
                 }
-                let have = vs[0].as_scalar()?;
-                conds.push(self.builder.ins().icmp_imm_u(IntCC::Equal, have, tag as i64));
-                for (i, p) in fields.iter().enumerate() {
-                    conds.extend(self.pattern_test(p, &layout[arm.first + i], &vs[arm.first + i], binds)?);
-                }
+                let have = match val {
+                    ClVal::Tuple(vs) => vs[0].as_scalar()?,
+                    _ => {
+                        self.require(pending, fail);
+                        self.load_cell_field(val.as_scalar()?, &flat, 0, false)?.as_scalar()?
+                    }
+                };
+                let is_variant = self.builder.ins().icmp_imm_u(IntCC::Equal, have, tag as i64);
+                self.also_require(pending, is_variant);
+                let fields: Vec<_> =
+                    fields.iter().enumerate().map(|(i, p)| (arm.first + i, p)).collect();
+                return self.field_tests(&fields, &flat, val, owned, pending, fail, binds);
             }
+        };
+        self.also_require(pending, cond);
+        Ok(())
+    }
+
+    fn also_require(&mut self, pending: &mut Option<Value>, cond: Value) {
+        *pending = Some(match *pending {
+            Some(prev) => self.builder.ins().band(prev, cond),
+            None => cond,
+        });
+    }
+
+    /// Tests patterns against fields (by layout index) of a struct or enum variant.
+    #[allow(clippy::too_many_arguments)]
+    fn field_tests(
+        &mut self,
+        fields: &[(usize, &Pattern)],
+        flat: &ClType,
+        val: &ClVal,
+        owned: bool,
+        pending: &mut Option<Value>,
+        fail: ClBlock,
+        binds: &mut Vec<Bind>,
+    ) -> Result<(), String> {
+        let ClType::Nominal { layout, .. } = flat else {
+            return Err(format!("`{flat:?}` has no fields"));
+        };
+        for (i, p) in fields {
+            if matches!(p, Pattern::Wildcard(_)) {
+                continue;
+            }
+            let field = match val {
+                ClVal::Tuple(vs) => vs[*i].clone(),
+                _ => {
+                    self.require(pending, fail);
+                    self.load_cell_field(val.as_scalar()?, flat, *i, owned)?
+                }
+            };
+            self.pattern_test(p, &layout[*i], &field, owned, pending, fail, binds)?;
         }
-        Ok(conds.into_iter().reduce(|a, b| self.builder.ins().band(a, b)))
+        Ok(())
     }
 
     /// `match`: arms are tried in order; each arm's value flows to a merge block. The checker
@@ -3148,27 +4656,26 @@ impl FnLowerer<'_, '_> {
         arms: &[MatchArm],
         hint: Option<&ClType>,
     ) -> Result<(ClType, ClVal), String> {
-        let (s_ty, s_val) = self.lower_expr(scrutinee, None)?;
+        let (s_ty, s_val, owned) = match place_root(scrutinee) {
+            Some(root) if self.local(root).is_some() => self.lower_place(scrutinee)?,
+            _ => self.lower_expr(scrutinee, None).map(|(ty, val)| (ty, val, true))?,
+        };
         let merge = self.builder.create_block();
         let mut merged_ty: Option<ClType> = hint.cloned();
         let mut merge_has_params = false;
         let mut any_falls = false;
 
         for arm in arms {
-            let mut binds = Vec::new();
-            let test = self.pattern_test(&arm.pattern, &s_ty, &s_val, &mut binds)?;
-            let body_blk = self.builder.create_block();
             let next_blk = self.builder.create_block();
-            match test {
-                Some(cond) => self.builder.ins().brif(cond, body_blk, &[], next_blk, &[]),
-                None => self.builder.ins().jump(body_blk, &[]),
-            };
-            self.builder.seal_block(body_blk);
-            self.builder.switch_to_block(body_blk);
+            let (mut pending, mut binds) = (None, Vec::new());
+            // A guard that takes over a field and then fails would leave nothing for later arms.
+            let owned = owned && arm.guard.is_none();
+            self.pattern_test(&arm.pattern, &s_ty, &s_val, owned, &mut pending, next_blk, &mut binds)?;
+            self.require(&mut pending, next_blk);
             self.terminated = false;
             self.push_scope();
-            for (name, ty, val) in binds {
-                self.declare_binding(&name, ty, &val)?;
+            for Bind { name, local: (ty, val), owned } in binds {
+                self.declare_binding(&name, ty, &val, owned)?;
             }
             if let Some(guard) = &arm.guard {
                 let (g_ty, g_val) = self.lower_expr(guard, Some(&ClType::Bool))?;
@@ -3679,6 +5186,7 @@ impl FnLowerer<'_, '_> {
 
     fn lower_call(
         &mut self,
+        call: &Expr,
         callee: &str,
         args: &[Expr],
         hint: Option<&ClType>,
@@ -3735,14 +5243,12 @@ impl FnLowerer<'_, '_> {
                 let (init_ty, init_val) = self.lower_expr(&args[1], elem_hint.as_ref())?;
                 let target_elem_ty = elem_hint.unwrap_or_else(|| init_ty.clone());
                 let coerced_init = self.coerce_val(init_val, &init_ty, &target_elem_ty)?;
-                if matches!(target_elem_ty, ClType::Tuple(_) | ClType::Nominal { .. }) {
-                    // No runtime fill routine for aggregates: allocate, then store in a loop.
-                    let esz = target_elem_ty.elem_size_bytes(self.int_width);
-                    let esz_val = self.builder.ins().iconst(types::I64, esz);
-                    let alloc_id = self.runtime.array_alloc(self.module)?;
-                    let alloc_ref = self.module.declare_func_in_func(alloc_id, self.builder.func);
-                    let call = self.builder.ins().call(alloc_ref, &[len_i64, esz_val]);
-                    let ptr = self.builder.inst_results(call)[0];
+                if matches!(target_elem_ty, ClType::Tuple(_) | ClType::Nominal { .. })
+                    || target_elem_ty.contains_ptr()
+                {
+                    // No runtime fill routine for these: allocate, then store in a loop.
+                    self.mark(&target_elem_ty, &coerced_init)?;
+                    let ptr = self.emit_alloc(len_i64, &target_elem_ty)?;
                     let (head, body, done) = (
                         self.builder.create_block(),
                         self.builder.create_block(),
@@ -3810,23 +5316,70 @@ impl FnLowerer<'_, '_> {
                     ClVal::Scalar(ptr),
                 ));
             }
-            ("Array::len", 1) => {
-                let (arr_ty, arr_val) = self.lower_expr(&args[0], None)?;
+            ("vec_new", 0) => {
+                let elem_ty = match hint {
+                    Some(ClType::Array(et)) => (**et).clone(),
+                    _ => ClType::Int,
+                };
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                let ptr = self.emit_alloc(zero, &elem_ty)?;
+                return Ok((ClType::Array(Box::new(elem_ty)), ClVal::Scalar(ptr)));
+            }
+            ("vec_push", 2) => {
+                let (arr_ty, ptr, mut rest) = self.lower_update_operands(&args[0], &args[1..], hint)?;
+                let elem_ty = array_elem(&arr_ty)?;
+                let (_, val) = rest.remove(0);
+                // The element just past the old length; the block itself may be a new one.
+                let extend = self.runtime.vec_extend(self.module)?;
+                let ptr = self.call_rt(extend, &[ptr])[0];
+                let len = self.load_len(ptr);
+                let last = self.builder.ins().iadd_imm_s(len, -1);
+                self.emit_array_store_unchecked(ptr, last, elem_ty, &val)?;
+                self.note_store(ptr, elem_ty)?;
+                return Ok((arr_ty, ClVal::Scalar(ptr)));
+            }
+            ("vec_set", 3) => {
+                let (arr_ty, ptr, rest) = self.lower_update_operands(&args[0], &args[1..], hint)?;
+                let elem_ty = array_elem(&arr_ty)?;
+                let ptr = self.writable(ptr)?;
+                let (idx_ty, idx) = &rest[0];
+                self.emit_array_store(ptr, idx.as_scalar()?, idx_ty, elem_ty, &rest[1].1)?;
+                return Ok((arr_ty, ClVal::Scalar(ptr)));
+            }
+            ("vec_pop", 1) => {
+                let vec_hint = match hint {
+                    Some(ClType::Tuple(ts)) => ts.first(),
+                    _ => None,
+                };
+                let (arr_ty, arr_val) = self.lower_expr(&args[0], vec_hint)?;
+                let elem_ty = array_elem(&arr_ty)?.clone();
+                let out = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    elem_ty.elem_size_bytes(self.int_width) as u32,
+                    4,
+                ));
+                let out = self.builder.ins().stack_addr(self.ptr_ty, out, 0);
+                let pop = self.runtime.vec_pop(self.module)?;
+                let ptr = self.call_rt(pop, &[arr_val.as_scalar()?, out])[0];
+                let last = self.load_inline(out, &elem_ty)?;
+                return Ok((
+                    ClType::Tuple(vec![arr_ty, elem_ty]),
+                    ClVal::Tuple(vec![ClVal::Scalar(ptr), last]),
+                ));
+            }
+            ("vec_get", 2) => return self.lower_place_value(call),
+            ("Array::len" | "vec_len", 1) => {
+                let (arr_ty, arr_val) = self.lower_borrow(&args[0], &[], None)?;
                 if !matches!(arr_ty, ClType::Array(_)) {
-                    return Err(format!("Array::len expected Array, got `{arr_ty:?}`"));
+                    return Err(format!("{callee} expected Array, got `{arr_ty:?}`"));
                 }
-                let ptr = arr_val.as_scalar()?;
-                let len_i64 = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted().with_readonly(),
-                    ptr,
-                    0,
-                );
+                let len_i64 = self.load_len(arr_val.as_scalar()?);
                 let len = self.extend_i64_to_int(len_i64);
                 return Ok((ClType::Int, ClVal::Scalar(len)));
             }
             ("Array::clone", 1) => {
-                let (arr_ty, arr_val) = self.lower_expr(&args[0], hint)?;
+                let (arr_ty, arr_val) = self.lower_borrow(&args[0], &[], hint)?;
+                *self.sharing |= self.decls.reaches_array(array_elem(&arr_ty)?);
                 if !matches!(arr_ty, ClType::Array(_)) {
                     return Err(format!("Array::clone expected Array, got `{arr_ty:?}`"));
                 }
@@ -3898,18 +5451,7 @@ impl FnLowerer<'_, '_> {
         }
 
         // User-defined function call.
-        let sig_info = self
-            .fn_sigs
-            .get(callee)
-            .ok_or_else(|| format!("unknown function `{callee}` in Cranelift backend"))?
-            .clone();
-        if sig_info.param_tys.len() != args.len() {
-            return Err(format!(
-                "function `{callee}` expects {} arg(s), got {}",
-                sig_info.param_tys.len(),
-                args.len()
-            ));
-        }
+        let (sig_info, param_flat_vals) = self.lower_fn_args(callee, args, hint)?;
 
         let mut flat_args = Vec::new();
         let mut sret_addr_and_layout: Option<(Value, Vec<Type>, Vec<i32>)> = None;
@@ -3932,12 +5474,6 @@ impl FnLowerer<'_, '_> {
             let addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
             flat_args.push(addr);
             sret_addr_and_layout = Some((addr, ret_flat, offsets));
-        }
-        let mut param_flat_vals = Vec::new();
-        for (arg_expr, param_ty) in args.iter().zip(sig_info.param_tys.iter()) {
-            let (at, av) = self.lower_expr(arg_expr, Some(param_ty))?;
-            let coerced = self.coerce_val(av, &at, param_ty)?;
-            coerced.flatten_values(&mut param_flat_vals);
         }
         let abi_param_vals = split_abi_values(self.builder, &param_flat_vals);
         flat_args.extend(abi_param_vals);
@@ -3971,47 +5507,28 @@ impl FnLowerer<'_, '_> {
 
     fn lower_method_call(
         &mut self,
+        call: &Expr,
         receiver: &Expr,
         method: &str,
         args: &[Expr],
     ) -> Result<(ClType, ClVal), String> {
-        let (recv_ty, recv_val) = self.lower_expr(receiver, None)?;
-        match (&recv_ty, method) {
-            (ClType::Array(_), "len") if args.is_empty() => {
-                let ptr = recv_val.as_scalar()?;
-                let len_i64 = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted().with_readonly(),
-                    ptr,
-                    0,
-                );
+        match (method, args.len()) {
+            ("borrow", _) | ("get", 1) => self.lower_place_value(call),
+            ("len", 0) => {
+                let (ty, val) = self.lower_borrow(receiver, &[], None)?;
+                array_elem(&ty)?;
+                let len_i64 = self.load_len(val.as_scalar()?);
                 let len = self.extend_i64_to_int(len_i64);
                 Ok((ClType::Int, ClVal::Scalar(len)))
             }
-            (ClType::Array(_), "borrow") => Ok((recv_ty, recv_val)),
-            (ClType::Array(elem_ty), "get") if args.len() == 1 => {
-                let ptr = recv_val.as_scalar()?;
-                let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let loaded = self.emit_array_load(ptr, idx_val.as_scalar()?, &idx_ty, elem_ty)?;
-                Ok(((**elem_ty).clone(), loaded))
+            ("set_inplace", 2) => {
+                let (arr_ty, ptr, rest) = self.lower_update_operands(receiver, args, None)?;
+                let ptr = self.writable(ptr)?;
+                let (idx_ty, idx) = &rest[0];
+                self.emit_array_store(ptr, idx.as_scalar()?, idx_ty, array_elem(&arr_ty)?, &rest[1].1)?;
+                Ok((arr_ty, ClVal::Scalar(ptr)))
             }
-            (ClType::Array(elem_ty), "set_inplace") if args.len() == 2 => {
-                let ptr = recv_val.as_scalar()?;
-                let (idx_ty, idx_val) = self.lower_expr(&args[0], Some(&ClType::Int))?;
-                let (val_ty, val) = self.lower_expr(&args[1], Some(elem_ty))?;
-                let coerced = self.coerce_val(val, &val_ty, elem_ty)?;
-                self.emit_array_store(
-                    ptr,
-                    idx_val.as_scalar()?,
-                    &idx_ty,
-                    elem_ty,
-                    &coerced,
-                )?;
-                Ok((recv_ty, ClVal::Scalar(ptr)))
-            }
-            _ => Err(format!(
-                "unsupported method `.{method}` on `{recv_ty:?}` in Cranelift backend"
-            )),
+            _ => Err(format!("unsupported method `.{method}` in Cranelift backend")),
         }
     }
 
@@ -4021,12 +5538,7 @@ impl FnLowerer<'_, '_> {
         idx: Value,
         idx_ty: &ClType,
     ) -> Result<Value, String> {
-        let len_i64 = self.builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted().with_readonly(),
-            arr_ptr,
-            0,
-        );
+        let len_i64 = self.load_len(arr_ptr);
         let ir_ty = idx_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
         let (in_bounds, idx_i64) = if ir_ty == types::I128 {
             // Check full 128-bit range `0 <= idx < len` before narrowing to I64.
@@ -4077,7 +5589,7 @@ impl FnLowerer<'_, '_> {
         } else {
             self.builder.ins().imul_imm_s(idx_i64, esz)
         };
-        let data_ptr = self.builder.ins().iadd_imm_s(arr_ptr, 16);
+        let data_ptr = self.builder.ins().iadd_imm_s(arr_ptr, BLOCK_HEADER_BYTES);
         self.builder.ins().iadd(data_ptr, byte_off)
     }
 
@@ -4091,15 +5603,22 @@ impl FnLowerer<'_, '_> {
     ) -> Result<ClVal, String> {
         let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
+        self.load_inline(addr, elem_ty)
+    }
+
+    /// Loads a value of type `ty` stored as an array element at `addr`.
+    fn load_inline(&mut self, addr: Value, ty: &ClType) -> Result<ClVal, String> {
         let mut ir_tys = Vec::new();
-        elem_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut ir_tys);
-        let (offsets, _) = elem_ty.inline_layout(self.int_width);
+        ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut ir_tys);
+        let (offsets, _) = ty.inline_layout(self.int_width);
         let loaded: Vec<Value> = ir_tys
             .into_iter()
             .zip(offsets)
-            .map(|(ir_ty, off)| self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, off))
+            .map(|(ir_ty, off)| {
+                self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, off)
+            })
             .collect();
-        ClVal::unflatten(elem_ty, &loaded, &mut 0)
+        ClVal::unflatten(ty, &loaded, &mut 0)
     }
 
     fn emit_array_store(
@@ -4111,7 +5630,8 @@ impl FnLowerer<'_, '_> {
         val: &ClVal,
     ) -> Result<(), String> {
         let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
-        self.emit_array_store_unchecked(arr_ptr, idx_i64, elem_ty, val)
+        self.emit_array_store_unchecked(arr_ptr, idx_i64, elem_ty, val)?;
+        self.note_store(arr_ptr, elem_ty)
     }
 
     fn emit_array_store_unchecked(
@@ -4153,7 +5673,6 @@ impl FnLowerer<'_, '_> {
                 }
                 Ok(ClVal::Tuple(out))
             }
-            (ClType::Array(_), ClType::Array(_)) => Ok(val),
             _ => Err(format!(
                 "cannot coerce Cranelift value from `{from:?}` to `{to:?}`"
             )),
@@ -4225,6 +5744,27 @@ impl FnLowerer<'_, '_> {
             other => Err(format!("cannot convert `{other:?}` to Float")),
         }
     }
+}
+
+/// Size of `QmeBlock` in the runtime; its `len` is at offset 0 and its `shared` flag at 12.
+const BLOCK_HEADER_BYTES: i64 = 32;
+const BLOCK_SHARED_OFFSET: i32 = 12;
+
+fn array_elem(ty: &ClType) -> Result<&ClType, String> {
+    match ty {
+        ClType::Array(elem) => Ok(elem),
+        other => Err(format!("expected an Array, got `{other:?}` in Cranelift backend")),
+    }
+}
+
+/// The position of `field` in the layout of a tuple or struct.
+fn field_index(ty: &ClType, field: &str) -> Result<usize, String> {
+    let idx = match ty {
+        ClType::Tuple(elems) => field.parse().ok().filter(|i| *i < elems.len()),
+        ClType::Nominal { shape: Shape::Struct(names), .. } => names.iter().position(|n| n == field),
+        _ => None,
+    };
+    idx.ok_or_else(|| format!("no field `.{field}` on `{ty:?}` in Cranelift backend"))
 }
 
 /// Resolves the common integer operand type, preserving unsignedness when an unsigned type
@@ -4356,7 +5896,7 @@ fn emit_main_wrapper(
 
         let returns_arr = builder
             .ins()
-            .iconst(types::I8, i64::from(entry_info.ret_ty.contains_array()));
+            .iconst(types::I8, i64::from(entry_info.ret_ty.contains_ptr()));
         let finish_id = runtime.finish_main(module)?;
         let finish_ref = module.declare_func_in_func(finish_id, builder.func);
         builder.ins().call(finish_ref, &[returns_arr]);

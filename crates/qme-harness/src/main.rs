@@ -339,6 +339,7 @@ fn run_compile_cranelift_cli(
     opt_level: String,
     emit_obj: Option<PathBuf>,
     out_bin: Option<PathBuf>,
+    int_width: IntWidth,
     safety: CompileSafetyFlags,
 ) -> Result<bool, String> {
     let _ = validate_opt_level(&opt_level)?;
@@ -369,6 +370,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: false,
             opt_level: opt_level.clone(),
+            int_width,
             overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
@@ -398,6 +400,7 @@ fn run_compile_cranelift_cli(
             entry: entry.clone(),
             emit_main: true,
             opt_level: opt_level.clone(),
+            int_width,
             overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
@@ -426,6 +429,7 @@ fn run_compile_cranelift_cli(
             entry,
             emit_main: false,
             opt_level: opt_level.clone(),
+            int_width,
             overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
         };
@@ -597,6 +601,7 @@ fn run_qme_file_cli(
             let opts = CraneliftOptions {
                 entry,
                 opt_level,
+                int_width,
                 overflow_trap: safety.overflow() == OverflowMode::Trap,
             ..CraneliftOptions::default()
             };
@@ -1018,6 +1023,7 @@ pub fn run_cli(bin_name: &str) -> ExitCode {
                     opt_level,
                     emit_obj,
                     opts.out_bin,
+                    opts.int_width,
                     safety,
                 ) {
                     Ok(true) => ExitCode::SUCCESS,
