@@ -1217,6 +1217,18 @@ impl<'a> FnLowerer<'a> {
                 .first()
                 .map(MirExpr::ty)
                 .unwrap_or(MirType::Int(self.int_width)),
+            // Growable-array builtins: the result array has no static length.
+            "vec_push" | "vec_set" | "vec_pop" | "vec_get" => {
+                let (array, elem) = match args.first().map(MirExpr::ty) {
+                    Some(MirType::Array(elem, _)) => (MirType::Array(elem.clone(), None), *elem),
+                    _ => return MirType::Int(self.int_width),
+                };
+                match callee {
+                    "vec_pop" => MirType::Tuple(vec![array, elem]),
+                    "vec_get" => elem,
+                    _ => array,
+                }
+            }
             "carry_split" => MirType::Tuple(vec![
                 MirType::Int(self.int_width),
                 MirType::Int(self.int_width),

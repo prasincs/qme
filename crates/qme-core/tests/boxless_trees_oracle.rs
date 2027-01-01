@@ -43,6 +43,14 @@ fn eval_both(
     v_orig
 }
 
+fn tree_layout(variant: &str) -> EvalValue {
+    EvalValue::Enum {
+        enum_name: "TreeLayout".to_string(),
+        variant: variant.to_string(),
+        fields: Vec::new(),
+    }
+}
+
 fn to_qme_ints(xs: &[i128]) -> EvalValue {
     EvalValue::Array(xs.iter().copied().map(EvalValue::Int).collect())
 }
@@ -308,7 +316,7 @@ proptest! {
                 &erased,
                 "lookup_tree_poly",
                 vec![
-                    EvalValue::Int(0),
+                    tree_layout("Sorted"),
                     qme_xs.clone(),
                     EvalValue::Int(n),
                     EvalValue::Int(target),
@@ -319,7 +327,7 @@ proptest! {
                 &erased,
                 "lookup_tree_poly",
                 vec![
-                    EvalValue::Int(1),
+                    tree_layout("Eytzinger"),
                     eytz.clone(),
                     EvalValue::Int(n),
                     EvalValue::Int(target),
@@ -330,7 +338,7 @@ proptest! {
                 &erased,
                 "lookup_tree_poly",
                 vec![
-                    EvalValue::Int(2),
+                    tree_layout("Btree4"),
                     b4.clone(),
                     EvalValue::Int(n),
                     EvalValue::Int(target),

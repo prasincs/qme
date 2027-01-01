@@ -467,8 +467,9 @@ Status legend:
   - Alternatives rejected: keeping wrap and pointing Gate 3 at it (certifies a configuration where proofs can be false); wrap plus havocking unproven arithmetic in the checker (zero runtime cost, but leaves unverified code silently wrong).
 - **Assumptions / Backtrack Triggers:**
   1. Refinements on parameters are discharged statically at `.qme` call sites only; a non-`.qme` caller that violates one can still drive a proven-in-range operation out of range. Wasm exports built with `--export` validate them at the boundary (`ADR-032`); a native test harness calling emitted Rust directly, and the legacy single `qme_entry` export, do not.
-  2. Not yet covered: `<<` shifting bits out, narrowing `as` coercions between fixed-width types, and streams' synthesized accumulators (always trapping, never elided).
-  3. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
+  2. Shifts follow the same rule: `x << k` means `x * 2^k` and traps if a bit is lost or `k` is negative or past the width; `x >> k` is floor division and sign-fills past the width (machine shifts mask the amount, so `1 << 64` was `1`). `roaring_bitmap.qme` relied on that wrap at 64-bit width and printed a wrong result; it now aborts there and agrees with the evaluator at `--int-width i128`. Shift checks are never elided by range proofs yet.
+  3. Not yet covered: narrowing `as` coercions between fixed-width types. Streams' synthesized accumulators always trap and are never elided.
+  4. Trigger to revisit: per-operation SMT queries measurably slow incremental checking, or `oxiz` (which panics on constants near `i64::MAX`; now caught and treated as `Unknown`) proves too weak for common bounds.
 - **Backtrack / Migration Path:**
   - Elision is an optimization layered on trapping: clearing `proven_no_overflow` restores check-everything behaviour without touching soundness. `OverflowMode` and `--overflow` are additive.
 
@@ -546,3 +547,83 @@ Status legend:
 - **Backtrack / Migration Path:**
   - All changes are strictly additive static soundness checks in `qme-core::lang::checker`; `specs/SHA256SUMS` (`7/7 OK`), runtime/codegen ABIs, and `ADR-029` safe Rust optimizations remain unchanged.
 
+
+---
+
+## ADR-035: Implicit State Machines Made Explicit (LSP Lifecycle, Example Selectors, Channel Driver, Gate 2 Retry)
+- **Decision ID & Status:** `ADR-035` — **Accepted (Reversible)**
+- **Context & Tradeoff:** A scan for state encoded in integers, booleans and counters found nine candidates. Seven are resolved here; behaviour is unchanged except where stated.
+  1. **Language-server lifecycle (`lsp.rs`) — behaviour change.** Three booleans (`initialized` was written but never read) became one `Lifecycle` enum enforced at the top of `handle_message`. The server previously answered requests before `initialize` and after `shutdown`; it now returns `-32002` (ServerNotInitialized) and `-32600` (InvalidRequest) respectively, drops stray notifications, and honours `exit` in every state. Still open: `exit` without a prior `shutdown` exits successfully, where the protocol asks for exit code `1`.
+  2. **`examples/roaring_bitmap.qme`:** the integer tag in element 0 of a flat array became `enum Container { ArrayC, BitmapC, RunC }` carrying only its own payload; 13 tag branches and the `2 +` offsets are gone. The file grew from 566 to 603 lines (per-variant helpers) and SMT discharges fell from 43 to 23.
+  3. **`examples/async_channel_l3.qme`:** the batch driver's `turn` counter, `tx_closed`/`eof_seen` flags and integer action tag became `enum DriverTurn { Producer, Consumer, Done }` with each `FiberAction` handled in its own arm. The driver is outside the counted L0 region; the zoom ratio (`29.38x`), 51 SMT discharges and badges are unchanged.
+  4. **`examples/{ntt_kyber,graph_semiring,scan_and_bitonic,tree_layout_poly}.qme`:** integer selectors became `Reduction`, `Semiring`, `Monoid` and `TreeLayout`. `Reduction`'s variants carry their own constants, replacing three mode-dependent parameters. `poly_mul_ntt` keeps an integer mode at its public entry (refined to `0..=2`, decoded once) because the Wasm benchmark calls it that way.
+  5. **`examples/blood_json_parser.qme`:** magic byte values and stack frame kinds became `comptime` constants that fold back to the same literals; the compiled parser function is unchanged.
+  6. **Gate 2 `--work-gib` retry (`gate2.rs`)** returns one `WorkGibRetryOutcome` instead of driving the loop with two booleans; **CLI flag parsing (`main.rs`)** shares one `flag_value` helper across 20 sites. Messages and exit codes are unchanged.
+  - No speed-up was measured for any of these; none was claimed.
+- **Assumptions / Backtrack Triggers:**
+  1. `<<` wrapped silently in compiled code: `roaring_bitmap.qme` computes `1 << 64` at the default 64-bit width and printed `(true, false, true)` where the evaluator prints `(true, true, true)`. Fixed in the following change (shifts now trap; see `ADR-030` assumption 2).
+  2. `qme check` does not enforce exhaustiveness for tuple matches over enums (`match (a, b)`); only `rustc` rejects a missing arm.
+  3. `blood_json_parser.qme` benchmarks at about `1.29x` hand-written Rust, against the `0.95x–1.07x` recorded in `ADR-026`. No test asserts it; the cause is unconfirmed.
+  4. Deferred: the checker's `Binding` lifecycle flags and its parallel scope stacks (candidates 6 and 7), which touch the soundness core and need their own change.
+  5. Items 1–3 above were found by this work rather than assumed; 2 and 3 remain open. Trigger to revisit the enum conversions: a measured slowdown in any converted example.
+- **Backtrack / Migration Path:**
+  - Each item is an independent, behaviour-preserving edit (the LSP change excepted) and can be reverted file by file.
+
+---
+
+## ADR-036: Upstream Conformance Suites for the Examples (and What They Found)
+- **Decision ID & Status:** `ADR-036` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The example programs that reimplement a known library or standard were tested only against in-repo oracles. Each now also runs its upstream's own tests or official vectors (`crates/qme-core/tests/upstream_*.rs`, data under `tests/upstream/`), and the example was extended or fixed until they pass. Upstream crates are dev-dependencies of `qme-core` only (`roaring`, `aes`, `strsim`, `serde_json`, existing `curve25519-dalek`).
+  1. **`roaring_bitmap.qme` vs `roaring` 0.12.0:** 214 tests ported (222 of the 225 non-treemap upstream tests), all passing, results cross-checked against the crate. The example grew from a single 256-value container with four operations to a multi-container 32-bit bitmap with insert/remove, range operations, xor/and-not, subset/disjoint, rank/select, iterators and the portable serialization format. Not applicable: the 64-bit treemap tests (132) and three tests of Rust-specific plumbing.
+  2. **`aes256_consttime.qme` vs NIST and RustCrypto `aes` 0.9.4:** FIPS-197 C.3, AESAVS GFSbox/KeySbox/VarKey/VarTxt/MMT (256-bit, both directions), 1,284 NESSIE vectors and the crate's six round-function tests all pass. Encryption needed no fix; table-free, branch-free decryption was added. The AESAVS files come from a GitHub mirror (`pyca/cryptography`) and are cross-checked against the `aes` crate. Not run: Monte Carlo tests.
+  3. **`blood_json_parser.qme` vs JSONTestSuite (`1ef36fa`):** the parser wrongly accepted 69 of 188 must-reject inputs (commas, colons, leading zeros, malformed numbers, control characters, bad escapes). Now 95/95 accepted and 188/188 rejected. Twelve must-reject files are not valid UTF-8 and are rejected before reaching the parser.
+  4. **`fe25519_mul.qme` vs `curve25519-dalek` 4.1.4:** all 12 field tests pass on three limb layouts; 14 operations added (add, sub, neg, square-twice, `p58` power, sqrt-ratio, byte encode/decode, constant-time equality/select, conditional negate, batch inversion).
+  5. **`edit_distance_dp.qme` vs `strsim` 0.11.1:** all Levenshtein tests pass unchanged.
+  6. **`pdqsort_inplace_slices.qme` vs the Rust standard library's `sort_unstable` tests:** the 38 applicable tests pass. Fixed: deep recursion that overflowed the evaluator's stack; the sort now recurses into the smaller side and falls back to heapsort on adversarial input.
+  7. **`ntt_kyber.qme` vs the Kyber reference:** fixed wrong results from `poly_mul_ntt` for larger primes (reduction constants were fixed-size). Kyber's own 7-layer NTT, inverse and base multiplication were added and match a Rust re-implementation of the reference with the official `zetas` table. This is not FIPS 203 conformance: the KEM itself is not implemented.
+  - **JSON benchmark baseline:** the hand-written Rust parser in `JSON_BENCH` was lenient, so after item 3 it no longer did the same work. It is replaced by a strict validator (`tests/upstream/json/rust_strict_baseline.rs`) that a test requires to agree with the QME parser on every suite file. Ratio: about `0.88x` (QME faster); against the old lenient baseline the strict QME parser read about `1.2x`.
+- **Assumptions / Backtrack Triggers:**
+  1. Constant-time claims for the new AES and field operations are by construction (no data-dependent branches or indices); the examples carry no `secret` annotations. One test annotates an in-memory copy of the AES example with every array `secret` and requires the checker to accept it. Nothing was timing-tested.
+  2. The new test files add about four minutes to a debug test run (AES about two minutes, roaring about one). Trigger to revisit: CI time becomes a problem.
+  3. `wasm-bench` and `native_codegen_bench` compare whole examples against hand-written Rust baselines that lack the newly added functions, so their size and instruction-count figures are no longer like for like for `fe25519_mul`, `aes256_consttime`, `ntt_kyber` and `pdqsort`. The combined Wasm ratio moved from `1.095x` to `1.127x` for that reason.
+  4. Found and not fixed: `qme check` accepts a closure that captures a `let mut` variable which is assigned afterwards, but the Rust backend then fails to compile it (borrow conflict); a scalar bound from a `match` on a `local` enum is treated as `local` and cannot be returned (worked around with `len + 0` in `roaring_bitmap.qme`); a type-level length named like a loop variable produces false bounds errors; the evaluator overflows its stack at a recursion depth between 80 and 160; Cranelift cannot run the enum-converted examples.
+- **Backtrack / Migration Path:**
+  - Each suite is an independent test file plus additions to one example; removing a suite does not affect the others. Existing function signatures in the examples are unchanged.
+
+---
+
+## ADR-037: Six Defects From the Upstream-Suite Work Fixed (Evaluator Depth, Closure Capture, Dead Code, Payload Locality, Return-Type Lengths, Exhaustiveness)
+- **Decision ID & Status:** `ADR-037` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `ADR-036` and `ADR-035` listed defects found and left open. They are fixed here; each has regression tests in `crates/qme-core/tests/regressions_adr037.rs`, including the case that must still be rejected where a rule was loosened.
+  1. **Evaluator recursion.** Deep recursion aborted the process (stack overflow at depth 80–160 on a test thread). Evaluation now runs on its own 1 GiB-reserved stack and nested `.qme` calls are bounded by `MAX_EVAL_CALL_DEPTH` (4096 native, 64 on `wasm32`, which has no thread to move to); exceeding it is an ordinary evaluation error.
+  2. **Closure capture (Rust backend).** A closure captures values, which is what the evaluator implements; the backend captured by reference, so assigning to a captured `let mut` afterwards failed to compile. Closures are now emitted as `move` closures (scalars and references copied in, owned aggregates re-bound as a shared reference at creation). Closures that write an outer variable, or capture something outside that scheme, keep the previous form.
+  3. **Dead code after `return` (Rust backend).** The `let x = e; return x;` peephole dropped `x` while later, unreachable statements still named it. Statements after an unconditional `return` in a block are no longer emitted.
+  4. **Scalar payloads of a `local` enum.** A scalar bound by a `match` arm inherited the scrutinee's locality and could not be stored in the result. It now crosses locality, as indexing an array of scalars already did (`ADR-034`); aggregate payloads still cannot escape. The `len + 0` workaround in `roaring_bitmap.qme` is removed.
+  5. **Array lengths in return types.** `fn zeros(w: Nat) -> Array<Int, w>` gave the caller a value typed `Array<Int, w>`, read against the caller's own `w`. The length is now rewritten to the call argument when that is a literal or an immutable variable, and dropped (unknown) otherwise.
+  6. **Exhaustiveness.** Only the outermost constructor was examined, so `match (a, b)` over two enums passed with combinations missing, and `Some(true)`/`Some(false)` was wrongly rejected. `lang/exhaustive.rs` implements the standard pattern-matrix check and reports an uncovered example.
+  - Also: the language server now reports `exit` without a prior `shutdown` as a failure (exit code 1), per LSP 3.17.
+- **Assumptions / Backtrack Triggers:**
+  1. Item 6 is stricter than before; a program that relied on the gap now needs a catch-all arm. All 85 examples pass unchanged.
+  2. Item 2 changes the emitted form of most closures. Trigger to revisit: a benchmark regression traced to `move` capture.
+  3. Item 5 handles lengths built from literals, parameters and binary operators; anything else is dropped to unknown, which costs a static bounds proof, not soundness.
+  4. Not addressed: Cranelift does not lower structs or enums (`ADR-026`, a stated limit rather than a defect), so it cannot run the enum-based examples; and the Rust backend passes some read-only aggregates by value.
+- **Backtrack / Migration Path:**
+  - The six changes are independent: `eval.rs` (1), `codegen_rust.rs` (2, 3), `checker.rs` (4, 5), `lang/exhaustive.rs` plus one call site (6).
+
+---
+
+## ADR-038: Structs and Non-Recursive Enums in the Cranelift Backend
+- **Decision ID & Status:** `ADR-038` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The Cranelift backend lowered scalars, arrays and tuples only (`ADR-026`), so the examples converted to enum selectors in `ADR-035` no longer ran on it. It now lowers `struct` and `enum` declarations directly from the AST, as it does everything else:
+  1. **Representation.** A struct or enum value is a flat sequence of scalars, exactly like a tuple (`ClType::Nominal`): a struct's fields in declaration order; an enum's tag (the variant's index) followed by the fields of every variant. Only the active variant's fields are meaningful; the others hold zero or a null array pointer that is never dereferenced. Values live in SSA variables and cross calls like tuples (in registers, or through the existing hidden return pointer).
+  2. **Operations.** Struct literals (including `{ ..base, f: v }`), field reads, field assignment, enum constructors, and `match` with wildcard, variable, literal, tuple, struct and enum patterns, nested, with guards. Arms are tested in order; the checker's exhaustiveness proof (`ADR-037`) makes falling past the last arm unreachable (a trap).
+  3. **Generics.** `Pair<A, B>` and `Maybe<T>` are instantiated from the type at the use site (an annotation, parameter or return type).
+  4. **Arrays.** Arrays of structs, enums and tuples store each element inline, field by field, each scalar aligned to its size. (Tuple elements were previously sized as 8 bytes regardless of content.)
+  - Tests: `crates/qme-harness/tests/cranelift_structs_enums.rs` requires Cranelift to print what the evaluator computes at 64-bit and 128-bit widths with leak checking enabled, and runs `scan_and_bitonic`, `tree_layout_poly`, `graph_semiring`, `ntt_kyber`, `clbg_binary_trees_arena` and `ct_secret_audit`.
+  - Alternative considered: lowering from the shared MIR added on `main`. The Cranelift backend does not consume the MIR yet; moving it is a separate change.
+- **Assumptions / Backtrack Triggers:**
+  1. Rejected with an explicit error, not lowered: recursive types (`fbip_rbtree.qme`; they need boxing and an ownership story for the arena allocator), arrays whose elements contain arrays (`roaring_bitmap.qme`; the scope-release bookkeeping tracks only top-level array pointers), generic functions (`generic_collections.qme`), and printing a struct or enum returned by the entry function.
+  2. An enum costs the sum of its variants' fields, not the largest. Trigger to revisit: an enum with many large variants on a hot path.
+  3. Found while testing, not fixed: the Rust backend emits an `Int`-typed literal for an enum field declared `U8` (`Cell::Tagged(3, 100)` fails in `rustc`).
+- **Backtrack / Migration Path:**
+  - Additive: programs without structs or enums lower as before, apart from the corrected size of tuple array elements.

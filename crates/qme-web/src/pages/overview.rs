@@ -182,7 +182,7 @@ cargo run -p qme-harness --bin qme -- lsp"</code></pre>
                         <tr>
                             <td><strong>"Grade-0 Wasm Erasure"</strong></td>
                             <td class="mono">"async_channel_l3 (std) & fe25519_mul (#![no_std])"</td>
-                            <td class="mono">"28,034 B & 8,174 B exact"</td>
+                            <td class="mono">"27,962 B & 8,063 B exact"</td>
                             <td class="mono">"SHA-256 identical"</td>
                             <td><span class="badge badge-live">"0 B exact diff"</span></td>
                         </tr>

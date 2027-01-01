@@ -9,6 +9,7 @@ pub mod checker;
 pub mod comptime;
 pub mod debug_zoom;
 pub mod eval;
+mod exhaustive;
 pub mod lexer;
 pub mod parser;
 

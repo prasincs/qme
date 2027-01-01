@@ -3,6 +3,7 @@
 // - Strictly threaded `unique Array<Int, n>` through recursive in-place Hoare partition (zero clones!)
 // - Median-of-three pivot selection via scoped `region r` read-only borrow (obeys `E-Mode-BorrowFrozen`)
 // - Insertion-sort small-leaf fallback when `hi - lo <= 8`
+// - Recursion on the smaller side only (depth <= log2 n) and a heapsort fallback (O(n log n))
 // - Verified `TS` Semantic Zoom edge to `SortedPermutationSpec`
 
 spec SortedPermutationSpec {
@@ -107,25 +108,102 @@ fn hoare_partition(
   return (j, a);
 }
 
-// Recursive zero-alloc in-place quicksort with PDQSort-style median-of-three + small-leaf insertion sort.
+// Restore the max-heap property for the heap of `len` elements starting at `base`, from `root` down.
+fn sift_down(
+  arr: unique Array<Int, n>,
+  base: Int,
+  root: Int,
+  len: Int,
+) -> unique Array<Int, n> {
+  let mut a: unique Array<Int, n> = arr;
+  let mut r: Int = root;
+  let mut done: Bool = false;
+  while !done && 2 * r + 1 < len {
+    let mut c: Int = 2 * r + 1;
+    if c + 1 < len && a[base + c] < a[base + c + 1] {
+      c = c + 1;
+    }
+    if a[base + r] >= a[base + c] {
+      done = true;
+    } else {
+      a = swap_inplace(a, base + r, base + c);
+      r = c;
+    }
+  }
+  return a;
+}
+
+// Heapsort fallback: O(n log n) on the ranges where median-of-three keeps picking bad pivots.
+fn heapsort_range(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  hi: Int,
+) -> unique Array<Int, n> {
+  let mut a: unique Array<Int, n> = arr;
+  let len: Int = hi - lo + 1;
+  let mut start: Int = len / 2 - 1;
+  while start >= 0 {
+    a = sift_down(a, lo, start, len);
+    start = start - 1;
+  }
+  let mut end: Int = len - 1;
+  while end > 0 {
+    a = swap_inplace(a, lo, lo + end);
+    a = sift_down(a, lo, 0, end);
+    end = end - 1;
+  }
+  return a;
+}
+
+// Recurses into the smaller side of each partition and loops on the larger one, so the recursion
+// depth is at most log2(n). After `budget` partitions on one path the range is heapsorted.
+fn quicksort_bounded(
+  arr: unique Array<Int, n>,
+  lo: Int,
+  hi: Int,
+  budget: Int,
+) -> unique Array<Int, n> {
+  let mut a: unique Array<Int, n> = arr;
+  let mut l: Int = lo;
+  let mut h: Int = hi;
+  let mut depth: Int = budget;
+  while l < h && h - l > 8 {
+    if depth <= 0 {
+      return heapsort_range(a, l, h);
+    }
+    depth = depth - 1;
+    let pr: (Int, unique Array<Int, n>) = hoare_partition(a, l, h);
+    let p: Int = pr.0;
+    a = pr.1;
+    obs { #probe(l, p, h); }
+    if p - l < h - p {
+      a = quicksort_bounded(a, l, p, depth);
+      l = p + 1;
+    } else {
+      a = quicksort_bounded(a, p + 1, h, depth);
+      h = p;
+    }
+  }
+  if l < h {
+    a = insertion_sort_range(a, l, h);
+  }
+  return a;
+}
+
+// Zero-alloc in-place sort of `arr[lo..=hi]` in PDQSort style: median-of-three quicksort, small-leaf
+// insertion sort, and a heapsort fallback after 2 * log2(len) partitions.
 fn quicksort_range(
   arr: unique Array<Int, n>,
   lo: Int,
   hi: Int,
 ) -> unique Array<Int, n> {
-  if lo >= hi {
-    return arr;
+  let mut budget: Int = 0;
+  let mut size: Int = hi - lo + 1;
+  while size > 1 {
+    size = size / 2;
+    budget = budget + 2;
   }
-  if hi - lo <= 8 {
-    return insertion_sort_range(arr, lo, hi);
-  }
-  let pr: (Int, unique Array<Int, n>) = hoare_partition(arr, lo, hi);
-  let p: Int = pr.0;
-  let mut a: unique Array<Int, n> = pr.1;
-  obs { #probe(lo, p, hi); }
-  a = quicksort_range(a, lo, p);
-  a = quicksort_range(a, p + 1, hi);
-  return a;
+  return quicksort_bounded(arr, lo, hi, budget);
 }
 
 // Scoped read-only sortedness verification obeying parent freeze during `region r`.

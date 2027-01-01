@@ -474,64 +474,11 @@ fn roundtrip_io_and_vec(path: String) -> (Bool, String, Int) ! IO {
     assert_eq!(bgrep_with_obs.rust_source, bgrep_no_obs.rust_source);
     assert_eq!(bgrep_with_obs.sha256_hex, bgrep_no_obs.sha256_hex);
 
-    // Paired -O3 ABBA benchmark: blood_json_parser.qme vs hand-written Rust
+    // Paired -O3 ABBA benchmark: blood_json_parser.qme vs hand-written Rust of equal strictness
     let json_bench_driver = format!(
         r#"{qme_code}
 
-fn rust_ref_parse_json(src: &str) -> (i64, i64, i64, i64, bool) {{
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut pos = 0usize;
-    let (mut objs, mut arrs, mut strs, mut nums) = (0i64, 0i64, 0i64, 0i64);
-    let mut valid = true;
-    let mut stack: Vec<i64> = Vec::new();
-    let mut saw = false;
-    while pos < n {{
-        let b = bytes[pos];
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {{ pos += 1; continue; }}
-        if b == b'{{' {{ objs += 1; stack.push(1); saw = true; pos += 1; continue; }}
-        if b == b'}}' {{
-            if stack.pop() != Some(1) {{ valid = false; break; }}
-            pos += 1; continue;
-        }}
-        if b == b'[' {{ arrs += 1; stack.push(2); saw = true; pos += 1; continue; }}
-        if b == b']' {{
-            if stack.pop() != Some(2) {{ valid = false; break; }}
-            pos += 1; continue;
-        }}
-        if b == b':' || b == b',' {{ pos += 1; continue; }}
-        if b == b'"' {{
-            strs += 1; saw = true; pos += 1;
-            let mut closed = false;
-            while pos < n {{
-                let ch = bytes[pos];
-                if ch == b'\\' {{ pos += 2; continue; }}
-                if ch == b'"' {{ pos += 1; closed = true; break; }}
-                pos += 1;
-            }}
-            if !closed {{ valid = false; break; }}
-            continue;
-        }}
-        if b == b'-' || b.is_ascii_digit() {{
-            nums += 1; saw = true;
-            if b == b'-' {{ pos += 1; }}
-            let mut digits = 0i64;
-            while pos < n {{
-                let ch = bytes[pos];
-                if ch.is_ascii_digit() {{ digits += 1; pos += 1; continue; }}
-                if matches!(ch, b'.' | b'e' | b'E' | b'+' | b'-') {{ pos += 1; continue; }}
-                break;
-            }}
-            if digits == 0 {{ valid = false; break; }}
-            continue;
-        }}
-        if b == b't' && pos + 4 <= n && &bytes[pos..pos+4] == b"true" {{ saw = true; pos += 4; continue; }}
-        if b == b'f' && pos + 5 <= n && &bytes[pos..pos+5] == b"false" {{ saw = true; pos += 5; continue; }}
-        if b == b'n' && pos + 4 <= n && &bytes[pos..pos+4] == b"null" {{ saw = true; pos += 4; continue; }}
-        valid = false; break;
-    }}
-    (objs, arrs, strs, nums, valid && saw && stack.is_empty())
-}}
+{rust_baseline}
 
 fn main() {{
     assert_eq!(parse_json_file({valid_p:?}), (2, 2, 14, 4, true));
@@ -576,6 +523,9 @@ fn main() {{
 }}
 "#,
         qme_code = json_with_obs.rust_source,
+        // Strict RFC 8259 baseline doing the same validation as the QME parser; it is
+        // checked against JSONTestSuite and the QME parser in `upstream_json.rs`.
+        rust_baseline = include_str!("upstream/json/rust_strict_baseline.rs"),
         valid_p = valid_path_s,
         bad_p = invalid_path_s,
         sample_json = sample_json,

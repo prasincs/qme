@@ -282,6 +282,46 @@ pub fn classify_doppio_exit(exit_code: Option<i32>) -> DoppioExitAction {
     }
 }
 
+/// Result of the `--work-gib` retry ladder that follows `doppio` exit `3`.
+enum WorkGibRetryOutcome {
+    /// A retry was accepted by `doppio`.
+    Accepted,
+    /// `doppio` declined or stayed out of bounds; use the `con-ron`/`con-leche` fallback.
+    NeedsFallback,
+}
+
+/// Guardrail 2: retries `doppio` with a larger `--work-gib`. A hard reject or timeout is an error.
+fn retry_doppio_with_work_gib(
+    doppio_bin: &Path,
+    ndjson_path: &Path,
+) -> Result<WorkGibRetryOutcome, String> {
+    for gib in [4u32, 8u32] {
+        println!(
+            "  -> Retrying `doppio {} --work-gib {gib}`...",
+            ndjson_path.display()
+        );
+        let retry_out = invoke_doppio_once(doppio_bin, ndjson_path, Some(gib))?;
+        if retry_out.timed_out {
+            return Err(format!("`doppio --work-gib {gib}` timed out"));
+        }
+        match classify_doppio_exit(retry_out.exit_code) {
+            DoppioExitAction::Accept => {
+                println!(
+                    "[Step 8/8] Export & Kernel    : PASS (`doppio --work-gib {gib}` accepted in {:.2}s)",
+                    retry_out.elapsed.as_secs_f64()
+                );
+                return Ok(WorkGibRetryOutcome::Accepted);
+            }
+            DoppioExitAction::HardReject(r) => return Err(r),
+            DoppioExitAction::FallbackToConRon(_) => {
+                return Ok(WorkGibRetryOutcome::NeedsFallback);
+            }
+            DoppioExitAction::RetryWorkGibThenFallback(_) => {}
+        }
+    }
+    Ok(WorkGibRetryOutcome::NeedsFallback)
+}
+
 /// Guardrail 1: validates `leanexport` subprocess exit code, stderr emptiness, and NDJSON output size.
 pub fn validate_leanexport_output(
     exit_code: Option<i32>,
@@ -1042,46 +1082,19 @@ fn run_gate2_inner(repo_root: &Path) -> Result<(), String> {
                 }
                 DoppioExitAction::RetryWorkGibThenFallback(reason) => {
                     println!("  -> {reason}");
-                    let mut accepted = false;
-                    let mut need_fallback = false;
-                    for gib in [4u32, 8u32] {
-                        println!(
-                            "  -> Retrying `doppio {} --work-gib {gib}`...",
-                            ndjson_path.display()
-                        );
-                        let retry_out = invoke_doppio_once(doppio_bin, &ndjson_path, Some(gib))?;
-                        if retry_out.timed_out {
-                            return Err(format!("`doppio --work-gib {gib}` timed out"));
+                    match retry_doppio_with_work_gib(doppio_bin, &ndjson_path)? {
+                        WorkGibRetryOutcome::Accepted => {}
+                        WorkGibRetryOutcome::NeedsFallback => {
+                            let fb = run_lake_fallback_checker(
+                                &lake_bin,
+                                &proofs_dir,
+                                &path_env,
+                                &ndjson_path,
+                            )?;
+                            println!(
+                                "[Step 8/8] Export & Kernel    : PASS (fallback `{fb}` accepted after doppio exit 3)"
+                            );
                         }
-                        match classify_doppio_exit(retry_out.exit_code) {
-                            DoppioExitAction::Accept => {
-                                accepted = true;
-                                println!(
-                                    "[Step 8/8] Export & Kernel    : PASS (`doppio --work-gib {gib}` accepted in {:.2}s)",
-                                    retry_out.elapsed.as_secs_f64()
-                                );
-                                break;
-                            }
-                            DoppioExitAction::HardReject(r) => return Err(r),
-                            DoppioExitAction::FallbackToConRon(_) => {
-                                need_fallback = true;
-                                break;
-                            }
-                            DoppioExitAction::RetryWorkGibThenFallback(_) => {
-                                need_fallback = true;
-                            }
-                        }
-                    }
-                    if !accepted && need_fallback {
-                        let fb = run_lake_fallback_checker(
-                            &lake_bin,
-                            &proofs_dir,
-                            &path_env,
-                            &ndjson_path,
-                        )?;
-                        println!(
-                            "[Step 8/8] Export & Kernel    : PASS (fallback `{fb}` accepted after doppio exit 3)"
-                        );
                     }
                 }
             }

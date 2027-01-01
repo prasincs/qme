@@ -14,6 +14,174 @@ struct JsonParser {
   valid: Bool,
 }
 
+// Input bytes the scanner dispatches on. `comptime fn` calls fold to literals in compiled code.
+comptime fn byte_space() -> Int { return 32; }
+comptime fn byte_tab() -> Int { return 9; }
+comptime fn byte_newline() -> Int { return 10; }
+comptime fn byte_carriage_return() -> Int { return 13; }
+comptime fn byte_open_brace() -> Int { return 123; }     // '{'
+comptime fn byte_close_brace() -> Int { return 125; }    // '}'
+comptime fn byte_open_bracket() -> Int { return 91; }    // '['
+comptime fn byte_close_bracket() -> Int { return 93; }   // ']'
+comptime fn byte_colon() -> Int { return 58; }           // ':'
+comptime fn byte_comma() -> Int { return 44; }           // ','
+comptime fn byte_quote() -> Int { return 34; }           // '"'
+comptime fn byte_backslash() -> Int { return 92; }       // '\'
+comptime fn byte_minus() -> Int { return 45; }           // '-'
+comptime fn byte_plus() -> Int { return 43; }            // '+'
+comptime fn byte_dot() -> Int { return 46; }             // '.'
+comptime fn byte_lower_e() -> Int { return 101; }        // 'e'
+comptime fn byte_upper_e() -> Int { return 69; }         // 'E'
+comptime fn byte_digit_zero() -> Int { return 48; }      // '0'
+comptime fn byte_digit_nine() -> Int { return 57; }      // '9'
+comptime fn byte_lower_t() -> Int { return 116; }        // 't', starts "true"
+comptime fn byte_lower_f() -> Int { return 102; }        // 'f', starts "false"
+comptime fn byte_lower_n() -> Int { return 110; }        // 'n', starts "null"
+comptime fn byte_slash() -> Int { return 47; }           // '/'
+comptime fn byte_lower_a() -> Int { return 97; }         // 'a', hex digits
+comptime fn byte_upper_a() -> Int { return 65; }         // 'A'
+comptime fn byte_upper_f() -> Int { return 70; }         // 'F'
+comptime fn byte_lower_b() -> Int { return 98; }         // 'b', escape \b
+comptime fn byte_lower_r() -> Int { return 114; }        // 'r', escape \r
+comptime fn byte_lower_u() -> Int { return 117; }        // 'u', escape \uXXXX
+
+// Nesting stack entries: which kind of container the parser is currently inside.
+comptime fn frame_object() -> Int { return 1; }          // opened by '{'
+comptime fn frame_array() -> Int { return 2; }           // opened by '['
+
+// What the grammar allows next. Anything else is invalid JSON.
+comptime fn expect_value() -> Int { return 0; }          // top level, after ':' or an array ','
+comptime fn expect_value_or_close() -> Int { return 1; } // just after '['
+comptime fn expect_key() -> Int { return 2; }            // after an object ','
+comptime fn expect_key_or_close() -> Int { return 3; }   // just after '{'
+comptime fn expect_colon() -> Int { return 4; }          // after an object key
+comptime fn expect_comma_or_close() -> Int { return 5; } // after a value inside a container
+comptime fn expect_end() -> Int { return 6; }            // after the top-level value
+
+fn accepts_value(expect: Int) -> Bool {
+  return expect == expect_value() || expect == expect_value_or_close();
+}
+
+fn state_after_value(depth: Int) -> Int {
+  if depth == 0 {
+    return expect_end();
+  }
+  return expect_comma_or_close();
+}
+
+// First position at or after `start` that is not a decimal digit.
+fn skip_digits(src: String, n: Int, start: Int) -> Int {
+  let mut pos: Int = start;
+  while pos >= 0 && pos < n {
+    let ch: Int = str_byte_at(src, pos);
+    if ch < byte_digit_zero() || ch > byte_digit_nine() {
+      break;
+    }
+    pos = pos + 1;
+  }
+  return pos;
+}
+
+// RFC 8259 number: `-`? (`0` | [1-9][0-9]*) (`.` [0-9]+)? ([eE] [+-]? [0-9]+)?
+// Returns the position after the number, or -1 if it is malformed. A digit left over after a
+// leading zero is rejected by the caller, because no value may directly follow a value.
+fn scan_number(src: String, n: Int, start: Int) -> Int {
+  let mut pos: Int = start;
+  if pos >= 0 && pos < n && str_byte_at(src, pos) == byte_minus() {
+    pos = pos + 1;
+  }
+  if pos >= 0 && pos < n && str_byte_at(src, pos) == byte_digit_zero() {
+    pos = pos + 1;
+  } else {
+    let int_end: Int = skip_digits(src, n, pos);
+    if int_end == pos {
+      return -1;
+    }
+    pos = int_end;
+  }
+  if pos >= 0 && pos < n && str_byte_at(src, pos) == byte_dot() {
+    let frac_end: Int = skip_digits(src, n, pos + 1);
+    if frac_end == pos + 1 {
+      return -1;
+    }
+    pos = frac_end;
+  }
+  if pos >= 0 && pos < n && (str_byte_at(src, pos) == byte_lower_e() || str_byte_at(src, pos) == byte_upper_e()) {
+    pos = pos + 1;
+    if pos >= 0 && pos < n && (str_byte_at(src, pos) == byte_plus() || str_byte_at(src, pos) == byte_minus()) {
+      pos = pos + 1;
+    }
+    let exp_end: Int = skip_digits(src, n, pos);
+    if exp_end == pos {
+      return -1;
+    }
+    pos = exp_end;
+  }
+  return pos;
+}
+
+fn is_hex_digit(ch: Int) -> Bool {
+  return (ch >= byte_digit_zero() && ch <= byte_digit_nine())
+    || (ch >= byte_lower_a() && ch <= byte_lower_f())
+    || (ch >= byte_upper_a() && ch <= byte_upper_f());
+}
+
+// The single-byte escapes: \" \\ \/ \b \f \n \r \t
+fn is_simple_escape(ch: Int) -> Bool {
+  return ch == byte_quote() || ch == byte_backslash() || ch == byte_slash()
+    || ch == byte_lower_b() || ch == byte_lower_f() || ch == byte_lower_n()
+    || ch == byte_lower_r() || ch == byte_lower_t();
+}
+
+// Scans a string body starting just after the opening quote. Returns the position after the
+// closing quote, or -1 for an unterminated string, a raw control byte or a bad escape.
+// Bytes >= 0x80 pass through: a `String` is already valid UTF-8.
+fn scan_string(src: String, n: Int, start: Int) -> Int {
+  let mut pos: Int = start;
+  while pos >= 0 && pos < n {
+    let ch: Int = str_byte_at(src, pos);
+    // Fast path: most bytes are above '\\', so they need one comparison.
+    if ch > byte_backslash() {
+      pos = pos + 1;
+      continue;
+    }
+    if ch == byte_quote() {
+      return pos + 1;
+    }
+    if ch < byte_space() {
+      return -1;
+    }
+    if ch == byte_backslash() {
+      pos = pos + 1;
+      if pos < 0 || pos >= n {
+        return -1;
+      }
+      let esc: Int = str_byte_at(src, pos);
+      if esc == byte_lower_u() {
+        // \uXXXX: exactly four hex digits (surrogate pairing is not checked).
+        if pos + 4 >= n {
+          return -1;
+        }
+        for k in 1..5 {
+          if !is_hex_digit(str_byte_at(src, pos + k)) {
+            return -1;
+          }
+        }
+        pos = pos + 5;
+        continue;
+      }
+      if !is_simple_escape(esc) {
+        return -1;
+      }
+    }
+    pos = pos + 1;
+  }
+  return -1;
+}
+
+// Validates RFC 8259 JSON text and counts its objects, arrays, strings (keys included) and
+// numbers. The final `Bool` is the verdict; on invalid input the counts stop at the error.
+// Containers are tracked on a heap `Vec`, so nesting depth is bounded only by memory.
 fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
   let n: Int = str_len(src);
   let mut pos: Int = 0;
@@ -24,146 +192,146 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
     numbers: 0,
     valid: true,
   };
-  // Nesting stack: 1 = Object '{', 2 = Array '['
+  // One `frame_object()` / `frame_array()` entry per still-open container.
   let mut stack: unique Vec<Int> = vec_new();
-  let mut saw_value: Bool = false;
+  let mut expect: Int = expect_value();
 
   while pos >= 0 && pos < n {
     let b: Int = str_byte_at(src, pos);
-    if b == 32 || b == 9 || b == 10 || b == 13 {
+    if b == byte_space() || b == byte_tab() || b == byte_newline() || b == byte_carriage_return() {
       pos = pos + 1;
       continue;
     }
 
-    // '{' (123)
-    if b == 123 {
+    if b == byte_open_brace() {
+      if !accepts_value(expect) {
+        p.valid = false;
+        break;
+      }
       p.objects = p.objects + 1;
-      stack = vec_push(stack, 1);
-      saw_value = true;
+      stack = vec_push(stack, frame_object());
+      expect = expect_key_or_close();
       pos = pos + 1;
       continue;
     }
 
-    // '}' (125)
-    if b == 125 {
-      if vec_len(stack) == 0 {
+    if b == byte_close_brace() {
+      if (expect != expect_key_or_close() && expect != expect_comma_or_close()) || vec_len(stack) == 0 {
         p.valid = false;
         break;
       }
       let (s2, top) = vec_pop(stack);
       stack = s2;
-      if top != 1 {
+      if top != frame_object() {
         p.valid = false;
         break;
       }
+      expect = state_after_value(vec_len(stack));
       pos = pos + 1;
       continue;
     }
 
-    // '[' (91)
-    if b == 91 {
+    if b == byte_open_bracket() {
+      if !accepts_value(expect) {
+        p.valid = false;
+        break;
+      }
       p.arrays = p.arrays + 1;
-      stack = vec_push(stack, 2);
-      saw_value = true;
+      stack = vec_push(stack, frame_array());
+      expect = expect_value_or_close();
       pos = pos + 1;
       continue;
     }
 
-    // ']' (93)
-    if b == 93 {
-      if vec_len(stack) == 0 {
+    if b == byte_close_bracket() {
+      if (expect != expect_value_or_close() && expect != expect_comma_or_close()) || vec_len(stack) == 0 {
         p.valid = false;
         break;
       }
       let (s2, top) = vec_pop(stack);
       stack = s2;
-      if top != 2 {
+      if top != frame_array() {
         p.valid = false;
         break;
+      }
+      expect = state_after_value(vec_len(stack));
+      pos = pos + 1;
+      continue;
+    }
+
+    if b == byte_colon() {
+      if expect != expect_colon() {
+        p.valid = false;
+        break;
+      }
+      expect = expect_value();
+      pos = pos + 1;
+      continue;
+    }
+
+    if b == byte_comma() {
+      if expect != expect_comma_or_close() {
+        p.valid = false;
+        break;
+      }
+      // `expect_comma_or_close` implies an open container.
+      if vec_get(stack, vec_len(stack) - 1) == frame_object() {
+        expect = expect_key();
+      } else {
+        expect = expect_value();
       }
       pos = pos + 1;
       continue;
     }
 
-    // ':' (58) or ',' (44)
-    if b == 58 || b == 44 {
-      pos = pos + 1;
-      continue;
-    }
-
-    // '"' (34) string literal with backslash escape handling
-    if b == 34 {
+    // String literal: an object key or a value
+    if b == byte_quote() {
       p.strings = p.strings + 1;
-      saw_value = true;
-      pos = pos + 1;
-      let mut closed: Bool = false;
-      while pos >= 0 && pos < n {
-        let ch: Int = str_byte_at(src, pos);
-        // '\\' (92) escape sequence
-        if ch == 92 {
-          pos = pos + 2;
-          continue;
-        }
-        if ch == 34 {
-          pos = pos + 1;
-          closed = true;
+      if expect == expect_key() || expect == expect_key_or_close() {
+        expect = expect_colon();
+      } else {
+        if !accepts_value(expect) {
+          p.valid = false;
           break;
         }
-        pos = pos + 1;
+        expect = state_after_value(vec_len(stack));
       }
-      if !closed {
+      pos = scan_string(src, n, pos + 1);
+      if pos < 0 {
         p.valid = false;
         break;
       }
       continue;
     }
 
-    // Number: '-' (45) or '0'..'9' (48..57)
-    if b == 45 || (b >= 48 && b <= 57) {
+    // Every remaining token is a scalar value.
+    if !accepts_value(expect) {
+      p.valid = false;
+      break;
+    }
+    expect = state_after_value(vec_len(stack));
+
+    if b == byte_minus() || (b >= byte_digit_zero() && b <= byte_digit_nine()) {
       p.numbers = p.numbers + 1;
-      saw_value = true;
-      if b == 45 {
-        pos = pos + 1;
-      }
-      let mut digits: Int = 0;
-      while pos >= 0 && pos < n {
-        let ch: Int = str_byte_at(src, pos);
-        if ch >= 48 && ch <= 57 {
-          digits = digits + 1;
-          pos = pos + 1;
-          continue;
-        }
-        // '.' (46), 'e' (101), 'E' (69), '+' (43), '-' (45)
-        if ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {
-          pos = pos + 1;
-          continue;
-        }
-        break;
-      }
-      if digits == 0 {
+      pos = scan_number(src, n, pos);
+      if pos < 0 {
         p.valid = false;
         break;
       }
       continue;
     }
 
-    // 't' (116) -> "true"
-    if b == 116 && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "true") {
-      saw_value = true;
+    if b == byte_lower_t() && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "true") {
       pos = pos + 4;
       continue;
     }
 
-    // 'f' (102) -> "false"
-    if b == 102 && pos + 5 <= n && str_eq(str_slice(src, pos, pos + 5), "false") {
-      saw_value = true;
+    if b == byte_lower_f() && pos + 5 <= n && str_eq(str_slice(src, pos, pos + 5), "false") {
       pos = pos + 5;
       continue;
     }
 
-    // 'n' (110) -> "null"
-    if b == 110 && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "null") {
-      saw_value = true;
+    if b == byte_lower_n() && pos + 4 <= n && str_eq(str_slice(src, pos, pos + 4), "null") {
       pos = pos + 4;
       continue;
     }
@@ -173,7 +341,7 @@ fn parse_json_str(src: String) -> (Int, Int, Int, Int, Bool) {
     break;
   }
 
-  let ok: Bool = p.valid && saw_value && vec_len(stack) == 0;
+  let ok: Bool = p.valid && expect == expect_end() && vec_len(stack) == 0;
   obs { #probe(p.objects, p.arrays, p.strings, p.numbers, ok); }
   return (p.objects, p.arrays, p.strings, p.numbers, ok);
 }

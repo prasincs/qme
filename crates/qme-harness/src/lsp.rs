@@ -77,6 +77,7 @@ pub fn run_stdio_lsp() -> Result<(), String> {
 }
 
 /// Runs the Core-QME LSP server over arbitrary `BufRead`/`Write` streams (used by stdio & tests).
+/// Returns `Err` when the client sends `exit` without first requesting `shutdown`.
 pub fn run_lsp_over_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<(), String> {
     let mut server = LspServer::new();
     while !server.should_exit() {
@@ -108,6 +109,10 @@ pub fn run_lsp_over_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Re
                 break;
             }
         }
+    }
+    // LSP: `exit` without a preceding `shutdown` is an abnormal termination (exit code 1).
+    if server.lifecycle == (Lifecycle::Exited { after_shutdown: false }) {
+        return Err("`exit` received without a prior `shutdown` request".to_string());
     }
     Ok(())
 }
@@ -198,15 +203,27 @@ struct DocumentState {
     text: String,
 }
 
+/// LSP server lifecycle (LSP 3.17 "Server lifecycle"). Only `initialize` leaves
+/// `Uninitialized`, only `shutdown` leaves `Running`, and `exit` is honoured in every state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    /// No `initialize` request yet.
+    Uninitialized,
+    /// `initialize` has been answered; requests are served.
+    Running,
+    /// `shutdown` received; waiting for `exit`.
+    ShutDown,
+    /// `exit` received; `after_shutdown` records whether `shutdown` preceded it.
+    Exited { after_shutdown: bool },
+}
+
 /// Deterministic in-memory Core-QME LSP server backed by [`QmeSalsaDb`].
 pub struct LspServer {
     db: QmeSalsaDb,
     open_docs: BTreeMap<String, DocumentState>,
     module_to_uri: BTreeMap<String, String>,
     root_path: Option<String>,
-    initialized: bool,
-    shutdown_requested: bool,
-    exit_requested: bool,
+    lifecycle: Lifecycle,
 }
 
 impl Default for LspServer {
@@ -223,20 +240,24 @@ impl LspServer {
             open_docs: BTreeMap::new(),
             module_to_uri: BTreeMap::new(),
             root_path: None,
-            initialized: false,
-            shutdown_requested: false,
-            exit_requested: false,
+            lifecycle: Lifecycle::Uninitialized,
         }
     }
 
     /// Returns `true` once the client has sent an `exit` notification.
     pub fn should_exit(&self) -> bool {
-        self.exit_requested
+        matches!(self.lifecycle, Lifecycle::Exited { .. })
     }
 
     /// Returns `true` if `shutdown` was requested.
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown_requested
+        matches!(
+            self.lifecycle,
+            Lifecycle::ShutDown
+                | Lifecycle::Exited {
+                    after_shutdown: true
+                }
+        )
     }
 
     /// Exposes the underlying [`QmeSalsaDb`] for incremental cache/telemetry inspection.
@@ -246,29 +267,49 @@ impl LspServer {
 
     /// Handles a single incoming JSON-RPC 2.0 message and returns all outgoing messages
     /// (response and/or server-initiated notifications such as `textDocument/publishDiagnostics`).
+    ///
+    /// The LSP lifecycle is enforced first: before `initialize`, other requests fail with
+    /// `-32002`; after `shutdown`, every request fails with `-32600`. Notifications other than
+    /// `exit` are dropped in both cases.
     pub fn handle_message(&mut self, msg: &Value) -> Vec<Value> {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
+        if method != "exit" {
+            let rejection = match self.lifecycle {
+                Lifecycle::Uninitialized if method == "initialize" && id.is_some() => None,
+                Lifecycle::Uninitialized => Some((-32002, "server not initialized")),
+                Lifecycle::Running => None,
+                Lifecycle::ShutDown | Lifecycle::Exited { .. } => {
+                    Some((-32600, "invalid request: server is shut down"))
+                }
+            };
+            if let Some((code, reason)) = rejection {
+                return id.map_or_else(Vec::new, |req_id| {
+                    vec![json_rpc_error(req_id, code, reason.to_string())]
+                });
+            }
+        }
+
         match method {
             "initialize" => {
+                self.lifecycle = Lifecycle::Running;
                 self.extract_root_path(&params);
                 let result = self.initialize_result();
                 id.map_or_else(Vec::new, |req_id| vec![json_rpc_result(req_id, result)])
             }
-            "initialized" => {
-                self.initialized = true;
-                Vec::new()
-            }
+            "initialized" => Vec::new(),
             "shutdown" => {
-                self.shutdown_requested = true;
+                self.lifecycle = Lifecycle::ShutDown;
                 id.map_or_else(Vec::new, |req_id| {
                     vec![json_rpc_result(req_id, Value::Null)]
                 })
             }
             "exit" => {
-                self.exit_requested = true;
+                self.lifecycle = Lifecycle::Exited {
+                    after_shutdown: self.is_shutdown(),
+                };
                 Vec::new()
             }
             "textDocument/didOpen" => self.handle_did_open(&params),

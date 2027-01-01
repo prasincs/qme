@@ -234,6 +234,281 @@ fn demo_multiarch_fe25519() -> (Bool, Bool, Bool) {
   return (ok51, ok2625, ok42);
 }
 
+// ============================================================================
+// 3. The Rest of the Field API (mirrors `curve25519-dalek`'s `FieldElement`)
+// ============================================================================
+// Radix-polymorphic. Unless stated otherwise, inputs must satisfy
+// `0 <= limb[i] < 2^(radix[i] + 1)`, which every operation here also guarantees
+// for its output. Data flow is branch-free: `if`s and array indices depend only
+// on public limb/byte counters, never on limb values. Parameters are not marked
+// `secret` (matching the functions above), so the checker does not enforce this.
+
+fn fe25519_add(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  b: local Array<Int, k>,
+) -> unique Array<Int, k> {
+  let k: Nat = radix.len();
+  let mut h: unique Array<Int, k> = Array::fill(k, 0);
+  for i in 0..k {
+    h = h.set_inplace(i, a[i] + b[i]);
+  }
+  return fe25519_carry_pass(radix, h);
+}
+
+// a - b, computed as a + 4p - b so that no limb goes negative.
+fn fe25519_sub(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  b: local Array<Int, k>,
+) -> unique Array<Int, k> {
+  let k: Nat = radix.len();
+  let mut h: unique Array<Int, k> = Array::fill(k, 0);
+  for i in 0..k {
+    let mut p_limb: Int = pow2_factor(radix[i]) - 1;
+    if i == 0 {
+      p_limb = p_limb - 18;
+    }
+    h = h.set_inplace(i, a[i] + 4 * p_limb - b[i]);
+  }
+  return fe25519_carry_pass(radix, h);
+}
+
+fn fe25519_neg(radix: local Array<Int, k>, a: local Array<Int, k>) -> unique Array<Int, k> {
+  let k: Nat = radix.len();
+  let zero: unique Array<Int, k> = Array::fill(k, 0);
+  return fe25519_sub(radix, zero, a);
+}
+
+// 2 * a^2
+fn fe25519_sq2(radix: local Array<Int, k>, a: local Array<Int, k>) -> unique Array<Int, k> {
+  let s: unique Array<Int, k> = fe25519_sq(radix, a);
+  return fe25519_add(radix, s, s);
+}
+
+// a^((p - 5) / 8) = a^(2^252 - 3), by the same addition chain as `fe25519_inv`.
+fn fe25519_pow_p58(radix: local Array<Int, k>, z: local Array<Int, k>) -> unique Array<Int, k> {
+  let z2: unique Array<Int, k> = fe25519_sq(radix, z);
+  let z9: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z2, 2), z);
+  let z11: unique Array<Int, k> = fe25519_mul(radix, z9, z2);
+  let z_5_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_sq(radix, z11), z9);
+  let z_10_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_5_0, 5), z_5_0);
+  let z_20_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_10_0, 10), z_10_0);
+  let z_40_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_20_0, 20), z_20_0);
+  let z_50_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_40_0, 10), z_10_0);
+  let z_100_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_50_0, 50), z_50_0);
+  let z_200_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_100_0, 100), z_100_0);
+  let z_250_0: unique Array<Int, k> = fe25519_mul(radix, fe25519_pow2k(radix, z_200_0, 50), z_50_0);
+  return fe25519_mul(radix, fe25519_pow2k(radix, z_250_0, 2), z);
+}
+
+// Decode 32 little-endian bytes (each in 0..256); bit 255 is ignored.
+fn fe25519_from_bytes(
+  radix: local Array<Int, k>,
+  bytes: local Array<Int, 32>,
+) -> unique Array<Int, k> {
+  let k: Nat = radix.len();
+  let mut h: unique Array<Int, k> = Array::fill(k, 0);
+  let mut limb: Nat = 0;
+  let mut used: Int = 0;
+  let mut weight: Int = 1;
+  for n in 0..32 {
+    let mut rest: Int = bytes[n];
+    for _t in 0..8 {
+      let bit: (Int, Int) = carry_split(rest, 1);
+      rest = bit.1;
+      if limb < k {
+        h = h.set_inplace(limb, h[limb] + bit.0 * weight);
+        weight = weight * 2;
+        used = used + 1;
+        if used == radix[limb] {
+          limb = limb + 1;
+          used = 0;
+          weight = 1;
+        }
+      }
+    }
+  }
+  return h;
+}
+
+// Canonical 32-byte little-endian encoding of the value reduced into [0, p).
+fn fe25519_as_bytes(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+) -> unique Array<Int, 32> {
+  let k: Nat = radix.len();
+  let c: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(a));
+  let mut out: unique Array<Int, 32> = Array::fill(32, 0);
+  let mut byte: Nat = 0;
+  let mut used: Int = 0;
+  let mut weight: Int = 1;
+  for i in 0..k {
+    let mut rest: Int = c[i];
+    for _t in 0..radix[i] {
+      let bit: (Int, Int) = carry_split(rest, 1);
+      rest = bit.1;
+      if byte < 32 {
+        out = out.set_inplace(byte, out[byte] + bit.0 * weight);
+        weight = weight * 2;
+        used = used + 1;
+        if used == 8 {
+          byte = byte + 1;
+          used = 0;
+          weight = 1;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// 1 if `a == b` as field elements, else 0 (compares canonical forms, no branches).
+fn fe25519_ct_eq(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  b: local Array<Int, k>,
+) -> Int {
+  let k: Nat = radix.len();
+  let ca: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(a));
+  let cb: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(b));
+  let mut diff: Int = 0;
+  for i in 0..k {
+    diff = diff | (ca[i] ^ cb[i]);
+  }
+  // Adding 2^62 - 1 carries into bit 62 exactly when `diff` is non-zero.
+  let nonzero: (Int, Int) = carry_split(diff + (pow2_factor(62) - 1), 62);
+  return 1 - nonzero.1;
+}
+
+// 1 if the canonical encoding of `a` is odd ("negative" in the Ed25519 sense), else 0.
+fn fe25519_is_negative(radix: local Array<Int, k>, a: local Array<Int, k>) -> Int {
+  let c: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(a));
+  let low: (Int, Int) = carry_split(c[0], 1);
+  return low.0;
+}
+
+// Returns `b` if `choice == 1` and `a` if `choice == 0`, without branching.
+fn fe25519_select(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  b: local Array<Int, k>,
+  choice: Int,
+) -> unique Array<Int, k> {
+  let k: Nat = radix.len();
+  let mask: Int = 0 - choice;
+  let mut h: unique Array<Int, k> = Array::fill(k, 0);
+  for i in 0..k {
+    h = h.set_inplace(i, a[i] ^ ((a[i] ^ b[i]) & mask));
+  }
+  return h;
+}
+
+// `-a` if `choice == 1`, `a` if `choice == 0`.
+fn fe25519_conditional_negate(
+  radix: local Array<Int, k>,
+  a: local Array<Int, k>,
+  choice: Int,
+) -> unique Array<Int, k> {
+  let negated: unique Array<Int, k> = fe25519_neg(radix, a);
+  return fe25519_select(radix, a, negated, choice);
+}
+
+// The non-negative square root of -1.
+fn fe25519_sqrt_m1(radix: local Array<Int, k>) -> unique Array<Int, k> {
+  let bytes: unique Array<Int, 32> = [
+    176, 160, 14, 74, 39, 27, 238, 196, 120, 228, 47, 173, 6, 24, 67, 47,
+    167, 215, 251, 61, 153, 0, 77, 43, 11, 223, 193, 79, 128, 36, 131, 43
+  ];
+  return fe25519_from_bytes(radix, bytes);
+}
+
+// Square root of u/v, following `FieldElement::sqrt_ratio_i`. Returns
+//   (1, +sqrt(u/v))   if v != 0 and u/v is square, or u == 0;
+//   (0, 0)            if v == 0 and u != 0;
+//   (0, +sqrt(i*u/v)) if u/v is non-square.
+fn fe25519_sqrt_ratio_i(
+  radix: local Array<Int, k>,
+  u: local Array<Int, k>,
+  v: local Array<Int, k>,
+) -> (Int, unique Array<Int, k>) {
+  let v3: unique Array<Int, k> = fe25519_mul(radix, fe25519_sq(radix, v), v);
+  let v7: unique Array<Int, k> = fe25519_mul(radix, fe25519_sq(radix, v3), v);
+  let uv3: unique Array<Int, k> = fe25519_mul(radix, u, v3);
+  let uv7: unique Array<Int, k> = fe25519_mul(radix, u, v7);
+  let r: unique Array<Int, k> = fe25519_mul(radix, uv3, fe25519_pow_p58(radix, uv7));
+  let check: unique Array<Int, k> = fe25519_mul(radix, v, fe25519_sq(radix, r));
+
+  let i_val: unique Array<Int, k> = fe25519_sqrt_m1(radix);
+  let neg_u: unique Array<Int, k> = fe25519_neg(radix, u);
+  let correct: Int = fe25519_ct_eq(radix, check, u);
+  let flipped: Int = fe25519_ct_eq(radix, check, neg_u);
+  let flipped_i: Int = fe25519_ct_eq(radix, check, fe25519_mul(radix, neg_u, i_val));
+
+  let r_prime: unique Array<Int, k> = fe25519_mul(radix, i_val, r);
+  let fixed: unique Array<Int, k> = fe25519_select(radix, r, r_prime, flipped | flipped_i);
+  let sign: Int = fe25519_is_negative(radix, fixed);
+  let root: unique Array<Int, k> = fe25519_conditional_negate(radix, fixed, sign);
+  return (correct | flipped, root);
+}
+
+// Montgomery's trick over `n` elements stored back to back (element `e` occupies
+// limbs `e * k .. e * k + k`). As in `FieldElement::batch_invert`, zero elements
+// are skipped and stay zero.
+fn fe25519_batch_invert(
+  radix: local Array<Int, k>,
+  inputs: unique Array<Int, m>,
+  n: Nat,
+) -> unique Array<Int, m> {
+  let k: Nat = radix.len();
+  let m: Nat = inputs.len();
+  let mut vals: unique Array<Int, m> = inputs;
+  let mut scratch: unique Array<Int, m> = Array::fill(m, 0);
+  let zero: unique Array<Int, k> = Array::fill(k, 0);
+  let mut acc: unique Array<Int, k> = Array::fill(k, 0);
+  acc = acc.set_inplace(0, 1);
+
+  for e in 0..n {
+    let mut x: unique Array<Int, k> = Array::fill(k, 0);
+    for j in 0..k {
+      let at: Nat = e * k + j;
+      if at < m {
+        x = x.set_inplace(j, vals[at]);
+        scratch = scratch.set_inplace(at, acc[j]);
+      }
+    }
+    let skip: Int = fe25519_ct_eq(radix, x, zero);
+    let prod: unique Array<Int, k> = fe25519_mul(radix, acc, x);
+    acc = fe25519_select(radix, prod, acc, skip);
+  }
+
+  acc = fe25519_inv(radix, acc);
+
+  for step in 0..n {
+    let mut x: unique Array<Int, k> = Array::fill(k, 0);
+    let mut s: unique Array<Int, k> = Array::fill(k, 0);
+    for j in 0..k {
+      let back: Int = (n - 1 - step) * k + j;
+      if 0 <= back && back < m {
+        x = x.set_inplace(j, vals[back]);
+        s = s.set_inplace(j, scratch[back]);
+      }
+    }
+    let skip: Int = fe25519_ct_eq(radix, x, zero);
+    let tmp: unique Array<Int, k> = fe25519_mul(radix, acc, x);
+    let inverted: unique Array<Int, k> = fe25519_mul(radix, acc, s);
+    let out: unique Array<Int, k> = fe25519_select(radix, inverted, x, skip);
+    for j in 0..k {
+      let back: Int = (n - 1 - step) * k + j;
+      if 0 <= back && back < m {
+        vals = vals.set_inplace(back, out[j]);
+      }
+    }
+    acc = fe25519_select(radix, tmp, acc, skip);
+  }
+  return vals;
+}
+
 // ONE vertical zoom edge proves algebraic correctness for ANY valid Radix summing to 255!
 // Architecture-specific lowering (`u64 5x51`, `AVX2 10x25.5 x4`, `IFMA 5x51 x4`, `4x64 ADX`)
 // inherits this proof without duplicating the mathematical specification.

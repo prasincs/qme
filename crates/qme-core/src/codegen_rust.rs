@@ -2582,6 +2582,20 @@ impl<'a> RustEmitter<'a> {
         tmp_counter: &mut usize,
         out: &mut String,
     ) -> Result<(), String> {
+        // Nothing after an unconditional `return` can run. Dropping it keeps the peepholes
+        // below sound: they may remove a binding that only such dead code still mentions.
+        let reachable;
+        let block = match block.stmts.iter().position(|s| matches!(s, Stmt::Return { .. })) {
+            Some(i) if i + 1 < block.stmts.len() || block.tail_expr.is_some() => {
+                reachable = Block {
+                    stmts: block.stmts[..=i].to_vec(),
+                    tail_expr: None,
+                    span: block.span,
+                };
+                &reachable
+            }
+            _ => block,
+        };
         let mut live_after_stmts: Vec<LiveSet> = vec![LiveSet::new(); block.stmts.len()];
         let mut cur_live = live_out.clone();
         if let Some(tail) = &block.tail_expr {
@@ -4235,6 +4249,11 @@ impl<'a> RustEmitter<'a> {
                         };
                         Ok(format!("{f}({l}, {r})"))
                     }
+                    // `x << k` means `x * 2^k` and `x >> k` means floor division: a machine
+                    // shift that loses bits or masks its amount would disagree with both
+                    // `eval.rs` and the solver, so it traps (or sign-fills) instead.
+                    BinOp::Shl if self.trap() => Ok(format!("__qme_shl({l}, {r})")),
+                    BinOp::Shr if self.trap() => Ok(format!("__qme_shr({l}, {r})")),
                     _ => Ok(format!("(({l}) {op} ({r}))")),
                 }
             }
@@ -4479,11 +4498,27 @@ impl<'a> RustEmitter<'a> {
                     }
                     inner_env.insert(p.name.clone(), VarInfo::owned(pty));
                 }
+                // A closure captures values, not variables: assigning to a captured `let mut`
+                // afterwards must not change (or be blocked by) the closure.
+                let by_value = closure_value_captures(params, body, env);
+                let mut rebinds = String::new();
+                for name in by_value.iter().flatten() {
+                    if let Some(info) = inner_env.get_mut(name) {
+                        let id = escape_ident(name);
+                        let _ = write!(rebinds, "let {id} = &{id}; ");
+                        info.is_borrowed = true;
+                    }
+                }
                 *self.closure_nest_depth.borrow_mut() += 1;
                 let body_res = self.emit_expr_owned(body, &inner_env, &LiveSet::new(), tmp_counter);
                 *self.closure_nest_depth.borrow_mut() -= 1;
                 let body_s = body_res?;
-                Ok(format!("|{}| {body_s}", pparts.join(", ")))
+                let params_s = pparts.join(", ");
+                Ok(match by_value {
+                    None => format!("|{params_s}| {body_s}"),
+                    Some(_) if rebinds.is_empty() => format!("move |{params_s}| {body_s}"),
+                    Some(_) => format!("{{ {rebinds}move |{params_s}| {body_s} }}"),
+                })
             }
             Expr::Thunk { body, .. } => {
                 *self.closure_nest_depth.borrow_mut() += 1;
@@ -9630,6 +9665,47 @@ fn scan_expr_helpers(expr: &Expr, cs: &mut bool, css: &mut bool, many_lazy: &mut
 
 /// Returns true iff `expr` references any variable currently stored in a `LocalCell` (RefCell)
 /// or borrowed ref, in which case a lazy closure should borrow (`||`) rather than `move ||`.
+/// Decides whether a closure can capture its environment by value (`move`), which is what the
+/// language means: scalars and references are copied in, owned aggregates are captured through
+/// a shared reference taken at creation. Returns the aggregates to re-bind as references, or
+/// `None` to keep Rust's default by-reference capture (the body writes an outer variable, or
+/// captures something this scheme does not model).
+fn closure_value_captures(
+    params: &[crate::lang::Param],
+    body: &Expr,
+    env: &BTreeMap<String, VarInfo>,
+) -> Option<Vec<String>> {
+    let bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+    let mut written = BTreeSet::new();
+    collect_written_vars_in_expr(body, &bound, &mut written);
+    if written.iter().any(|v| env.contains_key(v)) {
+        return None;
+    }
+    let mut reads = LiveSet::new();
+    add_expr_reads(body, &mut reads);
+    let mut rebinds = BTreeSet::new();
+    for place in &reads {
+        let (LivePlace::Whole(name) | LivePlace::Field(name, _)) = place;
+        if bound.contains(name) {
+            continue;
+        }
+        let Some(info) = env.get(name) else { continue };
+        if !matches!(info.capture, CaptureKind::Local) || info.is_cap_ref || info.is_mut_slice {
+            return None;
+        }
+        match &info.ty {
+            LoweredTy::Unknown => return None,
+            _ if info.is_borrowed => {}
+            ty if ty.is_copy() => {}
+            LoweredTy::Array(_) | LoweredTy::Struct(..) | LoweredTy::Enum(..) | LoweredTy::Str => {
+                rebinds.insert(name.clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(rebinds.into_iter().collect())
+}
+
 fn expr_captures_local_cell(expr: &Expr, env: &BTreeMap<String, VarInfo>) -> bool {
     let mut reads = LiveSet::new();
     add_expr_reads(expr, &mut reads);
@@ -10403,6 +10479,47 @@ fn __qme_sub<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qsub(b) }
 fn __qme_mul<A: __QmeArith<B>, B>(a: A, b: B) -> A::Output { a.__qmul(b) }
 #[inline(always)]
 fn __qme_neg<A: __QmeNeg>(a: A) -> A::Output { a.__qneg() }
+pub trait __QmeShift: Sized {
+    /// `self * 2^k` if it fits, else `None`.
+    fn __qshl(self, k: u32) -> Option<Self>;
+    /// `floor(self / 2^k)`; an amount past the width yields the sign fill (0 or -1).
+    fn __qshr(self, k: u32) -> Self;
+}
+macro_rules! __qme_shift_int {
+    ($($t:ty)*) => {$(
+        impl __QmeShift for $t {
+            #[inline(always)]
+            fn __qshl(self, k: u32) -> Option<$t> {
+                match self.checked_shl(k) {
+                    Some(r) if (r >> k) == self => Some(r),
+                    _ => None,
+                }
+            }
+            #[inline(always)]
+            fn __qshr(self, k: u32) -> $t {
+                match self.checked_shr(k) {
+                    Some(r) => r,
+                    None => (self >> (<$t>::BITS - 1)) >> 1,
+                }
+            }
+        }
+    )*};
+}
+__qme_shift_int!(i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize);
+#[inline(always)]
+fn __qme_shl<A: __QmeShift, B: TryInto<u32>>(a: A, b: B) -> A {
+    match b.try_into() {
+        Ok(k) => match a.__qshl(k) { Some(v) => v, None => __qme_overflow() },
+        Err(_) => __qme_overflow(),
+    }
+}
+#[inline(always)]
+fn __qme_shr<A: __QmeShift, B: TryInto<u32>>(a: A, b: B) -> A {
+    match b.try_into() {
+        Ok(k) => a.__qshr(k),
+        Err(_) => __qme_overflow(),
+    }
+}
 "#;
 
 #[cfg(test)]

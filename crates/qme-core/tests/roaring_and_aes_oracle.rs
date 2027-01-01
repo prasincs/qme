@@ -443,6 +443,49 @@ fn decode_and_verify_roaring_invariants(raw: &[i128]) -> BTreeSet<u16> {
     set
 }
 
+/// Lifts the oracle's flat `[kind, len, payload...]` form into the `.qme` `Container` enum.
+fn to_container(flat: &[i128]) -> EvalValue {
+    let variant = match flat[0] {
+        0 => "ArrayC",
+        1 => "BitmapC",
+        2 => "RunC",
+        other => panic!("unknown kind {other}"),
+    };
+    EvalValue::Enum {
+        enum_name: "Container".to_string(),
+        variant: variant.to_string(),
+        fields: vec![EvalValue::Int(flat[1]), to_qme_ints(&flat[2..])],
+    }
+}
+
+/// Flattens a `.qme` `Container` back to `[kind, len, payload...]` without dropping or
+/// repairing anything, so the invariant checker still sees the real payload length.
+fn from_container(val: EvalValue) -> Vec<i128> {
+    let EvalValue::Enum {
+        enum_name,
+        variant,
+        fields,
+    } = val
+    else {
+        panic!("expected Container, got {val}");
+    };
+    assert_eq!(enum_name, "Container");
+    let kind = match variant.as_str() {
+        "ArrayC" => 0,
+        "BitmapC" => 1,
+        "RunC" => 2,
+        other => panic!("unknown Container variant {other}"),
+    };
+    let [EvalValue::Int(len), payload]: [EvalValue; 2] =
+        fields.try_into().expect("Container variant has 2 fields")
+    else {
+        panic!("Container length field must be Int");
+    };
+    let mut flat = vec![kind, len];
+    flat.extend(expect_ints(payload));
+    flat
+}
+
 fn container_byte_cost(raw: &[i128]) -> usize {
     match raw[0] {
         0 => 2 * (raw[1] as usize),
@@ -490,20 +533,20 @@ fn roaring_bitmap_demo_and_all_9_container_pairs_smoke() {
             let expected_and: BTreeSet<u16> = sa.intersection(sb).copied().collect();
             let expected_or: BTreeSet<u16> = sa.union(sb).copied().collect();
 
-            let raw_and = expect_ints(eval_both(
+            let raw_and = from_container(eval_both(
                 &orig,
                 &erased,
                 "roaring_and",
-                vec![to_qme_ints(ca), to_qme_ints(cb)],
+                vec![to_container(ca), to_container(cb)],
             ));
             let got_and = decode_and_verify_roaring_invariants(&raw_and);
             assert_eq!(got_and, expected_and, "AND mismatch for ({na}, {nb})");
 
-            let raw_or = expect_ints(eval_both(
+            let raw_or = from_container(eval_both(
                 &orig,
                 &erased,
                 "roaring_or",
-                vec![to_qme_ints(ca), to_qme_ints(cb)],
+                vec![to_container(ca), to_container(cb)],
             ));
             let got_or = decode_and_verify_roaring_invariants(&raw_or);
             assert_eq!(got_or, expected_or, "OR mismatch for ({na}, {nb})");
@@ -600,37 +643,37 @@ proptest! {
                 &orig,
                 &erased,
                 "roaring_contains",
-                vec![to_qme_ints(&ca), EvalValue::Int(i128::from(p))],
+                vec![to_container(&ca), EvalValue::Int(i128::from(p))],
             );
             prop_assert_eq!(got_in, EvalValue::Bool(sa.contains(&p)));
         }
 
         // 2. Intersection matches BTreeSet::intersection & satisfies strict invariants
         let expected_and: BTreeSet<u16> = sa.intersection(&sb).copied().collect();
-        let raw_and = expect_ints(eval_both(
+        let raw_and = from_container(eval_both(
             &orig,
             &erased,
             "roaring_and",
-            vec![to_qme_ints(&ca), to_qme_ints(&cb)],
+            vec![to_container(&ca), to_container(&cb)],
         ));
         prop_assert_eq!(decode_and_verify_roaring_invariants(&raw_and), expected_and);
 
         // 3. Union matches BTreeSet::union & dynamically promotes Array -> Bitmap when > 32
         let expected_or: BTreeSet<u16> = sa.union(&sb).copied().collect();
-        let raw_or = expect_ints(eval_both(
+        let raw_or = from_container(eval_both(
             &orig,
             &erased,
             "roaring_or",
-            vec![to_qme_ints(&ca), to_qme_ints(&cb)],
+            vec![to_container(&ca), to_container(&cb)],
         ));
         prop_assert_eq!(decode_and_verify_roaring_invariants(&raw_or), expected_or);
 
         // 4. `roaring_run_optimize` preserves set semantics AND picks minimum-byte representation!
-        let raw_opt = expect_ints(eval_both(
+        let raw_opt = from_container(eval_both(
             &orig,
             &erased,
             "roaring_run_optimize",
-            vec![to_qme_ints(&ca)],
+            vec![to_container(&ca)],
         ));
         prop_assert_eq!(decode_and_verify_roaring_invariants(&raw_opt), sa.clone());
         let opt_cost = container_byte_cost(&raw_opt);

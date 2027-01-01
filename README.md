@@ -359,7 +359,7 @@ All measurements are taken in `--release` on real compiled `.qme` programs again
 | **Compiled Effect Handlers** | User-defined stateful `Yield` (`effect_handler_bench.qme`, 10M resumes) | **`1.24–1.27 ns/resume`** | `<= 15 ns` (`1.241 ns` direct = `0.974×` Rust, `1.269 ns` cap-passed = `1.011×` Rust, 50/50 x86-64 insns) |
 | **Cranelift Direct ELF** | `--backend cranelift` compile+link (`x86_64`, zero `rustc` middleman) | **`25.2–49.2 ms`** · **`13.2 KB`** bin | **`4.3×–9.9×` faster** than `rustc`; `13.2 KB` binary vs. `4.53 MB` Rust debug; `0 B` Grade-0 `.o` diff; `0` leaks |
 | **Incremental Salsa (`1M` LOC)** | 500 modules × 2,000 LOC (`100,000` fns), 2-tier signature/body cutoff | **`16.2–18.5 ms`** · **`0` downstream** | Persistent in-memory `QmeSalsaDb` (`<= 250 ms`, `0` spurious reloads; warm no-op `0.169 ms`) |
-| **WebAssembly `std` (`wasm32`)** | `combined_6_workloads` (`--crate-type=bin -Oz -C lto=fat -C panic=abort`) | **`1.083×` gzip** · **`0 B` Grade-0** | `17,873 B` gz vs. `16,510 B` Rust `std`; `async_channel_l3` live L0+L1+L2 `27,500 B == 27,500 B` (identical SHA-256) |
+| **WebAssembly `std` (`wasm32`)** | `combined_6_workloads` (`--crate-type=bin -Oz -C lto=fat -C panic=abort`) | **`1.127×` gzip** · **`0 B` Grade-0** | `18,604 B` gz vs. `16,510 B` Rust `std`; `async_channel_l3` live L0+L1+L2 `27,500 B == 27,500 B` (identical SHA-256) |
 | **WebAssembly `#![no_std]` (`ADR-028`)** | `combined_6_workloads --no-std` (`--crate-type=cdylib` vs. identical-flag Rust `cdylib`) | **`20,567 B` raw · `8,171 B` gz** | **`1.93×` smaller** than Rust `std` `cdylib` (`15,759 B` gz), **`0.978×`** Rust `no_std` `cdylib` (`8,355 B` gz); `0 B` Grade-0 diff (`fe25519_mul` `7,210 B == 7,210 B`) |
 | **Semantic Zoom (`L0/L3`)** | `examples/async_channel_l3.qme` (`382` L0 LOC / `13` L3 LOC) | **`29.38×`** · **`LIVE`** | `>= 10.0×` compression, `100%` badge coverage (`TS -> LIVE`), `51` `qme-smt` discharges |
 
@@ -387,7 +387,7 @@ flowchart TB
     direction LR
     M1["29.38× Compression<br/>382 L0 / 13 L3 LOC (≥ 10×)<br/>4 distinct Lean 4 models · WET"]:::proved
     M2["51 Tier-1 SMT Discharges<br/>Farkas/LRAT proof kernel<br/>bounds · Nat · ring math"]:::smt
-    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>28,034 B == 28,034 B SHA-256"]:::obs
+    M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>27,962 B == 27,962 B SHA-256"]:::obs
     M4["Badge Lattice: TI ≺ TS ≺ LIVE<br/>Meet κ₁ ⊓ κ₂ · 100% coverage<br/>TI warning never laundered"]:::warn
   end
 

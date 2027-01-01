@@ -127,6 +127,7 @@ pub fn check_program(program: &Program) -> CheckReport {
                     ef.name.clone(),
                     FnSig {
                         type_params: Vec::new(),
+                        param_names: ef.params.iter().map(|p| p.name.clone()).collect(),
                         params: ef.params.iter().map(|p| p.ty.clone()).collect(),
                         ret_ty: ef.ret_ty.clone(),
                         effects: ef.effects.clone(),
@@ -145,6 +146,7 @@ pub fn check_program(program: &Program) -> CheckReport {
                     func.name.clone(),
                     FnSig {
                         type_params: func.type_params.clone(),
+                        param_names: func.params.iter().map(|p| p.name.clone()).collect(),
                         params: func.params.iter().map(|p| p.ty.clone()).collect(),
                         ret_ty: func.ret_ty.clone(),
                         effects: func.effects.clone(),
@@ -240,6 +242,7 @@ pub fn check_program(program: &Program) -> CheckReport {
 #[derive(Debug, Clone)]
 struct FnSig {
     type_params: Vec<String>,
+    param_names: Vec<String>,
     params: Vec<TypeExpr>,
     ret_ty: TypeExpr,
     #[allow(dead_code)]
@@ -6105,85 +6108,20 @@ impl Checker {
             );
             return;
         }
+        // A guarded arm may decline any value, so it covers nothing.
         let unguarded: Vec<&Pattern> = arms
             .iter()
             .filter(|a| a.guard.is_none())
             .map(|a| &a.pattern)
             .collect();
-        if unguarded.iter().any(|p| pattern_is_irrefutable(p)) {
-            return;
-        }
-
-        // Check enum variant exhaustiveness when matching an enum
-        let mut matched_enum: Option<String> = None;
-        let mut covered_variants: BTreeSet<String> = BTreeSet::new();
-        let mut has_bool_true = false;
-        let mut has_bool_false = false;
-        let mut has_int = false;
-
-        for p in &unguarded {
-            match p {
-                Pattern::Enum {
-                    enum_name,
-                    variant,
-                    fields,
-                    ..
-                } => {
-                    if let Some(en) = enum_name {
-                        matched_enum = Some(en.clone());
-                    } else if matched_enum.is_none() {
-                        // Try finding unique enum containing this variant
-                        for (ename, edecl) in &self.enums {
-                            if edecl.variants.iter().any(|v| v.name == *variant) {
-                                matched_enum = Some(ename.clone());
-                                break;
-                            }
-                        }
-                    }
-                    if fields.iter().all(pattern_is_irrefutable) {
-                        covered_variants.insert(variant.clone());
-                    }
-                }
-                Pattern::Bool(true, _) => has_bool_true = true,
-                Pattern::Bool(false, _) => has_bool_false = true,
-                Pattern::Int(_, _) => has_int = true,
-                _ => {}
-            }
-        }
-
-        if let Some(ename) = matched_enum {
-            if let Some(edecl) = self.enums.get(&ename) {
-                let missing: Vec<&str> = edecl
-                    .variants
-                    .iter()
-                    .map(|v| v.name.as_str())
-                    .filter(|v| !covered_variants.contains(*v))
-                    .collect();
-                if !missing.is_empty() {
-                    self.emit(
-                        "E-Match-NonExhaustive",
-                        format!(
-                            "non-exhaustive `match` on enum `{ename}`: missing variant(s) {}",
-                            missing.join(", ")
-                        ),
-                        span,
-                    );
-                }
-            }
-            return;
-        }
-        if (has_bool_true || has_bool_false) && !(has_bool_true && has_bool_false) {
+        let decls = super::exhaustive::Decls {
+            enums: &self.enums,
+            structs: &self.structs,
+        };
+        if let Some(case) = decls.missing_case(&unguarded) {
             self.emit(
                 "E-Match-NonExhaustive",
-                "non-exhaustive `match` on `Bool`: missing `true` or `false` arm",
-                span,
-            );
-            return;
-        }
-        if has_int {
-            self.emit(
-                "E-Match-NonExhaustive",
-                "non-exhaustive `match` on `Int`: add a wildcard `_` arm",
+                format!("non-exhaustive `match`: `{case}` is not covered"),
                 span,
             );
         }
@@ -7605,6 +7543,23 @@ impl Checker {
             } else {
                 subst_type(&sig.ret_ty, &subst)
             };
+            // A length such as `Array<T, n>` in the return type names the CALLEE's parameter.
+            // Rewrite it in terms of the caller's argument, or forget it when the argument has
+            // no stable name here; left as is, it would be read as the caller's own `n`.
+            let index_args: BTreeMap<&str, Option<&Expr>> = sig
+                .param_names
+                .iter()
+                .zip(args)
+                .map(|(name, arg)| {
+                    let stable = match arg {
+                        Expr::Int(..) => true,
+                        Expr::Var(v, _) => env.get(v).is_some_and(|b| !b.mutable),
+                        _ => false,
+                    };
+                    (name.as_str(), stable.then_some(arg))
+                })
+                .collect();
+            let instantiated_ret = instantiate_value_indices(&instantiated_ret, &index_args);
             let ret_mode = instantiated_ret.mode;
             return (Some(instantiated_ret), ret_mode);
         }
@@ -8085,6 +8040,10 @@ impl Checker {
                     && st.cap_effect_name().is_some()
                 {
                     mode.locality = Locality::Local;
+                } else if self.type_crosses_uniqueness_ty(scrut_ty) {
+                    // A scalar payload is copied out of the scrutinee, so it is not confined
+                    // to the scrutinee's region (same rule as indexing an array of scalars).
+                    mode.locality = Locality::Global;
                 }
                 let id = self.fresh_id();
                 let binding = Binding {
@@ -10177,6 +10136,48 @@ fn array_type_with_len(elem: Option<TypeExpr>, len: Option<Expr>) -> TypeExpr {
     }
 }
 
+/// Rewrites the value indices of `ty` (array lengths) from callee parameters to caller
+/// arguments. An index that mentions a parameter without a stable argument is dropped, leaving
+/// that length unknown.
+fn instantiate_value_indices(ty: &TypeExpr, args: &BTreeMap<&str, Option<&Expr>>) -> TypeExpr {
+    fn index(expr: &Expr, args: &BTreeMap<&str, Option<&Expr>>) -> Option<Expr> {
+        match expr {
+            Expr::Int(..) => Some(expr.clone()),
+            Expr::Var(name, _) => args.get(name.as_str()).copied().flatten().cloned(),
+            Expr::Binary { op, lhs, rhs, span } => Some(Expr::Binary {
+                op: *op,
+                lhs: Box::new(index(lhs, args)?),
+                rhs: Box::new(index(rhs, args)?),
+                span: *span,
+            }),
+            _ => None,
+        }
+    }
+    let kind = match &ty.kind {
+        TypeKind::Named {
+            name,
+            type_args,
+            value_indices,
+        } => TypeKind::Named {
+            name: name.clone(),
+            type_args: type_args
+                .iter()
+                .map(|t| instantiate_value_indices(t, args))
+                .collect(),
+            value_indices: value_indices
+                .iter()
+                .map(|e| index(e, args))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default(),
+        },
+        TypeKind::Tuple(elems) => {
+            TypeKind::Tuple(elems.iter().map(|t| instantiate_value_indices(t, args)).collect())
+        }
+        other => other.clone(),
+    };
+    TypeExpr { kind, ..ty.clone() }
+}
+
 fn subst_expr_var(expr: &Expr, from: &str, to: &str) -> Expr {
     if from == to {
         return expr.clone();
@@ -11369,15 +11370,6 @@ fn contains_string_literal_block(block: &Block) -> Option<Span> {
         .tail_expr
         .as_deref()
         .and_then(contains_string_literal)
-}
-
-fn pattern_is_irrefutable(pat: &Pattern) -> bool {
-    match pat {
-        Pattern::Wildcard(_) | Pattern::Var(_, _) | Pattern::Unit(_) => true,
-        Pattern::Tuple(pats, _) => pats.iter().all(pattern_is_irrefutable),
-        Pattern::Struct { fields, .. } => fields.iter().all(|(_, p)| pattern_is_irrefutable(p)),
-        Pattern::Int(_, _) | Pattern::Bool(_, _) | Pattern::Enum { .. } => false,
-    }
 }
 
 fn collect_pattern_bound_vars(pat: &Pattern, bound: &mut BTreeSet<String>) {
