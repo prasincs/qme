@@ -644,7 +644,7 @@ impl<'a> FnLowerer<'a> {
             Expr::Bool(b, _) => Ok(MirExpr::Bool(*b)),
             Expr::Int(n, _) => Ok(MirExpr::Int(*n, MirType::Int(self.int_width))),
             Expr::Float(s, _) => Ok(MirExpr::Float(s.clone())),
-            Expr::Str(_, span) => Err(self.err_unsupported(*span, "Expr::Str")),
+            Expr::Str(s, _) => Ok(MirExpr::Str(s.clone())),
             Expr::Var(name, _) => {
                 if self.active_regions.contains(name) {
                     Ok(MirExpr::Unit)
@@ -786,13 +786,13 @@ impl<'a> FnLowerer<'a> {
             Expr::Call {
                 callee,
                 args,
-                span: _,
+                span,
             } => {
                 let mut mir_args = Vec::with_capacity(args.len());
                 for a in args {
                     mir_args.push(self.lower_expr(a, env)?);
                 }
-                let ty = self.infer_call_ret_ty(callee, &mir_args);
+                let ty = self.infer_call_ret_ty(callee, &mir_args, *span)?;
                 Ok(MirExpr::Call {
                     callee: callee.clone(),
                     args: mir_args,
@@ -919,7 +919,7 @@ impl<'a> FnLowerer<'a> {
                 let mir_base = self.lower_expr(base, env)?;
                 let mir_idx = self.lower_expr(index, env)?;
                 let elem_ty = match mir_base.ty() {
-                    MirType::Array(elem, _) => *elem,
+                    MirType::Array(elem, _) | MirType::Vec(elem) => *elem,
                     other => other,
                 };
                 Ok(MirExpr::Index {
@@ -1191,16 +1191,21 @@ impl<'a> FnLowerer<'a> {
         MirOverflow::Trap
     }
 
-    fn infer_call_ret_ty(&self, callee: &str, args: &[MirExpr]) -> MirType {
+    fn infer_call_ret_ty(
+        &self,
+        callee: &str,
+        args: &[MirExpr],
+        span: Span,
+    ) -> Result<MirType, MirLowerError> {
         if let Some(ty) = self.fn_sigs.get(callee) {
-            return ty.clone();
+            return Ok(ty.clone());
         }
         if let Some((enum_name, _)) = callee.split_once("::")
             && self.enums.contains_key(enum_name)
         {
-            return MirType::Enum(enum_name.to_string());
+            return Ok(MirType::Enum(enum_name.to_string()));
         }
-        match callee {
+        let ty = match callee {
             "Array::fill" => {
                 let elem_ty = args
                     .get(1)
@@ -1217,16 +1222,22 @@ impl<'a> FnLowerer<'a> {
                 .first()
                 .map(MirExpr::ty)
                 .unwrap_or(MirType::Int(self.int_width)),
-            // Growable-array builtins: the result array has no static length.
+            // Growable-array builtins: accept both `Vec<T>` and `Array<T>` (dropping static length).
             "vec_push" | "vec_set" | "vec_pop" | "vec_get" => {
-                let (array, elem) = match args.first().map(MirExpr::ty) {
+                let (container, elem) = match args.first().map(MirExpr::ty) {
+                    Some(MirType::Vec(elem)) => (MirType::Vec(elem.clone()), *elem),
                     Some(MirType::Array(elem, _)) => (MirType::Array(elem.clone(), None), *elem),
-                    _ => return MirType::Int(self.int_width),
+                    other => {
+                        return Err(self.err_unsupported(
+                            span,
+                            &format!("{callee} expects Vec or Array argument, got {other:?}"),
+                        ));
+                    }
                 };
                 match callee {
-                    "vec_pop" => MirType::Tuple(vec![array, elem]),
+                    "vec_pop" => MirType::Tuple(vec![container, elem]),
                     "vec_get" => elem,
-                    _ => array,
+                    _ => container,
                 }
             }
             "carry_split" => MirType::Tuple(vec![
@@ -1235,8 +1246,15 @@ impl<'a> FnLowerer<'a> {
             ]),
             "sqrt_f64" | "int_to_float" => MirType::Float,
             "float_to_int" => MirType::Int(self.int_width),
+            "read_file" | "str_slice" | "str_concat" => MirType::String,
+            "write_file" | "str_eq" => MirType::Bool,
+            "str_len" | "str_byte_at" => MirType::Int(self.int_width),
+            "vec_len" => MirType::Nat,
+            "print_str" | "print_int" | "print_float" | "print_bool" => MirType::Unit,
+            "vec_new" => MirType::Vec(Box::new(MirType::Int(self.int_width))),
             _ => MirType::Int(self.int_width),
-        }
+        };
+        Ok(ty)
     }
 }
 
@@ -1260,6 +1278,7 @@ fn subst_type_params(ty: &MirType, params: &[String], args: &[MirType]) -> MirTy
                 .collect(),
         ),
         MirType::Boxed(inner) => MirType::Boxed(Box::new(subst_type_params(inner, params, args))),
+        MirType::Vec(elem) => MirType::Vec(Box::new(subst_type_params(elem, params, args))),
         other => other.clone(),
     }
 }
@@ -1356,6 +1375,23 @@ fn lower_type(
             });
             Ok(MirType::Array(Box::new(elem), len))
         }
+        TypeKind::Named {
+            name, type_args, ..
+        } if name == "Vec" => {
+            let elem = match type_args.first() {
+                Some(t) => lower_type(
+                    t,
+                    int_width,
+                    func,
+                    span,
+                    type_params,
+                    known_structs,
+                    known_enums,
+                )?,
+                None => MirType::Int(int_width),
+            };
+            Ok(MirType::Vec(Box::new(elem)))
+        }
         TypeKind::Named { name, .. } if type_params.contains(name) => {
             Ok(MirType::TypeParam(name.clone()))
         }
@@ -1370,11 +1406,7 @@ fn lower_type(
             span,
             name: name.clone(),
         }),
-        TypeKind::String => Err(MirLowerError::Unsupported {
-            func: func.to_string(),
-            span,
-            construct: "TypeKind::String".to_string(),
-        }),
+        TypeKind::String => Ok(MirType::String),
         TypeKind::View => Ok(MirType::Unit),
         TypeKind::Cap(_) => Err(MirLowerError::Unsupported {
             func: func.to_string(),

@@ -588,3 +588,164 @@ fn struct_with_fixed_array_is_not_pod_copy() {
         "struct containing Array<U32, 4> must have is_pod_copy == false"
     );
 }
+
+#[test]
+fn lowers_string_vec_and_io_examples() {
+    let targets = [
+        "hello_world.qme",
+        "blood_bgrep.qme",
+        "blood_json_parser.qme",
+    ];
+    for file in targets {
+        let mir = lower_example(file)
+            .unwrap_or_else(|e| panic!("expected {file} to lower cleanly, got: {e}"));
+        assert!(
+            !mir.functions.is_empty(),
+            "expected at least one lowered function in {file}"
+        );
+    }
+
+    let hw = lower_example("hello_world.qme").expect("lower hello_world");
+    let main_fn = hw
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main present");
+    assert!(matches!(
+        &main_fn.body.stmts[0],
+        MirStmt::Let {
+            name,
+            ty: super::MirType::String,
+            value: MirExpr::Str(s),
+            ..
+        } if name == "msg" && s == "hello world"
+    ));
+}
+
+#[test]
+fn string_and_vec_have_heap_pointer_layout() {
+    let src = r#"
+        struct Buf {
+            label: String,
+            items: Vec<Int>,
+        }
+        fn noop() -> Int {
+            return 0;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse Buf");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower Buf");
+    let def = mir.struct_def("Buf").expect("Buf struct def");
+    let layout = def.layout.as_ref().expect("Buf layout");
+    assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 8);
+    assert_eq!(layout.field_offsets, vec![0, 8]);
+    assert!(
+        !layout.is_pod_copy,
+        "struct containing String and Vec<Int> must have is_pod_copy == false"
+    );
+}
+
+#[test]
+fn infers_string_vec_and_io_builtin_return_types() {
+    let src = r#"
+        fn check_builtins(path: String, s: String) -> Bool ! IO {
+            let content: String = read_file(path);
+            let ok_write: Bool = write_file(path, content);
+            let n: Int = str_len(content);
+            let b: Int = str_byte_at(content, 0);
+            let sub: String = str_slice(content, 0, n);
+            let joined: String = str_concat(sub, s);
+            let same: Bool = str_eq(joined, s);
+            print_str(joined);
+            print_int(b);
+            print_float(1.5);
+            print_bool(same);
+            let v0: Vec<Int> = vec_new();
+            let v1: Vec<Int> = vec_push(v0, 42);
+            let v2: Vec<Int> = vec_set(v1, 0, 7);
+            let _len: Nat = vec_len(v2);
+            let _elem: Int = vec_get(v2, 0);
+            let (_v3, _popped) = vec_pop(v2);
+            return ok_write && same;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse check_builtins");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower check_builtins");
+    let func = &mir.functions[0];
+    assert_eq!(func.ret_ty, super::MirType::Bool);
+
+    let find_let_val_ty = |name: &str| {
+        func.body
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                MirStmt::Let {
+                    name: n, value, ..
+                } if n == name => Some(value.ty()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing let `{name}`"))
+    };
+
+    assert_eq!(find_let_val_ty("content"), super::MirType::String);
+    assert_eq!(find_let_val_ty("ok_write"), super::MirType::Bool);
+    assert_eq!(find_let_val_ty("n"), super::MirType::Int(mir.int_width));
+    assert_eq!(find_let_val_ty("b"), super::MirType::Int(mir.int_width));
+    assert_eq!(find_let_val_ty("sub"), super::MirType::String);
+    assert_eq!(find_let_val_ty("joined"), super::MirType::String);
+    assert_eq!(find_let_val_ty("same"), super::MirType::Bool);
+    let vec_int = super::MirType::Vec(Box::new(super::MirType::Int(mir.int_width)));
+    assert_eq!(find_let_val_ty("v0"), vec_int);
+    assert_eq!(find_let_val_ty("v1"), vec_int);
+    assert_eq!(find_let_val_ty("v2"), vec_int);
+    assert_eq!(find_let_val_ty("_len"), super::MirType::Nat);
+    assert_eq!(find_let_val_ty("_elem"), super::MirType::Int(mir.int_width));
+}
+
+#[test]
+fn vec_len_is_nat_print_bool_is_unit_and_non_vec_errors() {
+    let src = r#"
+        fn check_types(flag: Bool) -> Unit ! IO {
+            let pb: Unit = print_bool(flag);
+            let v: Vec<Int> = vec_new();
+            let _n: Nat = vec_len(v);
+            return pb;
+        }
+    "#;
+    let prog = parse_program(src).expect("parse check_types");
+    let mir = lower_program(&prog, &BTreeSet::new()).expect("lower check_types");
+    let func = &mir.functions[0];
+    let find_let_val_ty = |name: &str| {
+        func.body
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                MirStmt::Let {
+                    name: n, value, ..
+                } if n == name => Some(value.ty()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing let `{name}`"))
+    };
+    assert_eq!(find_let_val_ty("pb"), super::MirType::Unit);
+    assert_eq!(find_let_val_ty("_n"), super::MirType::Nat);
+
+    for bad_call in [
+        "vec_push(1, 2)",
+        "vec_set(1, 0, 2)",
+        "vec_pop(1)",
+        "vec_get(1, 0)",
+    ] {
+        let bad_src = format!(
+            "fn bad() -> Int {{\n    let _x = {bad_call};\n    return 0;\n}}\n"
+        );
+        let bad_prog = parse_program(&bad_src).expect("parse bad_src");
+        let err = lower_program(&bad_prog, &BTreeSet::new())
+            .expect_err(&format!("expected {bad_call} to reject non-Vec argument"));
+        assert!(
+            matches!(err, MirLowerError::Unsupported { .. }),
+            "expected MirLowerError::Unsupported for {bad_call}, got {err:?}"
+        );
+    }
+}

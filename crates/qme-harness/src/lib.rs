@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod codegen_cranelift;
+pub mod codegen_cranelift_mir;
 pub mod demo;
 pub mod diagnostics;
 pub mod gate1;

@@ -56,6 +56,8 @@ pub enum MirType {
     TypeParam(String),
     /// Heap-boxed indirection used for recursive enum fields (e.g., `RBTree::Node`).
     Boxed(Box<MirType>),
+    String,
+    Vec(Box<MirType>),
 }
 
 impl MirType {
@@ -105,7 +107,9 @@ impl MirType {
             | Self::Struct(_)
             | Self::Enum(_)
             | Self::TypeParam(_)
-            | Self::Boxed(_) => None,
+            | Self::Boxed(_)
+            | Self::String
+            | Self::Vec(_) => None,
         }
     }
 }
@@ -334,7 +338,7 @@ fn type_size_align_pod(
             visited.remove(name);
             layout.map(|l| (l.size, l.align, l.is_pod_copy))
         }
-        MirType::Boxed(_) => Some((8, 8, false)),
+        MirType::Boxed(_) | MirType::String | MirType::Vec(_) => Some((8, 8, false)),
         MirType::TypeParam(_) => None,
     }
 }
@@ -544,6 +548,7 @@ pub enum MirExpr {
     Bool(bool),
     Int(i128, MirType),
     Float(String),
+    Str(String),
     Var(String, MirType),
     Binary {
         op: MirBinOp,
@@ -608,6 +613,7 @@ impl MirExpr {
             Self::Bool(_) => MirType::Bool,
             Self::Int(_, ty) => ty.clone(),
             Self::Float(_) => MirType::Float,
+            Self::Str(_) => MirType::String,
             Self::Var(_, ty) => ty.clone(),
             Self::Binary { ty, .. } => ty.clone(),
             Self::Unary { ty, .. } => ty.clone(),
