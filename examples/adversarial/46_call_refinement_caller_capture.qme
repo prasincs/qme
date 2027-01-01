@@ -1,0 +1,13 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 46 (issue #25): `len` in `at`'s signature is `at`'s parameter, here 4. Reading it as
+// the caller's unrelated `len` would "prove" 9 < 100 and index past the end of `a`.
+
+fn at(len: Nat, xs: local Array<Int, len>, i: { v: Nat | v < len }) -> Int {
+  return xs[i];
+}
+
+fn main() -> Int {
+  let len: Nat = 100;
+  let a: unique Array<Int, 4> = Array::fill(4, 7);
+  return at(4, a, 9);
+}

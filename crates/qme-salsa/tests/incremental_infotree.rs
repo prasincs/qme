@@ -587,3 +587,19 @@ fn effects_zoom_chains_modes_and_mutual_recursion_cycle_safety() {
         "expected real Salsa DidValidateMemoizedValue events, got {stats:?}"
     );
 }
+
+/// `square` is never called, only passed along, yet `apply` must see it and be rechecked with it.
+#[test]
+fn function_used_as_a_value_is_a_dependency() {
+    let module = "fn_value.qme";
+    let src = "fn square(x: Int) -> Int { return x * x; }
+               fn apply(n: Int) -> Int { return range(0, n) |> map(square) |> sum; }";
+    let mut db = QmeSalsaDb::new();
+    db.set_module_source(module, src.to_string());
+    let report = db.check_module(module).expect("check");
+    assert!(report.is_ok(), "{:?}", report.diagnostics);
+
+    db.set_module_source(module, src.replace("x * x", "x + x"));
+    db.check_module(module).expect("recheck");
+    assert_eq!(db.check_recompute_count(module, "apply"), 2);
+}

@@ -627,3 +627,19 @@ Status legend:
   3. Found while testing, not fixed: the Rust backend emits an `Int`-typed literal for an enum field declared `U8` (`Cell::Tagged(3, 100)` fails in `rustc`).
 - **Backtrack / Migration Path:**
   - Additive: programs without structs or enums lower as before, apart from the corrected size of tuple array elements.
+
+## ADR-039: Names in a Signature Belong to That Signature
+- **Decision ID & Status:** `ADR-039` — **Accepted (Reversible)**
+- **Context & Tradeoff:** A refinement that named a callee's parameter was read in the caller's scope (issue #25), so `g(4, 9)` could pass against the caller's own `len = 100`, and a result `{ v: Int | v >= lo }` became a false fact about the caller's `lo`. `instantiate_type` now restates the whole signature at each function call and effect operation:
+  1. **Parameter types are obligations.** A linear argument is substituted for its parameter, simultaneously and without capture. Any other argument becomes a symbol no program can spell (`len@`), known only by its type.
+  2. **Result types are facts.** Only literals and immutable variables are substituted. A predicate about any other argument is dropped. This extends the array-length rule of `ADR-037` item 5.
+  3. **Function values have no parameter names.** A closure or named function used as a value hides them, so calling it with a refinement between its parameters is rejected.
+  4. **Undefined names.** A refinement may mention only names bound before it, otherwise `E-Scope-Unknown`. An unbound array length (`Array<Int, n>`) still means "some length".
+  - Tests: `crates/qme-core/tests/signature_scope.rs`, `examples/adversarial/46`–`48`.
+- **Assumptions / Backtrack Triggers:**
+  1. Stricter than before: a constant length argument must match the array's constant length, and struct fields cannot refine each other.
+  2. Item 3 rejects some valid calls. Trigger to revisit: a real program that needs dependent closures.
+- **Backtrack / Migration Path:**
+  - Confined to `checker.rs`; no syntax or codegen change.
+
+---

@@ -1,0 +1,16 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 47 (issue #25): `at_least(1)` returns something >= 1. Reading `lo` as the caller's
+// own `lo` would turn that into a false fact, `>= 100`.
+
+fn at_least(lo: Int) -> { v: Int | v >= lo } {
+  return lo;
+}
+
+fn need_big(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let lo: Int = 100;
+  return need_big(at_least(1));
+}
