@@ -239,3 +239,89 @@ fn a_call_cannot_name_both_a_local_and_a_function() {
     assert_eq!(codes(&inner), ambiguous);
     accepts("fn f() -> Int { let release = 1; return release + public(1); }");
 }
+
+/// Comparing one integer or `Bool` takes one step. Anything larger may stop at a difference.
+#[test]
+fn a_comparison_of_secrets_must_not_stop_early() {
+    let compare = |decl: &str, secret: &str, public: &str, how: &str| {
+        format!(
+            "{decl} fn f(k: local {secret}, g: local {public}) -> Bool {{ return declassify_ct({how}); }}"
+        )
+    };
+    for (decl, secret, public) in [
+        ("", "secret String", "String"),
+        ("", "(secret Int, Int)", "(Int, Int)"),
+        ("", "secret (Int, Int)", "(Int, Int)"),
+        ("", "secret Array<Int, 4>", "Array<Int, 4>"),
+        ("", "Array<secret Int, 4>", "Array<Int, 4>"),
+        ("", "Session", "Session"),
+        ("", "secret Public", "Public"),
+        ("", "Opt<secret Int>", "Opt<Int>"),
+    ] {
+        for how in ["k == g", "g == k", "k != g"] {
+            assert_eq!(codes(&compare(decl, secret, public, how)), ["E-CT-VarTimeOp"], "{secret} {how}");
+        }
+    }
+    for how in ["str_eq(k, g)", "str_eq(g, k)"] {
+        assert_eq!(codes(&compare("", "secret String", "String", how)), ["E-CT-VarTimeOp"]);
+        accepts(&compare("", "String", "String", how));
+    }
+    // `T` may stand for `secret String`.
+    assert_eq!(
+        codes("fn f<T>(a: T, b: T) -> Bool { return declassify_ct(a == b); }"),
+        ["E-CT-VarTimeOp"]
+    );
+    for ty in ["Int", "U8", "Bool", "{ v: Int | v >= 0 }"] {
+        accepts(&compare("", &format!("secret {ty}"), ty, "k == g"));
+    }
+    accepts(&compare("", "(Int, Int)", "(Int, Int)", "k == g"));
+}
+
+#[test]
+fn ct_eq_compares_secrets_and_gives_a_secret() {
+    let compare = |a: &str, b: &str, ret: &str| {
+        format!("fn f(a: local {a}, b: local {b}) -> {ret} {{ return ct_eq(a, b); }}")
+    };
+    for (secret, public) in [
+        ("secret Int", "Int"),
+        ("secret Int", "Nat"),
+        ("secret U8", "U8"),
+        ("secret String", "String"),
+        ("Array<secret Int, 4>", "Array<Int, 4>"),
+        ("secret Array<U8>", "Array<U8>"),
+        ("(secret Int, String)", "(Int, String)"),
+        ("Array<(secret Int, Bool)>", "Array<(Int, Bool)>"),
+    ] {
+        accepts(&compare(secret, public, "secret Bool"));
+        accepts(&compare(public, secret, "secret Bool"));
+        accepts(&compare(public, public, "Bool"));
+        leaks(&compare(secret, public, "Bool"));
+        leaks(&compare(public, secret, "Bool"));
+    }
+    // It borrows both sides.
+    accepts("fn f(a: unique Array<Int, 2>) -> unique Array<Int, 2> { let same = ct_eq(a, a); return a; }");
+}
+
+/// These have no comparison without a branch, or are stored in different ways.
+#[test]
+fn ct_eq_rejects_what_it_cannot_compare() {
+    for (a, b) in [
+        ("Float", "Float"),
+        ("Public", "Public"),
+        ("Opt<Int>", "Opt<Int>"),
+        ("fn(Int) -> Int", "fn(Int) -> Int"),
+        ("Int", "Bool"),
+        ("Int", "U8"),
+        ("String", "Array<U8>"),
+        ("(Int, Int)", "(Int, Int, Int)"),
+        ("(Int, U8)", "(Int, Int)"),
+        ("Array<U8>", "Array<U32>"),
+        ("Array<Float>", "Array<Float>"),
+    ] {
+        let src = format!("fn f(a: local {a}, b: local {b}) -> Bool {{ return ct_eq(a, b); }}");
+        assert_eq!(codes(&src), ["E-Type-Mismatch"], "{a} and {b}");
+    }
+    assert!(codes("fn f<T>(a: T, b: T) -> secret Bool { return ct_eq(a, b); }")
+        .contains(&"E-Type-Mismatch".to_string()));
+    assert_eq!(codes("fn f() -> Bool { return ct_eq(1); }"), ["E-Arity-Mismatch"]);
+}

@@ -727,16 +727,38 @@ Status legend:
     | Choice | Gain | Cost |
     |---|---|---|
     | Parameters are marked `secret`; functions are not polymorphic in secrecy | No new syntax, and the signature shows who handles secrets | A helper used on public data too has a `secret` result, which needs `declassify_ct` |
-    | `T` may stand for a `secret` type | `id(key)` and generic containers work | `==` on a `T`, or matching it against a literal, gives a secret result, so generic code cannot branch on it |
+    | `T` may stand for a `secret` type | `id(key)` and generic containers work | matching a `T` against a literal counts as a branch on a secret, and `==` on a `T` is rejected (`ADR-044`) |
     | Locals need no annotation | `let x: Int = key;` is still accepted, and `x` is secret | The annotation does not show it |
     | A variable that becomes secret inside a loop must be declared `secret` | One pass over the body is enough | `let mut acc = 0` needs `let mut acc: secret Int = 0` |
   - Alternative considered: secrecy-polymorphic functions. They can be added later without rejecting anything accepted now.
   - Tests: `crates/qme-core/tests/secrecy.rs` crosses every route to a local with every use that leaks it; `examples/adversarial/72`–`74`.
 - **Assumptions / Backtrack Triggers:**
   1. Trigger to revisit: helpers duplicated for public and secret data. Add secrecy polymorphism.
-  2. Not addressed: `&&` and `||` skip their right side depending on a secret left side, and `str_eq` may stop at the first difference.
+  2. Not addressed: `&&` and `||` skip their right side depending on a secret left side (issue #37).
   3. Not mechanized. `subtyping_sound` does not cover secrecy, and non-interference is tested, not proved.
 - **Backtrack / Migration Path:**
   - Checker only. No syntax, evaluation or codegen change.
+
+---
+
+## ADR-044: Comparing Secrets Without Stopping Early
+- **Decision ID & Status:** `ADR-044` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `str_eq`, and `==` on strings, tuples, arrays and structs, compile to Rust comparisons that stop at the first difference. Their running time shows how much of a guess matches a `secret` (issue #38). They now report `E-CT-VarTimeOp` if either side holds a secret. `==` on integers and `Bool` is one machine operation, and stays allowed.
+  - The new builtin `ct_eq(a, b)` reads every element, combines the differences with `|`, and tests the result once. The result is `secret` if either side is.
+  - In Rust the combined difference goes through `core::hint::black_box`. The optimizer must produce its exact value, so it cannot stop early. The Cranelift backend branches only on lengths. The evaluator makes no timing promise.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Lengths are public, for strings too | Same contract as Go's `subtle.ConstantTimeCompare` | A secret whose length matters must be padded or hashed first |
+    | `==` on a type parameter `T` is rejected | `T` may stand for `secret String` | Generic code cannot compare two `T`s |
+    | Both sides must have the same type (`Int` and `Nat` count as one) | No conversion can drop bits | `ct_eq(byte, 7)` is rejected; `byte == 7` is allowed |
+    | No structs, enums or floats | No generated code per type; enums have no comparison without a branch | For a struct, compare tuples of its fields |
+  - Tests: `crates/qme-harness/tests/ct_eq.rs` compares the backends on every single change to short arrays and strings; `crates/qme-core/tests/secrecy.rs`; `examples/adversarial/76`–`77`.
+- **Assumptions / Backtrack Triggers:**
+  1. `black_box` is documented as best effort. Like the rest of `secret`, this is a source-level guarantee, not one about machine code.
+  2. Trigger to revisit: a measured timing difference, or a need for `ct_eq` on structs.
+- **Backtrack / Migration Path:**
+  - One builtin and two checks. Programs that compare secrets switch to `ct_eq`.
 
 ---

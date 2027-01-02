@@ -3346,6 +3346,17 @@ impl Checker {
                         );
                     }
                 }
+                let is_secret = self.holds_secret(&l) || self.holds_secret(&r);
+                let one_step = |i: &ExprInfo| {
+                    i.ty.as_ref().is_some_and(|t| is_int_family(t) || is_bool_ty(t) || is_float_ty(t))
+                };
+                if ctx_universe == Universe::Exec
+                    && matches!(op, BinOp::Eq | BinOp::Ne)
+                    && is_secret
+                    && !(one_step(&l) && one_step(&r))
+                {
+                    self.emit_early_exit_comparison(&format!("`{op}`"), *span);
+                }
                 let result_ty = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                         if l_is_float || r_is_float {
@@ -3553,7 +3564,7 @@ impl Checker {
                     cap_effect: None,
                     contains_cap: None,
                     tuple_elem_modes: None,
-                    is_secret: self.holds_secret(&l) || self.holds_secret(&r),
+                    is_secret,
                 }
             }
             Expr::Unary { op, operand, span } => {
@@ -3674,12 +3685,10 @@ impl Checker {
                                 ))
                             })
                             .collect()
-                    } else if callee == "Array::clone" {
-                        vec![Some(Mode::new(
-                            Uniqueness::Aliased,
-                            Linearity::Many,
-                            Locality::Local,
-                        ))]
+                    } else if matches!(callee.as_str(), "Array::clone" | "ct_eq") {
+                        let borrowed =
+                            Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local);
+                        vec![Some(borrowed); args.len()]
                     } else {
                         vec![None; args.len()]
                     };
@@ -6417,6 +6426,22 @@ impl Checker {
                     Mode::global_shared(),
                 );
             }
+            "ct_eq" => {
+                if let [a, b] = arg_infos {
+                    if let (Some(a), Some(b)) = (&a.ty, &b.ty)
+                        && let Err(reason) = ct_comparable(a, b)
+                    {
+                        self.emit("E-Type-Mismatch", format!("builtin `ct_eq` {reason}"), span);
+                    }
+                } else {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `ct_eq` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                }
+                return (Some(TypeExpr::bool_ty()), Mode::global_shared());
+            }
             "declassify_ct" => {
                 if args.len() != 1 {
                     self.emit(
@@ -8573,8 +8598,23 @@ impl Checker {
         }
     }
 
+    fn emit_early_exit_comparison(&mut self, operation: &str, span: Span) {
+        self.emit(
+            "E-CT-VarTimeOp",
+            format!(
+                "{operation} may stop at the first difference, so its running time shows part of a `secret`; use `ct_eq`"
+            ),
+            span,
+        );
+    }
+
     /// Builtins whose effect or running time shows an argument: output, lengths and loop counts.
     fn check_public_builtin_args(&mut self, callee: &str, args: &[Expr], infos: &[ExprInfo]) {
+        if callee == "str_eq"
+            && let Some((arg, _)) = args.iter().zip(infos).find(|(_, i)| self.holds_secret(i))
+        {
+            self.emit_early_exit_comparison("`str_eq`", arg.span());
+        }
         let public: &[usize] = match callee {
             "print_int" | "print_str" | "print_float" | "read_file" | "Array::fill" => &[0],
             "write_file" | "range" => &[0, 1],
@@ -10638,6 +10678,28 @@ fn is_int_family(ty: &TypeExpr) -> bool {
             | TypeKind::I64
             | TypeKind::Usize
     )
+}
+
+/// Whether `ct_eq` can compare an `a` with a `b`. It converts nothing, so both must be stored the
+/// same way.
+fn ct_comparable(a: &TypeExpr, b: &TypeExpr) -> Result<(), String> {
+    let (a, b) = (unwrap_refined(a), unwrap_refined(b));
+    let integer = |t: &TypeExpr| matches!(t.kind, TypeKind::Int | TypeKind::Nat);
+    if let (Some(x), Some(y)) = (array_elem_type(a), array_elem_type(b)) {
+        return ct_comparable(&x, &y);
+    }
+    match (&a.kind, &b.kind) {
+        (TypeKind::Tuple(xs), TypeKind::Tuple(ys)) if xs.len() == ys.len() => {
+            xs.iter().zip(ys).try_for_each(|(x, y)| ct_comparable(x, y))
+        }
+        (TypeKind::Bool, TypeKind::Bool) | (TypeKind::String, TypeKind::String) => Ok(()),
+        _ if integer(a) && integer(b) || is_int_family(a) && a.kind == b.kind => Ok(()),
+        _ => Err(format!(
+            "cannot compare `{}` with `{}`; it compares integers of the same type, `Bool`, `String`, and arrays and tuples of them (for a struct, compare tuples of its fields)",
+            format_type_expr(a),
+            format_type_expr(b)
+        )),
+    }
 }
 
 fn is_float_ty(ty: &TypeExpr) -> bool {

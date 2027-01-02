@@ -3710,6 +3710,16 @@ impl FnLowerer<'_, '_> {
                 let i = self.builder.ins().fcvt_to_sint_sat(ir_ty, f);
                 return Ok((ClType::Int, ClVal::Scalar(i)));
             }
+            ("ct_eq", 2) => {
+                let (at, av) = self.lower_expr(&args[0], None)?;
+                let (bt, bv) = self.lower_expr(&args[1], Some(&at))?;
+                if at != bt {
+                    return Err(format!("`ct_eq` cannot compare `{at:?}` with `{bt:?}`"));
+                }
+                let diff = self.emit_ct_diff(&at, &av, &bv)?;
+                let equal = self.builder.ins().icmp_imm_s(IntCC::Equal, diff, 0);
+                return Ok((ClType::Bool, ClVal::Scalar(equal)));
+            }
             ("declassify_ct", 1) => {
                 return self.lower_expr(&args[0], hint);
             }
@@ -4090,6 +4100,15 @@ impl FnLowerer<'_, '_> {
         elem_ty: &ClType,
     ) -> Result<ClVal, String> {
         let idx_i64 = self.emit_bounds_check(arr_ptr, idx, idx_ty)?;
+        self.emit_array_load_unchecked(arr_ptr, idx_i64, elem_ty)
+    }
+
+    fn emit_array_load_unchecked(
+        &mut self,
+        arr_ptr: Value,
+        idx_i64: Value,
+        elem_ty: &ClType,
+    ) -> Result<ClVal, String> {
         let addr = self.emit_array_elem_addr(arr_ptr, idx_i64, elem_ty);
         let mut ir_tys = Vec::new();
         elem_ty.flatten_ir_types(self.ptr_ty, self.int_width, &mut ir_tys);
@@ -4100,6 +4119,64 @@ impl FnLowerer<'_, '_> {
             .map(|(ir_ty, off)| self.builder.ins().load(ir_ty, MemFlagsData::trusted(), addr, off))
             .collect();
         ClVal::unflatten(elem_ty, &loaded, &mut 0)
+    }
+
+    /// An `I64` that is zero exactly when `a` and `b` are equal. It branches on array lengths only.
+    fn emit_ct_diff(&mut self, ty: &ClType, a: &ClVal, b: &ClVal) -> Result<Value, String> {
+        match (ty, a, b) {
+            (ClType::Tuple(tys), ClVal::Tuple(xs), ClVal::Tuple(ys)) => {
+                let mut diff = self.builder.ins().iconst(types::I64, 0);
+                for ((ty, x), y) in tys.iter().zip(xs).zip(ys) {
+                    let d = self.emit_ct_diff(ty, x, y)?;
+                    diff = self.builder.ins().bor(diff, d);
+                }
+                Ok(diff)
+            }
+            (ClType::Array(elem), ClVal::Scalar(x), ClVal::Scalar(y)) => {
+                let (x, y) = (*x, *y);
+                let flags = MemFlagsData::trusted().with_readonly();
+                let len = self.builder.ins().load(types::I64, flags, x, 0);
+                let other_len = self.builder.ins().load(types::I64, flags, y, 0);
+                let (head, body, done) = (
+                    self.builder.create_block(),
+                    self.builder.create_block(),
+                    self.builder.create_block(),
+                );
+                for block in [head, done] {
+                    self.builder.append_block_param(block, types::I64);
+                }
+                self.builder.append_block_param(head, types::I64);
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let same_len = self.builder.ins().icmp(IntCC::Equal, len, other_len);
+                let start = [BlockArg::Value(zero), BlockArg::Value(zero)];
+                self.builder.ins().brif(same_len, head, &start, done, &[BlockArg::Value(one)]);
+
+                self.builder.switch_to_block(head);
+                let (i, diff) =
+                    (self.builder.block_params(head)[0], self.builder.block_params(head)[1]);
+                let more = self.builder.ins().icmp(IntCC::SignedLessThan, i, len);
+                self.builder.ins().brif(more, body, &[], done, &[BlockArg::Value(diff)]);
+                self.builder.seal_block(body);
+                self.builder.seal_block(done);
+
+                self.builder.switch_to_block(body);
+                let xi = self.emit_array_load_unchecked(x, i, elem)?;
+                let yi = self.emit_array_load_unchecked(y, i, elem)?;
+                let d = self.emit_ct_diff(elem, &xi, &yi)?;
+                let diff = self.builder.ins().bor(diff, d);
+                let next = self.builder.ins().iadd_imm_s(i, 1);
+                self.builder.ins().jump(head, &[BlockArg::Value(next), BlockArg::Value(diff)]);
+                self.builder.seal_block(head);
+                self.builder.switch_to_block(done);
+                Ok(self.builder.block_params(done)[0])
+            }
+            (_, ClVal::Scalar(x), ClVal::Scalar(y)) if ty.is_int_like() || *ty == ClType::Bool => {
+                let differ = self.builder.ins().icmp(IntCC::NotEqual, *x, *y);
+                Ok(self.builder.ins().uextend(types::I64, differ))
+            }
+            _ => Err(format!("`ct_eq` cannot compare `{ty:?}` in the Cranelift backend")),
+        }
     }
 
     fn emit_array_store(

@@ -1196,7 +1196,7 @@ fn infer_eval_expr_ty(
             match callee.as_str() {
                 "str_len" | "str_byte_at" | "vec_len" | "float_to_int" => Some(TypeExpr::int()),
                 "read_file" | "str_slice" | "str_concat" => Some(TypeExpr::string()),
-                "write_file" | "str_eq" => Some(TypeExpr::bool_ty()),
+                "write_file" | "str_eq" | "ct_eq" => Some(TypeExpr::bool_ty()),
                 "sqrt_f64" | "abs_f64" | "int_to_float" => Some(TypeExpr::float()),
                 "vec_new" | "vec_push" | "vec_set" | "Array::fill" | "Array::clone" => {
                     Some(TypeExpr::named_with_args("Vec", vec![TypeExpr::int()]))
@@ -2056,6 +2056,10 @@ fn eval_expr(
                     EvalValue::Int(lo),
                     EvalValue::Int(hi),
                 ]));
+            }
+            if callee == "ct_eq" && args.len() == 2 {
+                let (a, b) = (eval_expr(&args[0], env, ctx, fuel)?, eval_expr(&args[1], env, ctx, fuel)?);
+                return Ok(EvalValue::Bool(a == b));
             }
             if callee == "declassify_ct" && args.len() == 1 {
                 return eval_expr(&args[0], env, ctx, fuel);

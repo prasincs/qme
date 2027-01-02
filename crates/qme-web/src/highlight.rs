@@ -271,7 +271,7 @@ fn classify_ident(ident: &str) -> &'static str {
         | "pure" => "tok-mode",
 
         // Constant-time secrecy
-        "secret" | "declassify_ct" | "select_ct" => "tok-secret",
+        "secret" | "declassify_ct" | "ct_eq" | "select_ct" => "tok-secret",
 
         // Modal lexical effects & Control-Flow Linearity
         "effect" | "op" | "provide" | "with" | "perform" | "resume" | "defer"

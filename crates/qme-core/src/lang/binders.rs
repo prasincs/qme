@@ -22,6 +22,7 @@ const SNAPSHOT: char = '\u{E001}';
 pub(crate) const BUILTIN_FNS: &[&str] = &[
     "carry_split",
     "carry_split_signed",
+    "ct_eq",
     "declassify_ct",
     "filter",
     "float_to_int",
