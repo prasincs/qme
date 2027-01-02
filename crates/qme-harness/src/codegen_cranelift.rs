@@ -2801,8 +2801,9 @@ impl FnLowerer<'_, '_> {
             }
             Expr::Int(n, _) => {
                 let target_ty = match hint {
-                    Some(t) if t.is_int_like() => t.clone(),
-                    _ => ClType::Int,
+                    Some(t) if int_fits(*n, t, self.int_width) => t.clone(),
+                    _ if int_fits(*n, &ClType::Int, self.int_width) => ClType::Int,
+                    _ => ClType::U64,
                 };
                 let ir_ty = target_ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
                 // Full-width I128 literals use iconcat; <=64-bit literals preserve full U64 bit pattern.
@@ -2858,6 +2859,8 @@ impl FnLowerer<'_, '_> {
                 Ok((ty, ClVal::Tuple(vals)))
             }
             Expr::Unary { op, operand, .. } => {
+                // `-1` is not a value of an unsigned type, even where one is expected.
+                let hint = hint.filter(|t| *op != UnOp::Neg || !t.is_unsigned());
                 let (ty, val) = self.lower_expr(operand, hint)?;
                 let s = val.as_scalar()?;
                 match op {
@@ -3087,8 +3090,12 @@ impl FnLowerer<'_, '_> {
             Pattern::Int(n, _) => {
                 let scalar = val.as_scalar()?;
                 let ir_ty = ty.ir_scalar_type(self.ptr_ty, self.int_width)?;
-                let want = emit_int_const(self.builder, ir_ty, *n);
-                conds.push(self.builder.ins().icmp(IntCC::Equal, scalar, want));
+                conds.push(if int_fits(*n, ty, self.int_width) {
+                    let want = emit_int_const(self.builder, ir_ty, *n);
+                    self.builder.ins().icmp(IntCC::Equal, scalar, want)
+                } else {
+                    self.builder.ins().iconst(types::I8, 0)
+                });
             }
             Pattern::Bool(b, _) => {
                 let scalar = val.as_scalar()?;
@@ -3292,14 +3299,17 @@ impl FnLowerer<'_, '_> {
 
         let op_hint = match op {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => None,
-            _ => hint.filter(|t| t.is_int_like() || **t == ClType::Float),
+            // An operand may be too large for a narrow type that the result fits.
+            _ => hint.filter(|t| matches!(t, ClType::Int | ClType::U64 | ClType::Float)),
         };
 
         // When `lhs` is a pure integer literal (e.g., `0 < big` where `big: U64`), lower `rhs`
         // first so the literal inherits `rhs`'s exact integer width & signedness!
         let (lt, lv, rt, rv) = if matches!(lhs, Expr::Int(..)) && !matches!(rhs, Expr::Int(..)) {
             let (rt, rv) = self.lower_expr(rhs, op_hint)?;
-            let lhs_hint = if rt.is_int_like() || rt == ClType::Float || rt == ClType::Bool {
+            let lhs_hint = if matches!(op, BinOp::Shl | BinOp::Shr) {
+                op_hint
+            } else if rt.is_int_like() || rt == ClType::Float || rt == ClType::Bool {
                 Some(&rt)
             } else {
                 op_hint
@@ -3372,12 +3382,78 @@ impl FnLowerer<'_, '_> {
             };
         }
 
-        // Integer arithmetic, bitwise, and comparisons.
-        let common = common_int_type(&lt, &rt, self.int_width)?;
-        let li = self.coerce_int(l_s, &lt, &common)?;
-        let ri = self.coerce_int(r_s, &rt, &common)?;
-        let unsigned = common.is_unsigned();
+        if !lt.is_int_like() || !rt.is_int_like() {
+            return Err(format!("expected integer operands, got `{lt:?}` and `{rt:?}`"));
+        }
+        if lt == rt {
+            return self.lower_int_op(op, l_s, r_s, lt, proven_no_overflow);
+        }
+        self.lower_mixed_int_op(op, l_s, &lt, r_s, &rt)
+    }
 
+    /// An operation on integers of two types. It is computed in a type that holds every value of
+    /// both, so no operand loses bits. Arithmetic then traps if its result does not fit.
+    fn lower_mixed_int_op(
+        &mut self,
+        op: BinOp,
+        l: Value,
+        lt: &ClType,
+        r: Value,
+        rt: &ClType,
+    ) -> Result<(ClType, ClVal), String> {
+        let int_width = self.int_width;
+        // No 64-bit type holds both `Int` and `U64`.
+        if matches!(lt, ClType::U64) || matches!(rt, ClType::U64) {
+            self.int_width = IntWidth::I128;
+        }
+        let l = self.extend_to_int(l, lt);
+        let r = self.extend_to_int(r, rt);
+        let exact = self.lower_int_op(op, l, r, ClType::Int, false);
+        self.int_width = int_width;
+        let (ty, val) = exact?;
+        if ty == ClType::Bool {
+            return Ok((ty, val));
+        }
+        let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let result = if *lt == ClType::Int && !is_shift { rt } else { lt };
+        let exact = val.as_scalar()?;
+        let exact_ty = self.builder.func.dfg.value_type(exact);
+        let result_ty = result.ir_scalar_type(self.ptr_ty, int_width)?;
+        if result_ty == exact_ty {
+            return Ok((result.clone(), ClVal::Scalar(exact)));
+        }
+        let narrow = self.builder.ins().ireduce(result_ty, exact);
+        let back = if result.is_unsigned() {
+            self.builder.ins().uextend(exact_ty, narrow)
+        } else {
+            self.builder.ins().sextend(exact_ty, narrow)
+        };
+        let lost = self.builder.ins().icmp(IntCC::NotEqual, back, exact);
+        self.emit_overflow_trap(lost)?;
+        Ok((result.clone(), ClVal::Scalar(narrow)))
+    }
+
+    fn extend_to_int(&mut self, val: Value, from: &ClType) -> Value {
+        let to = self.int_ir_ty();
+        if self.builder.func.dfg.value_type(val) == to {
+            val
+        } else if from.is_unsigned() {
+            self.builder.ins().uextend(to, val)
+        } else {
+            self.builder.ins().sextend(to, val)
+        }
+    }
+
+    /// An operation on two integers of type `common`.
+    fn lower_int_op(
+        &mut self,
+        op: BinOp,
+        li: Value,
+        ri: Value,
+        common: ClType,
+        proven_no_overflow: bool,
+    ) -> Result<(ClType, ClVal), String> {
+        let unsigned = common.is_unsigned();
         match op {
             // `+`/`-`/`*` trap on overflow so compiled code agrees with `eval.rs` and the
             // mathematical-integer model `qme-smt` proves `assert`s against.
@@ -4307,29 +4383,14 @@ impl FnLowerer<'_, '_> {
 /// Resolves the common integer operand type, preserving unsignedness when an unsigned type
 /// (`U64`/`U32`/`U8`) is combined with an untyped/default `Int` literal. Under `IntWidth::I128`,
 /// mixing `U64` with `Int` (`I128`) widens `U64` to `I128` rather than truncating `I128`.
-fn common_int_type(a: &ClType, b: &ClType, int_width: IntWidth) -> Result<ClType, String> {
-    if !a.is_int_like() || !b.is_int_like() {
-        return Err(format!("expected integer operands, got `{a:?}` and `{b:?}`"));
+fn int_fits(n: i128, ty: &ClType, int_width: IntWidth) -> bool {
+    match ty {
+        ClType::U8 => u8::try_from(n).is_ok(),
+        ClType::U32 => u32::try_from(n).is_ok(),
+        ClType::U64 => u64::try_from(n).is_ok(),
+        ClType::Int => int_width == IntWidth::I128 || i64::try_from(n).is_ok(),
+        _ => false,
     }
-    if a == b {
-        return Ok(a.clone());
-    }
-    if int_width == IntWidth::I128
-        && ((matches!(a, ClType::U64) && matches!(b, ClType::Int))
-            || (matches!(a, ClType::Int) && matches!(b, ClType::U64)))
-    {
-        return Ok(ClType::Int);
-    }
-    if matches!(a, ClType::U64) || matches!(b, ClType::U64) {
-        return Ok(ClType::U64);
-    }
-    if matches!(a, ClType::U32) || matches!(b, ClType::U32) {
-        return Ok(ClType::U32);
-    }
-    if matches!(a, ClType::U8) || matches!(b, ClType::U8) {
-        return Ok(ClType::U8);
-    }
-    Ok(ClType::Int)
 }
 
 // ============================================================================

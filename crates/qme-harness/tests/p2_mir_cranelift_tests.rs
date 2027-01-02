@@ -549,3 +549,18 @@ fn mir_unsigned_literal_range_checks_and_widening() {
     assert!(compile_mir_to_object(&bad_cmp_mir, &MirCraneliftOptions::default()).is_err());
 }
 
+
+/// A shift has the type of its left operand, whatever the type of the amount (issue #40).
+#[test]
+fn mir_shift_by_a_fixed_width_amount_matches_eval() {
+    let src = "
+fn shl(a: Int) -> Int { let k: U8 = 1; return a << k; }
+fn shr(a: Int) -> Int { let k: U8 = 1; return a >> k; }";
+    let (prog, mir) = lower_checked(src);
+    for f in ["shl", "shr"] {
+        for a in [263, 1000, -8] {
+            let compiled = run_mir_fn_i64(&mir, f, &[a]).unwrap_or_else(|e| panic!("{f}({a}): {e}"));
+            assert_eq!(compiled.value_i64, Some(eval_i64(&prog, f, &[a])), "{f}({a})");
+        }
+    }
+}

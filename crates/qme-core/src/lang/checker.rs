@@ -3476,7 +3476,9 @@ impl Checker {
                                 );
                             }
                         }
-                        Some(merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref()))
+                        // The amount of a shift says nothing about the type of its result.
+                        let r_ty = r.ty.as_ref().filter(|_| !matches!(op, BinOp::Shl | BinOp::Shr));
+                        Some(merge_int_result_ty(l.ty.as_ref(), r_ty))
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         if l_is_float || r_is_float {

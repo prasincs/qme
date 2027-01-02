@@ -4086,6 +4086,50 @@ impl<'a> RustEmitter<'a> {
         }
     }
 
+    fn literal_fits(&self, expr: &Expr, ty: &LoweredTy) -> bool {
+        matches!(expr, Expr::Int(n, _) if lowered_int_range(ty, self.opts.int_width)
+            .is_some_and(|(lo, hi, _)| (lo..=hi).contains(n)))
+    }
+
+    /// An operation on integers of two types. It is computed in a type that holds every value of
+    /// both, so no operand loses bits. Arithmetic then traps if its result does not fit.
+    fn emit_mixed_int_op(
+        &self,
+        op: BinOp,
+        l: &str,
+        l_ty: &LoweredTy,
+        r: &str,
+        r_ty: &LoweredTy,
+    ) -> String {
+        let it = self.int_ty();
+        let range = |t: &LoweredTy| lowered_int_range(t, self.opts.int_width);
+        let holds_both = |t: &&LoweredTy| match (range(t), range(l_ty), range(r_ty)) {
+            (Some(t), Some(l), Some(r)) => t.0 <= l.0.min(r.0) && t.1 >= l.1.max(r.1),
+            _ => false,
+        };
+        let wide = [&LoweredTy::Int, l_ty, r_ty]
+            .into_iter()
+            .find(holds_both)
+            .map_or_else(|| "i128".to_string(), |t| t.to_owned_rust(it));
+        let (l, r) = (format!("(({l}) as {wide})"), format!("(({r}) as {wide})"));
+        let trap = self.trap();
+        let exact = match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                return format!("({l} {op} {r})");
+            }
+            BinOp::Add if trap => format!("__qme_add({l}, {r})"),
+            BinOp::Sub if trap => format!("__qme_sub({l}, {r})"),
+            BinOp::Mul if trap => format!("__qme_mul({l}, {r})"),
+            _ => format!("({l} {op} {r})"),
+        };
+        let result = if l_ty.is_fixed_int() { l_ty } else { r_ty }.to_owned_rust(it);
+        if trap {
+            format!("(match <{result}>::try_from({exact}) {{ Ok(v) => v, Err(_) => __qme_overflow() }})")
+        } else {
+            format!("({exact} as {result})")
+        }
+    }
+
     /// `ct_eq(a, b)`. Integers and `Bool` need no helper: the processor compares them in one step.
     fn emit_ct_eq(
         &self,
@@ -4264,14 +4308,18 @@ impl<'a> RustEmitter<'a> {
                 let r_ty = self.infer_expr_ty(rhs, env);
                 let mut l = self.emit_expr(lhs, env, &live_after_lhs, tmp_counter)?;
                 let mut r = self.emit_expr(rhs, env, live_after, tmp_counter)?;
-                if !matches!(
-                    op,
-                    BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Shl | BinOp::Shr
-                ) {
-                    if l_ty.is_fixed_int() && r_ty == LoweredTy::Int {
+                // The amount of a shift keeps its own type.
+                if l_ty != r_ty
+                    && l_ty.is_any_int()
+                    && r_ty.is_any_int()
+                    && !matches!(op, BinOp::Shl | BinOp::Shr)
+                {
+                    if self.literal_fits(rhs, &l_ty) {
                         r = self.coerce_int_str(r, &r_ty, &l_ty);
-                    } else if r_ty.is_fixed_int() && l_ty == LoweredTy::Int {
+                    } else if self.literal_fits(lhs, &r_ty) {
                         l = self.coerce_int_str(l, &l_ty, &r_ty);
+                    } else {
+                        return Ok(self.emit_mixed_int_op(*op, &l, &l_ty, &r, &r_ty));
                     }
                 }
                 // Refinement-guided strength reduction: for proven non-negative `Nat` / loop-index
@@ -7273,7 +7321,7 @@ impl<'a> RustEmitter<'a> {
                         LoweredTy::Float
                     } else if lt.is_fixed_int() {
                         lt
-                    } else if rt.is_fixed_int() {
+                    } else if rt.is_fixed_int() && !matches!(op, BinOp::Shl | BinOp::Shr) {
                         rt
                     } else {
                         LoweredTy::Int

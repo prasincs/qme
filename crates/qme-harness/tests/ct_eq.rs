@@ -1,70 +1,9 @@
 //! `ct_eq` gives the same answer on every backend (issue #38, ADR-044).
 
+mod backends;
+
+use backends::{Case, assert_all_right, cranelift, evaluated, program, rust};
 use qme_core::codegen_rust::{IntWidth, RustCodegenOptions, emit_rust_from_source};
-use qme_core::lang::check_source;
-use qme_core::lang::eval::eval_program_fn_with_hooks;
-use qme_core::lang::parser::parse_program;
-use qme_harness::codegen_cranelift::{CraneliftOptions, compile_and_run_cranelift_with_opts};
-use std::collections::BTreeMap;
-use std::fs;
-use std::process::{Command, id};
-
-/// A comparison written in QME, and whether its sides are equal.
-type Case = (String, bool);
-
-fn evaluated(src: &str) -> String {
-    let program = parse_program(src).expect("parse");
-    let run = eval_program_fn_with_hooks(&program, "main", Vec::new(), BTreeMap::new(), true);
-    run.expect("eval").result.expect("no abort").to_string()
-}
-
-fn cranelift(src: &str, int_width: IntWidth) -> String {
-    let opts = CraneliftOptions { entry: Some("main".into()), int_width, ..Default::default() };
-    let run = compile_and_run_cranelift_with_opts(src, &opts, &[("QME_CHECK_LEAKS", "1")]);
-    let run = run.expect("compile");
-    assert_eq!((run.signal, run.exit_code), (None, 0), "{}", run.stderr);
-    run.stdout.trim().to_string()
-}
-
-fn rust(src: &str, int_width: IntWidth, name: &str) -> String {
-    let opts = RustCodegenOptions { int_width, ..Default::default() };
-    let emitted = emit_rust_from_source(src, &opts).expect("emit").rust_source;
-    let path = std::env::temp_dir().join(format!("qme_ct_eq_{name}_{int_width:?}_{}", id()));
-    let source = path.with_extension("rs");
-    let emitted = emitted.replace("pub fn main()", "pub fn qme_main()");
-    let main = format!("{emitted}\nfn main() {{ let r = qme_main(); println!(\"{{r}}\"); }}");
-    fs::write(&source, main).expect("write");
-    let rustc = Command::new("rustc")
-        .args(["--edition=2024", "-Copt-level=2", "-Awarnings", "-o"])
-        .args([&path, &source])
-        .output()
-        .expect("rustc");
-    assert!(rustc.status.success(), "{}", String::from_utf8_lossy(&rustc.stderr));
-    let run = Command::new(&path).output().expect("run");
-    let _ = (fs::remove_file(&source), fs::remove_file(&path));
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    String::from_utf8(run.stdout).expect("utf8").trim().to_string()
-}
-
-/// A program that returns the number of the first case it gets wrong, or 0.
-fn program(decls: &str, cases: &[Case]) -> String {
-    let checks: String = cases
-        .iter()
-        .enumerate()
-        .map(|(i, (call, equal))| format!("  if ({call}) != {equal} {{ return {}; }}\n", i + 1))
-        .collect();
-    let src = format!("{decls}\nfn main() -> Int {{\n{checks}  return 0;\n}}\n");
-    let report = check_source(&src);
-    assert!(report.diagnostics.is_empty(), "{:?}\n{src}", report.diagnostics);
-    src
-}
-
-fn assert_all_right(cases: &[Case], backend: &str, first_wrong: &str) {
-    if first_wrong != "0" {
-        let n: usize = first_wrong.parse().expect("a case number");
-        panic!("{backend} gets this wrong: {:?}", cases[n - 1]);
-    }
-}
 
 /// Equal arrays, each single change to them, and arrays of different lengths. `change` is added to
 /// one element at a time, so a difference that only shows in the high bits is covered too.
@@ -138,8 +77,8 @@ fn integers_arrays_and_tuples_compare_the_same_on_every_backend() {
         cases.extend(aggregate_cases());
         let src = program(ARRAYS, &cases);
         assert_all_right(&cases, "eval", &evaluated(&src));
-        assert_all_right(&cases, "cranelift", &cranelift(&src, width));
-        assert_all_right(&cases, "rust", &rust(&src, width, "arrays"));
+        assert_all_right(&cases, "cranelift", &cranelift(&src, width).expect("no trap"));
+        assert_all_right(&cases, "rust", &rust(&src, width, "ct_eq").expect("no trap"));
     }
 }
 
@@ -167,7 +106,7 @@ fn lists(a: local Array<String>, b: local Array<String>) -> Bool { return ct_eq(
     cases.push(("ct_eq(str_concat(\"a\", \"b\"), \"ab\")".into(), true));
     let src = program(decls, &cases);
     assert_all_right(&cases, "eval", &evaluated(&src));
-    assert_all_right(&cases, "rust", &rust(&src, IntWidth::I64, "strings"));
+    assert_all_right(&cases, "rust", &rust(&src, IntWidth::I64, "ct_eq_strings").expect("no trap"));
 }
 
 /// The answers above would also be right for `==`, which stops early.

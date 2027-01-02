@@ -737,7 +737,7 @@ impl<'a> FnLowerer<'a> {
                             MirType::Float
                         } else if l_ty.is_fixed_int() {
                             l_ty
-                        } else if r_ty.is_fixed_int() {
+                        } else if r_ty.is_fixed_int() && !matches!(op, BinOp::Shl | BinOp::Shr) {
                             r_ty
                         } else {
                             l_ty

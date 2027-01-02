@@ -762,3 +762,23 @@ Status legend:
   - One builtin and two checks. Programs that compare secrets switch to `ct_eq`.
 
 ---
+
+## ADR-045: Operations on Integers of Two Types Are Exact
+- **Decision ID & Status:** `ADR-045` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The checker reasons about integers as mathematical values. Both native backends cast an `Int` down to the fixed width of the other operand, so `256 < b` was true for a `U8` `b` of 7, and a value could break a bound the solver had proved (issue #40). A mixed operation is now computed in a type that holds every value of both operands: `Int` if it does, otherwise 128 bits.
+  - Comparisons are exact. Arithmetic still has the fixed-width type (S-Num), and traps only if the exact result does not fit it. `a - b` with a `Nat` of 300 and a `U8` of 200 is 100; it does not trap because 300 is not a `U8`.
+  - A shift has the type of its left operand. The checker used to give `nat << byte` the type `U8`, which let 526 pass for a `U8`. Such a result now needs a proof that it fits.
+  - A literal takes the type of the other operand only if it is a value of that type, so `byte == 7` still compiles to one narrow comparison.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Widen instead of trapping when an operand does not fit | Agrees with the evaluator and the solver | `Int` with `U64` or `Usize` needs 128-bit operations |
+    | Keep the fixed-width result type | Only shifts change their type | The evaluator gives the exact result where compiled code traps, until issue #34 is settled |
+  - Tests: `crates/qme-harness/tests/mixed_width.rs` compares all three backends with exact arithmetic around the limits of every width, in both orders and at both `--int-width`s.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to revisit: issue #34. If a mixed sum becomes an `Int`, the final check goes away.
+- **Backtrack / Migration Path:**
+  - Code generation only. The Rust emitted for the 32 non-adversarial examples that build is unchanged.
+
+---
