@@ -117,7 +117,25 @@ pub(crate) fn same_type(a: &TypeExpr, b: &TypeExpr) -> bool {
     }
 }
 
-fn is_array(name: &str) -> bool {
+/// Whether everything a value of type `ty` holds is secret. An array's length is always public, so
+/// `secret Array<A>` and `Array<secret A>` are the same type.
+pub(crate) fn hides(ty: &TypeExpr) -> bool {
+    ty.is_secret
+        || match &ty.kind {
+            TypeKind::Refined { base, .. } => hides(base),
+            TypeKind::Named { name, type_args, .. } if is_array(name) => {
+                type_args.first().is_some_and(hides)
+            }
+            _ => false,
+        }
+}
+
+/// `secret ty` if `secret`, else `ty`.
+pub(crate) fn with_secrecy(ty: &TypeExpr, secret: bool) -> TypeExpr {
+    TypeExpr { is_secret: ty.is_secret || secret, ..ty.clone() }
+}
+
+pub(crate) fn is_array(name: &str) -> bool {
     matches!(name, "Array" | "Vec" | "Seq")
 }
 
@@ -226,6 +244,7 @@ impl Walk<'_, '_> {
                     });
                     let variance = self.variance(n1, i);
                     if variance.covariant {
+                        let y = &with_secrecy(y, is_array(n1) && hides(sup));
                         self.part(x, y, &path)?;
                     }
                     if variance.contravariant {
@@ -247,7 +266,7 @@ impl Walk<'_, '_> {
 
     /// Subtyping of a component, whose mode and secrecy are part of the enclosing type.
     fn part(&mut self, sub: &TypeExpr, sup: &TypeExpr, path: &str) -> Result<(), Mismatch> {
-        if sub.is_secret && !sup.is_secret {
+        if hides(sub) && !hides(sup) {
             return Err(Mismatch {
                 path: path.to_string(),
                 reason: "`secret` value used as public".into(),
@@ -636,6 +655,7 @@ mod tests {
         let one_way = (true, false);
         check("(Int, Int)", "(secret Int, Int)", one_way);
         check("Array<Int>", "Array<secret Int>", one_way);
+        check("(Array<secret Int>, Int)", "(secret Array<Int>, Int)", (true, true));
         check("Lazy<Int>", "Lazy<secret Int>", one_way);
         check("Box<Int>", "Box<secret Int>", one_way);
         check("Sink<secret Int>", "Sink<Int>", one_way);

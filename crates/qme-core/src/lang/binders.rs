@@ -19,7 +19,7 @@ const MARK: char = '\u{E000}';
 const SNAPSHOT: char = '\u{E001}';
 
 /// Calls to these always reach the builtin, even when a local variable has the same name.
-const BUILTIN_FNS: &[&str] = &[
+pub(crate) const BUILTIN_FNS: &[&str] = &[
     "carry_split",
     "carry_split_signed",
     "declassify_ct",

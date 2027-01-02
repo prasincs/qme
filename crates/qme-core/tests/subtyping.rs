@@ -158,11 +158,28 @@ fn a_component_keeps_its_mode() {
 
 #[test]
 fn a_secret_component_stays_secret() {
-    for former in ["(T, Int)", "Array<T, 2>", "Box<T>", "Lazy<T>"] {
+    let pass = |from: &str, to: &str| {
+        format!("fn g(y: {to}) -> Int {{ return 0; }} fn f(x: {from}) -> Int {{ return g(x); }}")
+    };
+    for (former, code) in [
+        ("(T, Int)", TYPE),
+        ("Box<T>", TYPE),
+        ("Lazy<T>", TYPE),
+        ("(Array<T, 2>, Int)", TYPE),
+        // Hiding every element is the same as hiding the array.
+        ("Array<T, 2>", "E-CT-SecretFlow"),
+    ] {
         let ty = |t: &str| former.replace('T', t);
-        rejects(TYPE, &assign(&ty("secret Int"), &ty("Int")));
+        rejects(code, &pass(&ty("secret Int"), &ty("Int")));
+        accepts(&pass(&ty("Int"), &ty("secret Int")));
         accepts(&assign(&ty("Int"), &ty("secret Int")));
     }
+    // A local may leave out `secret`, but stays secret.
+    rejects(
+        "E-CT-SecretBranch",
+        "fn f(x: Array<secret Int, 2>) -> Int {
+           let y: Array<Int, 2> = x; if y[0] > 0 { return 1; } return 0; }",
+    );
     let app = "fn app(f: fn(Int) -> Int) -> Int { return f(1); } fn hide(x: Int) -> secret Int { return x; }";
     rejects(TYPE, &format!("{app} {}", main_fn("return app(hide);")));
     let capture = |k: &str| {
@@ -392,4 +409,24 @@ fn accepted_programs_keep_their_contracts() {
         assert!(result.is_ok(), "{result:?}\n{body}");
     }
     assert!(accepted >= 30 && rejected >= 300, "accepted {accepted}, rejected {rejected}");
+}
+
+/// A body that ends in `if` has no tail expression of its own; the branches hold its result.
+#[test]
+fn every_branch_of_a_final_if_is_the_result() {
+    let f = |ret: &str, body: &str| format!("fn f(c: Bool) -> {ret} {{ {body} }}");
+    let big = "{ v: Int | v >= 100 }";
+    accepts(&f(big, "if c { 100 } else { if c { 200 } else { return 300; } }"));
+    rejects(PROOF, &f(big, "if c { 1 } else { 100 }"));
+    rejects(PROOF, &f(big, "if c { 100 } else { 1 }"));
+    rejects(PROOF, &f(big, "if c { 100 } else { if c { 1 } else { 100 } }"));
+    rejects(PROOF, &f(big, "if c { return 100; } else { 1 }"));
+    rejects(TYPE, &f("Int", "if c { 1 } else { true }"));
+    // A closure has no declared result, so its branches are joined.
+    let closure = |a: &str, b: &str| {
+        f(big, &format!("let g = |d: Bool| {{ if d {{ {a} }} else {{ {b} }} }}; return g(c);"))
+    };
+    rejects(PROOF, &closure("100", "1"));
+    rejects(PROOF, &closure("big(1)", "1").replacen("fn f", "fn big(x: Int) -> { v: Int | v >= 100 } { return 100; } fn f", 1));
+    rejects(TYPE, &closure("1", "true"));
 }

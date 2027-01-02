@@ -685,7 +685,7 @@ Status legend:
 - **Decision ID & Status:** `ADR-042` — **Accepted (Reversible)**
 - **Context & Tradeoff:** The spec had submoding but no subtyping, and the checker compared types with refinements erased and with effects, modes, grades and secrecy inside function types ignored. `Array<Int>` passed as `Array<{v >= 100}>`, `fn(Int) -> Int ! IO` as `fn(Int) -> Int`, and `Nat` as `U8` (issue #28, cause 3). Spec §5.4 now defines `A <: B`, and `lang/subtype.rs` implements it.
   - The module is pure. It returns a mismatch or the queries left to prove, so it cannot read "unknown" as "yes". Equal types need no query.
-  - Every use of a value goes through it (`T-Sub`), as do branches and array elements (`T-Join`) and handler clauses (`T-Clause`). The old comparison remains for inference and operators.
+  - Every use of a value goes through it (`T-Sub`), as do branches (including those of a final `if`) and array elements (`T-Join`) and handler clauses (`T-Clause`). The old comparison remains for inference and operators.
   - A function name used as a value used to have no type, so nothing about it was checked. It now has its declared type. A closure that performs `IO` says so in its type, and calling a function variable with `IO` needs `! IO`.
   - Components carry their mode, so a shared array cannot become `unique` by passing through a tuple, array or `Box`. A type argument keeps its mode too, except that a generic function borrows arguments of type `T`.
   - **Trade-offs taken:**
@@ -709,8 +709,34 @@ Status legend:
   3. Not addressed: arithmetic on fixed-width integers keeps the operand type without a range proof (`U8` `255 + 1` is a `U8` holding 256). Upper bounds of these types are therefore never used as facts about a value.
   4. `async_channel_l3.qme` reports 44 SMT discharges, not 50. The other 6 proved indices against a length of `ch.buf` that nothing established. Dependent field types (`ADR-040`) would prove them.
   5. Not addressed: `Lazy<T>` has no effect row, so forcing a thunk someone else built can perform `IO` its type does not mention.
-  6. Not addressed: S-Secret is enforced for components, not for a whole value. Passing a `secret Int` to an `Int` parameter is accepted, and the callee may branch on it; only the caller's copy stays tainted. Until this is fixed, annotate the parameters of constant-time helpers `secret`.
+  6. S-Secret was enforced for components only. `ADR-043` covers whole values.
 - **Backtrack / Migration Path:**
   - One module, its callers in `checker.rs`, and one additive spec section. No syntax, evaluation or codegen change; emitted Rust for every example is byte-identical.
+
+---
+
+## ADR-043: `secret` Is Part of the Type
+- **Decision ID & Status:** `ADR-043` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Secrecy was taint on variables inside one function (`ADR-018`), separate from types. A `secret Int` could be passed to an `Int` parameter and branched on there, and reading a field, element or payload declared `secret` gave a public value (issue #33). Now a value is secret exactly when its type says so, and S-Secret (spec §5.4) applies to whole values: a secret goes only where `secret` is declared. Otherwise the checker reports `E-CT-SecretFlow`.
+  - It is checked where `T-Sub` is, so it covers arguments, results, fields, closures, effect operations, handler clauses, `resume` and `extern fn`. Builtins that show an argument through output, a length or a loop count take it as public.
+  - A call's result is as secret as the function declares, not as secret as its arguments, because the function's own check enforces that. `declassify_ct` is still the only way out.
+  - The length of an array is public, so `secret Array<A>` and `Array<secret A>` are the same type.
+  - Calling a name that is both a local variable and a function is an error (`E-Scope-Ambiguous`). It was checked against the function, but the local closure ran, so a secret could reach a closure with a public parameter.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Parameters are marked `secret`; functions are not polymorphic in secrecy | No new syntax, and the signature shows who handles secrets | A helper used on public data too has a `secret` result, which needs `declassify_ct` |
+    | `T` may stand for a `secret` type | `id(key)` and generic containers work | `==` on a `T`, or matching it against a literal, gives a secret result, so generic code cannot branch on it |
+    | Locals need no annotation | `let x: Int = key;` is still accepted, and `x` is secret | The annotation does not show it |
+    | A variable that becomes secret inside a loop must be declared `secret` | One pass over the body is enough | `let mut acc = 0` needs `let mut acc: secret Int = 0` |
+  - Alternative considered: secrecy-polymorphic functions. They can be added later without rejecting anything accepted now.
+  - Tests: `crates/qme-core/tests/secrecy.rs` crosses every route to a local with every use that leaks it; `examples/adversarial/72`–`74`.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to revisit: helpers duplicated for public and secret data. Add secrecy polymorphism.
+  2. Not addressed: `&&` and `||` skip their right side depending on a secret left side, and `str_eq` may stop at the first difference.
+  3. Not mechanized. `subtyping_sound` does not cover secrecy, and non-interference is tested, not proved.
+- **Backtrack / Migration Path:**
+  - Checker only. No syntax, evaluation or codegen change.
 
 ---

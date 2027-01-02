@@ -75,6 +75,9 @@ pub fn help_for_code(code: &str) -> Option<&'static str> {
         "E-CT-SecretIndex" => Some(
             "constant-time discipline forbids indexing memory/arrays with a `secret` offset; avoid secret-dependent addresses",
         ),
+        "E-CT-SecretFlow" => Some(
+            "a `secret` value can only go where `secret` is declared; mark the parameter, result or field `secret`, or release the value with `declassify_ct(...)`",
+        ),
         "E-CT-VarTimeOp" => Some(
             "variable-time operations (such as `/` or `%`) are forbidden on `secret` values; replace with constant-time arithmetic",
         ),

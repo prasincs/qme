@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 75 (issue #28): each branch of a final `if` is the function's result.
+
+fn big(c: Bool) -> { v: Int | v >= 100 } {
+  if c {
+    100
+  } else {
+    2
+  }
+}
+
+fn main() -> Int {
+  return big(false);
+}
