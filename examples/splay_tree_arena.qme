@@ -301,9 +301,9 @@ fn splay_delete(a: unique Array<Int, m>, key: Int) -> unique Array<Int, m> {
 // Iterative in-order traversal using an explicit stack array (returns `[count, k_0, k_1, ...]`).
 fn splay_inorder(a: local Array<Int, m>) -> unique Array<Int, r> {
   let cap: Int = a[2];
-  let mut stack: unique Array<Int, cap> = Array::fill(cap + 1, -1);
+  let mut stack: unique Array<Int, cap + 1> = Array::fill(cap + 1, -1);
   let mut sp: Int = 0;
-  let mut vals: unique Array<Int, cap> = Array::fill(cap + 1, 0);
+  let mut vals: unique Array<Int, cap + 1> = Array::fill(cap + 1, 0);
   let mut out_len: Nat = 0;
   let mut cur: Int = a[0];
   let mut fuel: Int = 4 * cap + 4;
@@ -334,7 +334,7 @@ fn splay_inorder(a: local Array<Int, m>) -> unique Array<Int, r> {
 
 // Zero-arg demo: inserts 7 keys out-of-order, splays a deep leaf to root, deletes root, checks sorted!
 fn demo_splay_tree_arena() -> (Bool, Bool, Bool) {
-  let mut t: unique Array<Int, 67> = splay_new(16);
+  let mut t: unique Array<Int> = splay_new(16);
   t = splay_insert(t, 40);
   t = splay_insert(t, 20);
   t = splay_insert(t, 60);
@@ -344,13 +344,13 @@ fn demo_splay_tree_arena() -> (Bool, Bool, Bool) {
   t = splay_insert(t, 70);
 
   // Find 10 -> must splay 10 all the way to root!
-  let f10: (unique Array<Int, 67>, Bool) = splay_find(t, 10);
+  let f10: (unique Array<Int>, Bool) = splay_find(t, 10);
   t = f10.0;
   let root_is_10: Bool = f10.1 && node_key(t, t[0]) == 10;
 
   // Delete 40 -> remaining 6 elements must still be strictly sorted [10, 20, 30, 50, 60, 70]
   t = splay_delete(t, 40);
-  let f40: (unique Array<Int, 67>, Bool) = splay_find(t, 40);
+  let f40: (unique Array<Int>, Bool) = splay_find(t, 40);
   t = f40.0;
   let deleted_ok: Bool = !f40.1;
 

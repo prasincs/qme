@@ -1,0 +1,12 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 55 (issue #28): the pair's first field is only known to be an `Int`.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let p: (Int, Int) = (1, 2);
+  let q: ({ v: Int | v >= 100 }, Int) = p;
+  return need(q.0);
+}

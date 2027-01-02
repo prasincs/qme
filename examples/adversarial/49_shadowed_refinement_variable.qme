@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 49 (issue #28): `i`'s type mentions the first `n`, which is 1. Reading it as the
+// second `n` would "prove" 1 >= 100.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let n: Int = 1;
+  let i: { v: Int | v >= n } = 1;
+  let n: Int = 100;
+  return need(i);
+}

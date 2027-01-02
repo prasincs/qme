@@ -1,0 +1,12 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 52 (issue #28): `small` receives 50, the value `n` had when it was read. Checking it
+// against the state after the second operand would "prove" 5 < 10.
+
+fn small(x: { v: Int | v < 10 }, y: Int) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let mut n: Int = 50;
+  return small(n, { n = 5; 1 });
+}

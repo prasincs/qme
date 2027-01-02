@@ -11,12 +11,15 @@ use crate::effects::{
     check_defer_cleanup_effects,
 };
 use crate::lang::ast::{
-    BinOp, Block, EffectDecl, EnumDecl, Expr, ExternFnDecl, FnDecl, Item, MatchArm, Pattern,
+    BinOp, Block, EffectDecl, EffectOp, EnumDecl, Expr, ExternFnDecl, FnDecl, HandlerOpClause, Item, MatchArm, Pattern,
     Program, ProofStmt, Span, SpecDecl, Stmt, StructDecl, TypeExpr, TypeKind, UnOp, ZoomChainDecl,
     ZoomDecl,
 };
+use crate::lang::binders;
 use crate::lang::debug_zoom::{InferredDebugZoom, infer_debug_zoom};
 use crate::lang::parser::parse_program;
+use crate::lang::subtype::{self, Decls, Goal, Obligation, Variances, int_range};
+use crate::lang::values;
 use crate::modes::{
     Linearity, Locality, Mode, Uniqueness, check_closure_capture, check_grade_mode_coupling,
     check_in_place_mutation, check_region_escape,
@@ -121,9 +124,6 @@ pub fn check_program(program: &Program) -> CheckReport {
                 if !ef.effects.is_empty() {
                     checker.effectful_fns.insert(ef.name.clone());
                 }
-                checker
-                    .fn_ret_secret
-                    .insert(ef.name.clone(), ef.ret_ty.is_secret);
                 checker.fn_sigs.insert(
                     ef.name.clone(),
                     FnSig {
@@ -140,9 +140,6 @@ pub fn check_program(program: &Program) -> CheckReport {
                 if !func.effects.is_empty() {
                     checker.effectful_fns.insert(func.name.clone());
                 }
-                checker
-                    .fn_ret_secret
-                    .insert(func.name.clone(), func.ret_ty.is_secret);
                 checker.fn_sigs.insert(
                     func.name.clone(),
                     FnSig {
@@ -195,6 +192,8 @@ pub fn check_program(program: &Program) -> CheckReport {
     for fname in &checker.impure_io_fns {
         checker.effectful_fns.insert(fname.clone());
     }
+
+    checker.variances = Variances::new(&checker.structs, &checker.enums);
 
     // Pass 2: check specs, structs, enums, extern fns, and functions (so zoom has full fn metadata!)
     for item in &program.items {
@@ -252,6 +251,24 @@ struct FnSig {
     is_extern: bool,
 }
 
+impl FnSig {
+    /// The type of this function used as a value.
+    fn fn_type(&self) -> TypeExpr {
+        let (params, ret) = hide_param_names(&self.param_names, &self.params, &self.ret_ty);
+        TypeExpr {
+            grade: Grade::Omega,
+            mode: Mode::global_shared(),
+            is_secret: false,
+            kind: TypeKind::Fn {
+                closure_mode: Mode::global_shared(),
+                params,
+                ret: Box::new(ret),
+                effects: self.effects.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FnZoomMeta {
     bindings: BTreeMap<String, Binding>,
@@ -288,6 +305,28 @@ impl SmtFactEnv {
 
     fn atom_mentions_float(&self, atom: &ArithAtom) -> bool {
         self.mentions_float(&atom.lhs) || self.mentions_float(&atom.rhs)
+    }
+
+    /// Starts a new version of `name`. Facts about the value it had now refer to `old`.
+    fn assign_var(&mut self, name: &str, old: &str) {
+        let rename = |lin: &mut LinearExpr| {
+            if let Some(coeff) = lin.coeffs.remove(name) {
+                lin.coeffs.insert(old.to_string(), coeff);
+            }
+        };
+        if let Some(init) = self.var_init.remove(name) {
+            self.var_init.insert(old.to_string(), init);
+        }
+        self.var_init.values_mut().for_each(rename);
+        for atom in &mut self.atoms {
+            rename(&mut atom.lhs);
+            rename(&mut atom.rhs);
+        }
+        for vars in [&mut self.nat_vars, &mut self.float_vars] {
+            if vars.contains(name) {
+                vars.insert(old.to_string());
+            }
+        }
     }
 
     fn invalidate_var(&mut self, name: &str) {
@@ -464,7 +503,8 @@ struct Checker {
     specs: BTreeMap<String, SpecDecl>,
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
-    fn_ret_secret: BTreeMap<String, bool>,
+    /// Type parameters of the function being checked.
+    fn_type_params: BTreeSet<String>,
     fn_sigs: BTreeMap<String, FnSig>,
     fn_zoom_meta: BTreeMap<String, FnZoomMeta>,
     zoom_edge_defs: BTreeMap<String, ZoomEdge>,
@@ -486,6 +526,14 @@ struct Checker {
     fn_ret_lazy_purity: BTreeMap<String, (BTreeSet<String>, bool)>,
     smt_discharged: usize,
     proven_no_overflow: BTreeSet<String>,
+    variances: Variances,
+    /// The type of each element, field or arm of a compound expression. T-Sub and T-Join check
+    /// these one by one where the joined type would say too little. The key is the address of the
+    /// parts in the AST (`parts_key`), because spans need not be unique: `qme-salsa` strips them.
+    part_types: BTreeMap<usize, Vec<Option<TypeExpr>>>,
+    /// The branches of an `if` that ends the body of the function being checked, by address. Their
+    /// tail expressions are its result.
+    result_blocks: BTreeSet<usize>,
     /// Non-zero while checking code whose evaluation is deferred or repeated relative to the facts
     /// in scope (closure / `lazy` / handler-clause / `defer` cleanup bodies, `while` guards).
     /// Range proofs made there could rest on stale facts, so none are recorded.
@@ -525,7 +573,7 @@ impl Checker {
     fn emit(&mut self, code: &str, message: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic {
             code: code.to_string(),
-            message: message.into(),
+            message: binders::display(&message.into()),
             span,
         });
     }
@@ -826,11 +874,11 @@ impl Checker {
     }
 
     fn register_struct(&mut self, decl: &StructDecl) {
-        if self
-            .structs
-            .insert(decl.name.clone(), decl.clone())
-            .is_some()
-        {
+        let mut closed = decl.clone();
+        for field in &mut closed.fields {
+            field.ty = close_type(&field.ty);
+        }
+        if self.structs.insert(decl.name.clone(), closed).is_some() {
             self.emit(
                 "E-Struct-Duplicate",
                 format!("duplicate struct declaration `{}`", decl.name),
@@ -840,7 +888,11 @@ impl Checker {
     }
 
     fn register_enum(&mut self, decl: &EnumDecl) {
-        if self.enums.insert(decl.name.clone(), decl.clone()).is_some() {
+        let mut closed = decl.clone();
+        for ty in closed.variants.iter_mut().flat_map(|v| &mut v.fields) {
+            *ty = close_type(ty);
+        }
+        if self.enums.insert(decl.name.clone(), closed).is_some() {
             self.emit(
                 "E-Enum-Duplicate",
                 format!("duplicate enum declaration `{}`", decl.name),
@@ -870,7 +922,7 @@ impl Checker {
                 self.emit("E-QTT-ModeCoupling", err.to_string(), p.span);
             }
             self.check_type_expr(&p.ty, &env, p.span);
-            let param_secret = p.is_secret || p.ty.is_secret;
+            let param_secret = p.is_secret || subtype::hides(&p.ty);
             if param_secret && is_float_ty(&p.ty) {
                 self.emit(
                     "E-CT-VarTimeOp",
@@ -937,8 +989,8 @@ impl Checker {
                     runtime_uses: 0,
                     min_runtime_uses: 0,
                     is_consumed: false,
-                    is_secret: p.is_secret || p.ty.is_secret,
-                    declared_secret: p.is_secret || p.ty.is_secret,
+                    is_secret: p.is_secret || subtype::hides(&p.ty),
+                    declared_secret: p.is_secret || subtype::hides(&p.ty),
                     uniqueness_state: UniquenessState::initial(p.mode),
                     alias_root: None,
                 };
@@ -1016,8 +1068,8 @@ impl Checker {
                         runtime_uses: 0,
                         min_runtime_uses: 0,
                         is_consumed: false,
-                        is_secret: p.is_secret || p.ty.is_secret,
-                        declared_secret: p.is_secret || p.ty.is_secret,
+                        is_secret: p.is_secret || subtype::hides(&p.ty),
+                        declared_secret: p.is_secret || subtype::hides(&p.ty),
                         uniqueness_state: UniquenessState::initial(p.mode),
                         alias_root: None,
                     },
@@ -1052,8 +1104,8 @@ impl Checker {
                         runtime_uses: 0,
                         min_runtime_uses: 0,
                         is_consumed: false,
-                        is_secret: p.is_secret || p.ty.is_secret,
-                        declared_secret: p.is_secret || p.ty.is_secret,
+                        is_secret: p.is_secret || subtype::hides(&p.ty),
+                        declared_secret: p.is_secret || subtype::hides(&p.ty),
                         uniqueness_state: UniquenessState::initial(p.mode),
                         alias_root: None,
                     },
@@ -1067,6 +1119,10 @@ impl Checker {
     }
 
     fn check_fn(&mut self, func: &FnDecl) {
+        let source = func;
+        let func = &binders::elaborate(source, |name| self.fn_sigs.contains_key(name));
+        self.part_types.clear();
+        self.fn_type_params = func.type_params.iter().cloned().collect();
         // Validate declared monoidal effect row
         let mut row = EffectRow::empty();
         let mut allowed_effects = BTreeSet::new();
@@ -1147,7 +1203,7 @@ impl Checker {
             } else {
                 Universe::Exec
             };
-            let param_secret = p.is_secret || p.ty.is_secret;
+            let param_secret = p.is_secret || subtype::hides(&p.ty);
             if param_secret && is_float_ty(&p.ty) {
                 self.emit(
                     "E-CT-VarTimeOp",
@@ -1197,6 +1253,8 @@ impl Checker {
             Universe::Exec
         };
 
+        self.result_blocks.clear();
+        collect_result_branches(&func.body, &mut self.result_blocks);
         self.expected_lazy_linearity
             .push(func.ret_ty.mode.linearity);
         let block_res = self.check_block(
@@ -1277,7 +1335,7 @@ impl Checker {
             effects: func.effects.clone(),
             bindings: all_bindings,
         });
-        self.debug_zooms.push(infer_debug_zoom(func));
+        self.debug_zooms.push(infer_debug_zoom(source));
     }
 
     fn check_binding_exit(&mut self, b: &Binding, span: Span) {
@@ -1387,7 +1445,7 @@ impl Checker {
                     let type_ok =
                         if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref()) {
                             self.check_expr_satisfies_type(
-                                ann,
+                                &subtype::with_secrecy(ann, val_info.is_secret),
                                 value,
                                 actual,
                                 env,
@@ -1415,7 +1473,9 @@ impl Checker {
                         .as_ref()
                         .and_then(|t| t.cap_effect_name().map(str::to_string))
                         .or(val_info.cap_effect.clone());
-                    let resolved_ty = ty.clone().or(val_info.ty.clone());
+                    // The binding records the secrecy, which an assignment can change.
+                    let inferred = val_info.ty.clone().map(|t| TypeExpr { is_secret: false, ..t });
+                    let resolved_ty = ty.clone().or(inferred);
                     if binding_universe == Universe::Exec {
                         self.check_submode(
                             name,
@@ -1465,7 +1525,7 @@ impl Checker {
                         None
                     };
 
-                    let declared_secret = *is_secret || ty.as_ref().is_some_and(|t| t.is_secret);
+                    let declared_secret = *is_secret || ty.as_ref().is_some_and(subtype::hides);
                     let eff_secret = declared_secret || val_info.is_secret;
 
                     if eff_secret && resolved_ty.as_ref().is_some_and(is_float_ty) {
@@ -1488,7 +1548,7 @@ impl Checker {
                                 record_type_smt_facts(name, rt, smt_facts);
                             }
                             if name != "_"
-                                && let Some(lin) = lower_linear_expr(value)
+                                && let Some(lin) = lower_linear_expr(&self.resolve_lengths(value, env))
                                 && !smt_facts.mentions_float(&lin)
                             {
                                 // Even for `let mut`, record initial value until mutated or loop-widened.
@@ -1530,12 +1590,15 @@ impl Checker {
                         uniqueness_state: init_uniq_state,
                         alias_root: let_alias_root,
                     };
-                    if name != "_" {
-                        fn_meta.bindings.insert(name.clone(), binding.clone());
+                    let reported = !binders::is_snapshot(name);
+                    if name != "_" && reported {
+                        fn_meta.bindings.insert(binders::display(name), binding.clone());
                     }
                     env.insert(name.clone(), binding);
                     local_names.push((name.clone(), *span));
-                    recorded_bindings.push((name.clone(), *grade, eff_mode));
+                    if reported {
+                        recorded_bindings.push((binders::display(name), *grade, eff_mode));
+                    }
                 }
                 Stmt::LetTuple {
                     bindings,
@@ -1575,7 +1638,7 @@ impl Checker {
                     }
                     if let (Some(ann), Some(actual)) = (ty.as_ref(), val_info.ty.as_ref()) {
                         self.check_expr_satisfies_type(
-                            ann,
+                            &subtype::with_secrecy(ann, val_info.is_secret),
                             value,
                             actual,
                             env,
@@ -1628,13 +1691,14 @@ impl Checker {
                             *span,
                         );
                     }
-                    let declared_secret = *is_secret || ty.as_ref().is_some_and(|t| t.is_secret);
+                    let declared_secret = *is_secret || ty.as_ref().is_some_and(subtype::hides);
                     let eff_secret = declared_secret || val_info.is_secret;
                     for (idx, tb) in bindings.iter().enumerate() {
                         if tb.name == "_" {
                             continue;
                         }
                         let elem_ty = tuple_elem_tys.get(idx).cloned().flatten();
+                        let eff_secret = eff_secret || elem_ty.as_ref().is_some_and(subtype::hides);
                         // OxCaml per-element tuple modes: `(unique ChannelL0, SendResult)` gives
                         // each destructured binding its own independent mode instead of collapsing!
                         let src_elem_mode = val_info
@@ -1709,10 +1773,10 @@ impl Checker {
                             uniqueness_state: UniquenessState::initial(elem_mode),
                             alias_root: None,
                         };
-                        fn_meta.bindings.insert(tb.name.clone(), binding.clone());
+                        fn_meta.bindings.insert(binders::display(&tb.name), binding.clone());
                         env.insert(tb.name.clone(), binding);
                         local_names.push((tb.name.clone(), tb.span));
-                        recorded_bindings.push((tb.name.clone(), *grade, elem_mode));
+                        recorded_bindings.push((binders::display(&tb.name), *grade, elem_mode));
                     }
                 }
                 Stmt::Assign { name, value, span } => {
@@ -1747,7 +1811,7 @@ impl Checker {
                         && let Some(actual_ty) = &val_info.ty
                     {
                         self.check_expr_satisfies_type(
-                            expected_ty,
+                            &subtype::with_secrecy(expected_ty, val_info.is_secret),
                             value,
                             actual_ty,
                             env,
@@ -1781,7 +1845,8 @@ impl Checker {
                             );
                         }
                     }
-                    smt_facts.invalidate_var(name);
+                    let old = binders::old_version(name, self.fresh_id());
+                    smt_facts.assign_var(name, &old);
                     if type_ok
                         && !smt_facts.float_vars.contains(name)
                         && let Some(lin) = lower_linear_expr(value)
@@ -1917,7 +1982,7 @@ impl Checker {
                         (target_elem_ty.as_ref(), val_info.ty.as_ref())
                     {
                         self.check_expr_satisfies_type(
-                            elem_ty,
+                            &subtype::with_secrecy(elem_ty, val_info.is_secret),
                             value,
                             val_ty,
                             env,
@@ -2074,7 +2139,7 @@ impl Checker {
                         (expected_field_ty.as_ref(), val_info.ty.as_ref())
                     {
                         self.check_expr_satisfies_type(
-                            exp_ty,
+                            &subtype::with_secrecy(exp_ty, val_info.is_secret),
                             value,
                             act_ty,
                             env,
@@ -2129,7 +2194,7 @@ impl Checker {
                             b.min_runtime_uses += 1;
                             b.is_consumed = false;
                         }
-                        if val_info.is_secret {
+                        if val_info.is_secret && !expected_field_ty.as_ref().is_some_and(subtype::hides) {
                             b.is_secret = true;
                         }
                     }
@@ -2298,7 +2363,7 @@ impl Checker {
 
                     // Record verified lexical defer for non-honor-system `zoom` verification
                     if has_binding && cleanup_cfl_ok {
-                        fn_meta.deferred_bindings.insert(binding.clone());
+                        fn_meta.deferred_bindings.insert(binders::display(binding));
                     }
 
                     // Mark ONLY this specific binding as lexically deferred inside `body` (no coarse scope flag!)
@@ -2385,9 +2450,9 @@ impl Checker {
                         uniqueness_state: UniquenessState::Aliased(Span::default()),
                         alias_root: None,
                     };
-                    fn_meta.bindings.insert(var.clone(), loop_binding.clone());
+                    fn_meta.bindings.insert(binders::display(var), loop_binding.clone());
                     let prev = env.insert(var.clone(), loop_binding);
-                    recorded_bindings.push((var.clone(), Grade::Omega, Mode::global_shared()));
+                    recorded_bindings.push((binders::display(var), Grade::Omega, Mode::global_shared()));
 
                     let assigned_in_loop = collect_assigned_vars_block(body);
                     let (mut loop_smt, inductive_bounds) =
@@ -2430,6 +2495,7 @@ impl Checker {
                         .map(|b| (b.name.clone(), b.id))
                         .collect();
                     self.loop_scope_stack.push(outer_ids);
+                    let public_before = public_bindings(env);
                     let _ = self.check_block(
                         body,
                         env,
@@ -2443,6 +2509,7 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    self.check_loop_secrecy(&public_before, env, *span);
                     for (bname, bid, uses_before, min_before) in outer_linear_before {
                         if let Some(b) = env.get_mut(&bname)
                             && b.id == bid
@@ -2557,6 +2624,7 @@ impl Checker {
                         .map(|b| (b.name.clone(), b.id))
                         .collect();
                     self.loop_scope_stack.push(outer_ids);
+                    let public_before = public_bindings(env);
                     let _ = self.check_block(
                         body,
                         env,
@@ -2570,6 +2638,7 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    self.check_loop_secrecy(&public_before, env, *span);
                     for (bname, bid, uses_before, min_before) in outer_linear_before {
                         if let Some(b) = env.get_mut(&bname)
                             && b.id == bid
@@ -2635,6 +2704,7 @@ impl Checker {
                         .map(|b| (b.name.clone(), b.id))
                         .collect();
                     self.loop_scope_stack.push(outer_ids);
+                    let public_before = public_bindings(env);
                     let _ = self.check_block(
                         body,
                         env,
@@ -2648,6 +2718,7 @@ impl Checker {
                         context_name,
                     );
                     self.loop_scope_stack.pop();
+                    self.check_loop_secrecy(&public_before, env, *span);
                     for (bname, bid, uses_before, min_before) in outer_linear_before {
                         if let Some(b) = env.get_mut(&bname)
                             && b.id == bid
@@ -2777,11 +2848,28 @@ impl Checker {
                         for (r, &tc) in self.resume_stack.iter_mut().zip(&then_resumes) {
                             r.resume_count = r.resume_count.max(tc);
                         }
-                        if (then_block.tail_expr.is_some() && eb.tail_expr.is_some())
-                            || (block_always_returns(then_block) && block_always_returns(eb))
-                        {
+                        if block_yields(then_block) && block_yields(eb) {
+                            let (then_ty, else_ty) = (then_info.ty, else_info.ty);
+                            let ty = match (&then_ty, &else_ty) {
+                                (Some(a), Some(b)) => {
+                                    let joined = subtype::join(a, b, &self.variances);
+                                    if joined.is_none() {
+                                        self.emit(
+                                            "E-Type-Mismatch",
+                                            format!(
+                                                "`if` has type `{}`, but its `else` has type `{}`",
+                                                format_type_expr(a),
+                                                format_type_expr(b)
+                                            ),
+                                            *span,
+                                        );
+                                    }
+                                    joined.or(then_ty)
+                                }
+                                _ => then_ty.or(else_ty),
+                            };
                             last_info = ExprInfo {
-                                ty: then_info.ty.or(else_info.ty),
+                                ty,
                                 universe: if then_info.universe == Universe::Obs0
                                     || else_info.universe == Universe::Obs0
                                 {
@@ -2955,6 +3043,15 @@ impl Checker {
                 fn_meta,
                 smt_facts,
             );
+            if self.result_blocks.contains(&std::ptr::from_ref(block).addr())
+                && let Some(expected) = expected_ret_ty
+                && let Some(actual) = &last_info.ty
+            {
+                let context = format!("return value of function `{context_name}`");
+                self.check_expr_satisfies_type(
+                    expected, tail, actual, env, smt_facts, tail.span(), &context,
+                );
+            }
         }
 
         for (name, span) in local_names.into_iter().rev() {
@@ -2992,7 +3089,7 @@ impl Checker {
             smt_facts,
         );
         self.no_overflow_proof_blocked -= usize::from(deferred);
-        info
+        info.with_known_secrecy()
     }
 
     /// Records that the `Exec` integer operation `expr` cannot overflow a 64-bit `Int`, when
@@ -3039,7 +3136,7 @@ impl Checker {
                 )
         };
         if proven {
-            self.proven_no_overflow.insert(no_overflow_key(expr));
+            self.proven_no_overflow.insert(binders::display(&no_overflow_key(expr)));
         }
     }
 
@@ -3162,8 +3259,9 @@ impl Checker {
                         tuple_elem_modes: None,
                         is_secret: false,
                     }
-                } else if self.fn_sigs.contains_key(name)
-                    || self.structs.contains_key(name)
+                } else if let Some(sig) = self.fn_sigs.get(name) {
+                    ExprInfo { ty: Some(sig.fn_type()), ..ExprInfo::pure_exec() }
+                } else if self.structs.contains_key(name)
                     || self.enums.contains_key(name)
                     || self.specs.contains_key(name)
                     || self.region_name_stack.contains(name)
@@ -3188,6 +3286,9 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
+                // `&&` and `||` may skip the right side, so nothing it does is certain afterwards.
+                let skipped = matches!(op, BinOp::And | BinOp::Or)
+                    .then(|| (env.clone(), smt_facts.clone()));
                 let r = self.check_expr(
                     rhs,
                     env,
@@ -3197,6 +3298,24 @@ impl Checker {
                     fn_meta,
                     smt_facts,
                 );
+                if let Some((env_if_skipped, facts_if_skipped)) = skipped {
+                    for (name, b) in env.iter_mut() {
+                        if let Some(before) = env_if_skipped.get(name) {
+                            b.min_runtime_uses = before.min_runtime_uses;
+                            b.is_consumed = before.is_consumed;
+                        }
+                    }
+                    *smt_facts = facts_if_skipped;
+                    let mut assigned = BTreeSet::new();
+                    collect_assigned_vars_expr(rhs, &mut assigned);
+                    for v in &assigned {
+                        let old = binders::old_version(v, self.fresh_id());
+                        smt_facts.assign_var(v, &old);
+                    }
+                    if values::may_call(rhs) {
+                        self.invalidate_handler_mutated(smt_facts);
+                    }
+                }
                 let l_is_float = l.ty.as_ref().is_some_and(is_float_ty);
                 let r_is_float = r.ty.as_ref().is_some_and(is_float_ty);
                 if ctx_universe == Universe::Exec && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
@@ -3226,6 +3345,17 @@ impl Checker {
                             *span,
                         );
                     }
+                }
+                let is_secret = self.holds_secret(&l) || self.holds_secret(&r);
+                let one_step = |i: &ExprInfo| {
+                    i.ty.as_ref().is_some_and(|t| is_int_family(t) || is_bool_ty(t) || is_float_ty(t))
+                };
+                if ctx_universe == Universe::Exec
+                    && matches!(op, BinOp::Eq | BinOp::Ne)
+                    && is_secret
+                    && !(one_step(&l) && one_step(&r))
+                {
+                    self.emit_early_exit_comparison(&format!("`{op}`"), *span);
                 }
                 let result_ty = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
@@ -3346,7 +3476,9 @@ impl Checker {
                                 );
                             }
                         }
-                        Some(merge_int_result_ty(l.ty.as_ref(), r.ty.as_ref()))
+                        // The amount of a shift says nothing about the type of its result.
+                        let r_ty = r.ty.as_ref().filter(|_| !matches!(op, BinOp::Shl | BinOp::Shr));
+                        Some(merge_int_result_ty(l.ty.as_ref(), r_ty))
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         if l_is_float || r_is_float {
@@ -3434,7 +3566,7 @@ impl Checker {
                     cap_effect: None,
                     contains_cap: None,
                     tuple_elem_modes: None,
-                    is_secret: l.is_secret || r.is_secret,
+                    is_secret,
                 }
             }
             Expr::Unary { op, operand, span } => {
@@ -3555,12 +3687,10 @@ impl Checker {
                                 ))
                             })
                             .collect()
-                    } else if callee == "Array::clone" {
-                        vec![Some(Mode::new(
-                            Uniqueness::Aliased,
-                            Linearity::Many,
-                            Locality::Local,
-                        ))]
+                    } else if matches!(callee.as_str(), "Array::clone" | "ct_eq") {
+                        let borrowed =
+                            Mode::new(Uniqueness::Aliased, Linearity::Many, Locality::Local);
+                        vec![Some(borrowed); args.len()]
                     } else {
                         vec![None; args.len()]
                     };
@@ -3626,7 +3756,14 @@ impl Checker {
                                 .get(1)
                                 .and_then(|i| i.ty.clone())
                                 .unwrap_or_else(TypeExpr::int);
-                            Some(vec![acc_ty, elem_ty])
+                            // The closure also gets its own results back, which keep no refinement.
+                            Some(vec![unwrap_refined(&acc_ty).clone(), elem_ty])
+                        } else if let Some(sig) = self.fn_sigs.get(callee)
+                            && sig.type_params.is_empty()
+                            && let Some(ty) = sig.params.get(arg_idx)
+                            && let TypeKind::Fn { params, .. } = &unwrap_refined(ty).kind
+                        {
+                            Some(params.clone())
                         } else {
                             None
                         };
@@ -3682,33 +3819,6 @@ impl Checker {
                                     smt_facts,
                                 )
                             }
-                            Expr::Var(fn_name, _)
-                                if !env.contains_key(fn_name)
-                                    && self.fn_sigs.contains_key(fn_name) =>
-                            {
-                                let sig = &self.fn_sigs[fn_name];
-                                let (fn_params, fn_ret) =
-                                    hide_param_names(&sig.param_names, &sig.params, &sig.ret_ty);
-                                ExprInfo {
-                                    ty: Some(TypeExpr {
-                                        grade: Grade::Omega,
-                                        mode: Mode::global_shared(),
-                                        is_secret: false,
-                                        kind: TypeKind::Fn {
-                                            closure_mode: Mode::global_shared(),
-                                            params: fn_params,
-                                            ret: Box::new(fn_ret),
-                                            effects: sig.effects.clone(),
-                                        },
-                                    }),
-                                    universe: Universe::Exec,
-                                    mode: Mode::global_shared(),
-                                    cap_effect: None,
-                                    contains_cap: None,
-                                    tuple_elem_modes: None,
-                                    is_secret: false,
-                                }
-                            }
                             _ => self.check_expr(
                                 arg,
                                 env,
@@ -3730,9 +3840,7 @@ impl Checker {
                             smt_facts,
                         )
                     };
-                    if a_info.is_secret {
-                        any_arg_secret = true;
-                    }
+                    any_arg_secret |= self.holds_secret(&a_info);
                     if ctx_universe == Universe::Exec
                         && let Err(err) =
                             check_universe_flow(a_info.universe, Universe::Exec, "call argument")
@@ -3757,12 +3865,15 @@ impl Checker {
                     *span,
                 );
 
-                // `declassify_ct(expr)` is the ONLY way to clear `is_secret` back to public (`false`).
-                let is_secret = if callee == "declassify_ct" {
-                    false
-                } else {
-                    any_arg_secret || self.fn_ret_secret.get(callee).copied().unwrap_or(false)
-                };
+                // A declared function states the secrecy of its result, which its own check enforces.
+                // A builtin has no such declaration, so its result is as secret as its arguments,
+                // and only `declassify_ct` removes that.
+                let is_builtin = binders::BUILTIN_FNS.contains(&callee.as_str())
+                    || callee.starts_with("Array::");
+                let is_secret = is_builtin && callee != "declassify_ct" && any_arg_secret;
+                if is_builtin && ctx_universe == Universe::Exec {
+                    self.check_public_builtin_args(callee, args, &arg_infos);
+                }
                 let ret_tuple_modes = ret_ty.as_ref().and_then(|t| match &unwrap_refined(t).kind {
                     TypeKind::Tuple(elems) => Some(elems.iter().map(|e| e.mode).collect()),
                     _ => None,
@@ -3831,7 +3942,8 @@ impl Checker {
                             }
                         } else {
                             ExprInfo::pure_exec()
-                        };
+                        }
+                        .with_known_secrecy();
                         if matches!(method.as_str(), "borrow" | "borrow_head")
                             && ctx_universe == Universe::Exec
                             && let Some(frame) = self.region_freeze_stack.last_mut()
@@ -3905,20 +4017,19 @@ impl Checker {
                         fn_meta,
                         smt_facts,
                     );
-                    if a_info.is_secret {
-                        any_arg_secret = true;
-                        if ctx_universe == Universe::Exec
-                            && arg_idx == 0
-                            && matches!(method.as_str(), "get" | "set_inplace" | "write_inplace")
-                        {
-                            self.emit(
-                                "E-CT-SecretIndex",
-                                format!(
-                                    "cannot call `.{method}` with a `secret` index (cache-timing side-channel leak)"
-                                ),
-                                arg.span(),
-                            );
-                        }
+                    any_arg_secret |= self.holds_secret(&a_info);
+                    if a_info.is_secret
+                        && ctx_universe == Universe::Exec
+                        && arg_idx == 0
+                        && matches!(method.as_str(), "get" | "set_inplace" | "write_inplace")
+                    {
+                        self.emit(
+                            "E-CT-SecretIndex",
+                            format!(
+                                "cannot call `.{method}` with a `secret` index (cache-timing side-channel leak)"
+                            ),
+                            arg.span(),
+                        );
                     }
                     if ctx_universe == Universe::Exec
                         && let Err(err) =
@@ -3986,7 +4097,7 @@ impl Checker {
                             args.get(1),
                         ) {
                             self.check_expr_satisfies_type(
-                                elem_ty,
+                                &subtype::with_secrecy(elem_ty, subtype::hides(val_ty)),
                                 val_expr,
                                 val_ty,
                                 env,
@@ -4244,6 +4355,7 @@ impl Checker {
                         tuple_elem_modes: None,
                         is_secret: b.is_secret,
                     }
+                    .with_known_secrecy()
                 } else {
                     self.check_expr(
                         base,
@@ -4375,7 +4487,7 @@ impl Checker {
                         self.apply_path_uniqueness_use(e, info.ty.as_ref(), use_mode, env, e.span());
                     }
                     elem_modes.push(info.mode);
-                    match info.ty.clone() {
+                    match info.value_type() {
                         Some(t) => elem_tys.push(t),
                         None => all_known = false,
                     }
@@ -4398,7 +4510,8 @@ impl Checker {
                     cap_effect: None,
                     contains_cap: any_cap,
                     tuple_elem_modes: Some(elem_modes),
-                    is_secret: any_secret,
+                    // The type of each element states its secrecy.
+                    is_secret: any_secret && !all_known,
                 }
             }
             Expr::ArrayLit(elems, span) => {
@@ -4454,12 +4567,11 @@ impl Checker {
                         };
                         self.apply_path_uniqueness_use(e, info.ty.as_ref(), use_mode, env, e.span());
                     }
-                    if let Some(et) = info.ty.clone() {
+                    if let Some(et) = info.value_type() {
                         if let Some(ref expected) = first_elem_ty {
-                            if !self.types_compatible(expected, &et) {
-                                if self.types_compatible(&et, expected) {
-                                    first_elem_ty = Some(et);
-                                } else {
+                            match subtype::join(expected, &et, &self.variances) {
+                                Some(joined) => first_elem_ty = Some(joined),
+                                None => {
                                     self.emit(
                                         "E-Type-Mismatch",
                                         format!(
@@ -4477,6 +4589,7 @@ impl Checker {
                     }
                     elem_infos.push(info);
                 }
+                self.record_parts(elems, elem_infos.iter().map(ExprInfo::value_type).collect());
                 let uniq_inputs: Vec<(&ExprInfo, Option<&TypeExpr>)> =
                     elem_infos.iter().map(|i| (i, None)).collect();
                 let res_uniq = self.aggregate_uniqueness(&uniq_inputs);
@@ -4547,6 +4660,7 @@ impl Checker {
                     .map(|d| d.type_params.iter().cloned().collect())
                     .unwrap_or_default();
                 let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+                let mut base_ty: Option<TypeExpr> = None;
                 if let Some(base_expr) = base {
                     if ctx_universe == Universe::Exec
                         && let Some((rid, rname, rpath)) = Self::extract_access_path(base_expr, env)
@@ -4617,6 +4731,7 @@ impl Checker {
                                 type_args: bargs,
                                 ..
                             } if bname == name => {
+                                base_ty = Some(bty.clone());
                                 if let Some(ref decl) = struct_decl {
                                     for (tp, ta) in decl.type_params.iter().zip(bargs.iter()) {
                                         subst.entry(tp.clone()).or_insert_with(|| ta.clone());
@@ -4636,6 +4751,7 @@ impl Checker {
                         }
                     }
                 }
+                let mut field_types = Vec::with_capacity(fields.len());
                 for (fname, fexpr) in fields {
                     let field_path = if ctx_universe == Universe::Exec {
                         Self::extract_access_path(fexpr, env)
@@ -4686,43 +4802,11 @@ impl Checker {
                     {
                         all_fields_unique = false;
                     }
-                    if let Some(sf_ty) = decl_field_ty
-                        && let Some(ref actual) = info.ty
-                    {
-                        if tp_set.is_empty() {
-                            self.check_expr_satisfies_type(
-                                sf_ty,
-                                fexpr,
-                                actual,
-                                env,
-                                smt_facts,
-                                fexpr.span(),
-                                &format!("field `{fname}` of struct `{name}`"),
-                            );
-                        } else if !self.unify_type_params(sf_ty, actual, &tp_set, &mut subst) {
-                            let expected_shown = subst_type(sf_ty, &subst);
-                            self.check_expr_satisfies_type(
-                                &expected_shown,
-                                fexpr,
-                                actual,
-                                env,
-                                smt_facts,
-                                fexpr.span(),
-                                &format!("field `{fname}` of struct `{name}`"),
-                            );
-                        } else if matches!(sf_ty.kind, TypeKind::Refined { .. }) {
-                            let expected_shown = subst_type(sf_ty, &subst);
-                            self.check_refinement_predicate(
-                                &expected_shown,
-                                fexpr,
-                                actual,
-                                env,
-                                smt_facts,
-                                fexpr.span(),
-                                &format!("field `{fname}` of struct `{name}`"),
-                            );
-                        }
+                    if let Some(sf_ty) = decl_field_ty {
+                        let value_type = info.value_type();
+                        subst = self.infer_type_args(&tp_set, subst, [(sf_ty, value_type.as_ref())]);
                     }
+                    field_types.push(info.value_type());
                     if ctx_universe == Universe::Exec {
                         // Constructing a fresh struct moves its non-crossing unique fields
                         // (OxCaml Reference: fresh record consumes `r.field1` instead of aliasing!).
@@ -4753,7 +4837,8 @@ impl Checker {
                             .clone()
                             .or_else(|| info.contains_cap.clone());
                     }
-                    any_secret |= info.is_secret;
+                    // The declared type of the field states its secrecy.
+                    any_secret |= info.is_secret && info.ty.is_none();
                     if ctx_universe == Universe::Exec
                         && let Err(err) = check_universe_flow(
                             info.universe,
@@ -4775,21 +4860,33 @@ impl Checker {
                 } else {
                     Uniqueness::Aliased
                 };
-                let resolved_args: Vec<TypeExpr> = struct_decl
-                    .as_ref()
-                    .map(|d| {
-                        if d.type_params.iter().all(|tp| subst.contains_key(tp)) {
-                            d.type_params
-                                .iter()
-                                .filter_map(|tp| subst.get(tp).cloned())
-                                .collect()
-                        } else {
-                            Vec::new()
+                let resolved_args =
+                    struct_decl.as_ref().map(|d| type_args(&d.type_params, &subst)).unwrap_or_default();
+                let result_ty = TypeExpr::named_with_args(name, resolved_args);
+                if let Some(base_ty) = &base_ty {
+                    let context = format!("update base of struct `{name}`");
+                    self.check_subtype(base_ty, &result_ty, env, smt_facts, *span, &context);
+                }
+                if let Some(decl) = &struct_decl {
+                    for ((fname, fexpr), actual) in fields.iter().zip(&field_types) {
+                        if let Some(field) = decl.fields.iter().find(|f| f.name == *fname)
+                            && let Some(actual) = actual
+                        {
+                            self.check_expr_satisfies_type(
+                                &subst_type(&field.ty, &subst),
+                                fexpr,
+                                actual,
+                                env,
+                                smt_facts,
+                                fexpr.span(),
+                                &format!("field `{fname}` of struct `{name}`"),
+                            );
                         }
-                    })
-                    .unwrap_or_default();
+                    }
+                }
+                self.record_parts(fields, field_types);
                 ExprInfo {
-                    ty: Some(TypeExpr::named_with_args(name, resolved_args)),
+                    ty: Some(result_ty),
                     universe: joined_universe,
                     mode: Mode::new(result_uniqueness, joined_linearity, joined_locality),
                     cap_effect: None,
@@ -4905,6 +5002,7 @@ impl Checker {
                 let mut any_secret = false;
                 let mut arm_envs = Vec::with_capacity(arms.len());
                 let mut arm_ty: Option<TypeExpr> = None;
+                let mut arm_types = Vec::with_capacity(arms.len());
                 let mut match_assigned = BTreeSet::new();
                 let saved_resumes: Vec<usize> =
                     self.resume_stack.iter().map(|r| r.resume_count).collect();
@@ -4983,12 +5081,12 @@ impl Checker {
                     for (m, r) in max_resumes.iter_mut().zip(&self.resume_stack) {
                         *m = (*m).max(r.resume_count);
                     }
+                    arm_types.push(body_info.ty.clone());
                     if let Some(bty) = body_info.ty {
                         if let Some(ref first_ty) = arm_ty {
-                            if !self.types_compatible(first_ty, &bty) {
-                                if self.types_compatible(&bty, first_ty) {
-                                    arm_ty = Some(bty);
-                                } else {
+                            match subtype::join(first_ty, &bty, &self.variances) {
+                                Some(joined) => arm_ty = Some(joined),
+                                None => {
                                     self.emit(
                                         "E-Type-Mismatch",
                                         format!(
@@ -5070,6 +5168,8 @@ impl Checker {
                         }
                     }
                 }
+
+                self.record_parts(arms, arm_types);
 
                 ExprInfo {
                     ty: arm_ty,
@@ -5301,24 +5401,22 @@ impl Checker {
                                     clause.span,
                                 );
                             } else {
-                                for (cp, ep) in clause.params.iter().zip(opd.params.iter()) {
-                                    if !self.types_compatible(&ep.ty, &cp.ty) {
-                                        self.emit(
-                                            "E-Type-Mismatch",
-                                            format!(
-                                                "handler clause `op {}` param `{}` has type `{}`, expected `{}`",
-                                                clause.name,
-                                                cp.name,
-                                                format_type_expr(&cp.ty),
-                                                format_type_expr(&ep.ty)
-                                            ),
-                                            cp.span,
-                                        );
-                                    }
-                                }
+                                self.check_clause_params(opd, clause, env, &pre_body_smt);
                             }
                             if let Some(ref ann_ret) = clause.ret_ty {
-                                let matches_op = self.types_compatible(&opd.ret_ty, ann_ret);
+                                let op_ret = clause_view(&opd.ret_ty, opd, clause);
+                                let matches_op = if eff_cfl == ControlFlowLinearity::LinearOneShot {
+                                    // `resume` takes this type and `perform` returns it.
+                                    let bound = |n: &str| {
+                                        env.contains_key(n) || clause.params.iter().any(|p| p.name == n)
+                                    };
+                                    self.subtype_errors(&op_ret, ann_ret, &bound, &pre_body_smt).is_empty()
+                                        && self
+                                            .subtype_errors(ann_ret, &op_ret, &bound, &pre_body_smt)
+                                            .is_empty()
+                                } else {
+                                    self.types_compatible(&op_ret, ann_ret)
+                                };
                                 let matches_prov = info
                                     .ty
                                     .as_ref()
@@ -5432,7 +5530,7 @@ impl Checker {
                         let mut clause_smt = pre_body_smt.clone();
                         for cp in &clause.params {
                             self.check_type_expr(&cp.ty, &clause_env, cp.span);
-                            let p_secret = cp.is_secret || cp.ty.is_secret;
+                            let p_secret = cp.is_secret || subtype::hides(&cp.ty);
                             let p_mode = Mode::new(
                                 cp.mode.uniqueness,
                                 cp.mode.linearity,
@@ -5468,18 +5566,7 @@ impl Checker {
                         // `resume(v)` must satisfy the op's result type, stated here in terms of
                         // this clause's own parameter names.
                         let op_ret_ty = op_decl
-                            .map(|o| {
-                                let clause_params = o
-                                    .params
-                                    .iter()
-                                    .zip(&clause.params)
-                                    .map(|(op_p, cl_p)| {
-                                        let arg = Expr::Var(cl_p.name.clone(), cl_p.span);
-                                        (op_p.name.clone(), Some(arg))
-                                    })
-                                    .collect();
-                                instantiate_type(&o.ret_ty, &clause_params, TypePosition::Expected)
-                            })
+                            .map(|o| clause_view(&o.ret_ty, o, clause))
                             .or_else(|| clause.ret_ty.clone())
                             .unwrap_or_else(TypeExpr::unit);
                         let expected_clause_ret = match eff_cfl {
@@ -5781,7 +5868,7 @@ impl Checker {
                 let mut body_env = env.clone();
                 let mut body_smt = smt_facts.clone();
                 for p in params {
-                    let p_secret = p.is_secret || p.ty.is_secret;
+                    let p_secret = p.is_secret || subtype::hides(&p.ty);
                     let p_mode = Mode::new(
                         p.mode.uniqueness,
                         p.mode.linearity,
@@ -5815,6 +5902,7 @@ impl Checker {
                     );
                 }
                 self.expected_lazy_linearity.push(Linearity::Many);
+                let outer_effects = std::mem::take(&mut fn_meta.performed_effects);
                 let body_info = self.check_expr(
                     body,
                     &mut body_env,
@@ -5824,6 +5912,9 @@ impl Checker {
                     fn_meta,
                     &mut body_smt,
                 );
+                // Effects performed through a capability are tracked by capturing it.
+                let io = fn_meta.performed_effects.get("IO").cloned();
+                fn_meta.performed_effects.extend(outer_effects);
                 self.expected_lazy_linearity.pop();
 
                 // Mark captured single-use AND `unique` bindings as consumed in outer `env`
@@ -5860,17 +5951,18 @@ impl Checker {
                 };
                 let names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                 let param_tys: Vec<TypeExpr> = params.iter().map(|p| p.ty.clone()).collect();
-                let body_ty = body_info.ty.unwrap_or_else(TypeExpr::unit);
+                let mut body_ty = body_info.ty.unwrap_or_else(TypeExpr::unit);
+                body_ty.is_secret |= body_info.is_secret;
                 let (fn_params, fn_ret) = hide_param_names(&names, &param_tys, &body_ty);
                 let closure_ty = TypeExpr {
                     grade: Grade::Omega,
                     mode: eff_closure_mode,
-                    is_secret: body_info.is_secret,
+                    is_secret: false,
                     kind: TypeKind::Fn {
                         closure_mode: eff_closure_mode,
                         params: fn_params,
                         ret: Box::new(fn_ret),
-                        effects: Vec::new(),
+                        effects: io.into_iter().collect(),
                     },
                 };
                 ExprInfo {
@@ -5880,7 +5972,7 @@ impl Checker {
                     cap_effect: None,
                     contains_cap: captured_cap.or(body_info.contains_cap),
                     tuple_elem_modes: None,
-                    is_secret: body_info.is_secret,
+                    is_secret: false,
                 }
             }
             Expr::Thunk { body, span } => {
@@ -6127,11 +6219,12 @@ impl Checker {
                 }
                 let lazy_mode = Mode::new(Uniqueness::Aliased, target_linearity, joined_locality);
                 let inner_ty = info.ty.unwrap_or_else(TypeExpr::unit);
+                let inner_ty = subtype::with_secrecy(&inner_ty, info.is_secret);
                 ExprInfo {
                     ty: Some(TypeExpr {
                         grade: Grade::Omega,
                         mode: lazy_mode,
-                        is_secret: info.is_secret,
+                        is_secret: false,
                         kind: TypeKind::Lazy(Box::new(inner_ty)),
                     }),
                     universe: if ctx_universe == Universe::Obs0 {
@@ -6143,7 +6236,7 @@ impl Checker {
                     cap_effect: None,
                     contains_cap: captured_cap.or(info.contains_cap),
                     tuple_elem_modes: None,
-                    is_secret: info.is_secret,
+                    is_secret: false,
                 }
             }
             Expr::ObsProbe { args, .. } | Expr::ObsDiagram { args, .. } => {
@@ -6253,7 +6346,7 @@ impl Checker {
         out_contains_cap: &mut Option<String>,
         span: Span,
     ) -> (Option<TypeExpr>, Mode) {
-        // 1. Built-in function table
+        // 1. Built-in function table (list new names in `binders::BUILTIN_FNS`)
         match callee {
             "Array::fill" => {
                 if args.len() != 2 {
@@ -6275,7 +6368,18 @@ impl Checker {
                     );
                 }
                 let elem_ty = arg_infos.get(1).and_then(|a| a.ty.clone());
-                let len_expr = args.first().cloned();
+                let len_expr = args.first().and_then(|len| {
+                    let len = self.resolve_lengths(len, env);
+                    let varies = |n: &String| env.get(n).is_some_and(|b| b.mutable);
+                    if !expr_free_var_names(&len).iter().any(varies) {
+                        return Some(len);
+                    }
+                    // The type outlives the call, so it can keep only the value a mutable variable
+                    // is known to have.
+                    let Expr::Var(name, span) = len else { return None };
+                    let value = smt_facts.var_init.get(&name)?;
+                    value.coeffs.is_empty().then_some(Expr::Int(value.constant, span))
+                });
                 return (
                     Some(array_type_with_len(elem_ty, len_expr)),
                     Mode::new(Uniqueness::Unique, Linearity::Many, Locality::Global),
@@ -6324,6 +6428,22 @@ impl Checker {
                     Mode::global_shared(),
                 );
             }
+            "ct_eq" => {
+                if let [a, b] = arg_infos {
+                    if let (Some(a), Some(b)) = (&a.ty, &b.ty)
+                        && let Err(reason) = ct_comparable(a, b)
+                    {
+                        self.emit("E-Type-Mismatch", format!("builtin `ct_eq` {reason}"), span);
+                    }
+                } else {
+                    self.emit(
+                        "E-Arity-Mismatch",
+                        format!("builtin `ct_eq` expects 2 arg(s), got {}", args.len()),
+                        span,
+                    );
+                }
+                return (Some(TypeExpr::bool_ty()), Mode::global_shared());
+            }
             "declassify_ct" => {
                 if args.len() != 1 {
                     self.emit(
@@ -6332,7 +6452,7 @@ impl Checker {
                         span,
                     );
                 }
-                let ret_ty = arg_infos.first().and_then(|a| a.ty.clone());
+                let ret_ty = arg_infos.first().and_then(|a| a.ty.as_ref()).map(declassified);
                 return (ret_ty, Mode::global_shared());
             }
             "resume" => {
@@ -6687,7 +6807,7 @@ impl Checker {
                     && let Some(ref xty) = arg_infos[1].ty
                 {
                     self.check_expr_satisfies_type(
-                        &elem_ty,
+                        &subtype::with_secrecy(&elem_ty, subtype::hides(xty)),
                         &args[1],
                         xty,
                         env,
@@ -6804,7 +6924,7 @@ impl Checker {
                         && let Some(ref xty) = arg_infos[2].ty
                     {
                         self.check_expr_satisfies_type(
-                            &elem_ty,
+                            &subtype::with_secrecy(&elem_ty, subtype::hides(xty)),
                             &args[2],
                             xty,
                             env,
@@ -7186,15 +7306,9 @@ impl Checker {
                                     ),
                                     args[1].span(),
                                 );
-                            } else if !self.types_compatible(&params[0], &elem_ty) {
-                                self.emit(
-                                    "E-Type-Mismatch",
-                                    format!(
-                                        "`filter` predicate expects parameter of type `{}`, but stream yields `{}`",
-                                        format_type_expr(&params[0]),
-                                        format_type_expr(&elem_ty)
-                                    ),
-                                    args[1].span(),
+                            } else {
+                                self.check_callable_params(
+                                    fty, vec![elem_ty.clone()], env, smt_facts, args[1].span(), "`filter`",
                                 );
                             }
                             if !is_bool_ty(ret) && !matches!(unwrap_refined(ret).kind, TypeKind::Infer) {
@@ -7280,15 +7394,9 @@ impl Checker {
                                 ),
                                 args[1].span(),
                             );
-                        } else if !self.types_compatible(&params[0], &elem_ty) {
-                            self.emit(
-                                "E-Type-Mismatch",
-                                format!(
-                                    "`map` callable expects parameter of type `{}`, but stream yields `{}`",
-                                    format_type_expr(&params[0]),
-                                    format_type_expr(&elem_ty)
-                                ),
-                                args[1].span(),
+                        } else if let Some(fty) = &arg_infos[1].ty {
+                            self.check_callable_params(
+                                fty, vec![elem_ty], env, smt_facts, args[1].span(), "`map`",
                             );
                         }
                         self.check_stream_callable_effects(
@@ -7389,6 +7497,7 @@ impl Checker {
                     }
                 };
                 let init_ty = arg_infos[1].ty.clone();
+                let mut acc_ty = init_ty.clone();
                 if let Some(ref fty) = arg_infos[2].ty {
                     match &unwrap_refined(fty).kind {
                         TypeKind::Fn {
@@ -7407,43 +7516,28 @@ impl Checker {
                                     args[2].span(),
                                 );
                             } else {
-                                if let Some(ref it) = init_ty
-                                    && !self.types_compatible(&params[0], it)
-                                {
-                                    self.emit(
-                                        "E-Type-Mismatch",
-                                        format!(
-                                            "`fold` step accumulator parameter expects `{}`, found `{}`",
-                                            format_type_expr(&params[0]),
-                                            format_type_expr(it)
-                                        ),
-                                        args[2].span(),
-                                    );
-                                }
-                                if !self.types_compatible(&params[1], &elem_ty) {
-                                    self.emit(
-                                        "E-Type-Mismatch",
-                                        format!(
-                                            "`fold` step element parameter expects `{}`, but stream yields `{}`",
-                                            format_type_expr(&params[1]),
-                                            format_type_expr(&elem_ty)
-                                        ),
-                                        args[2].span(),
-                                    );
-                                }
-                            }
-                            if let Some(ref it) = init_ty
-                                && !self.types_compatible(it, ret)
-                            {
-                                self.emit(
-                                    "E-Type-Mismatch",
-                                    format!(
-                                        "`fold` closure return type `{}` must match accumulator type `{}`",
-                                        format_type_expr(ret),
-                                        format_type_expr(it)
-                                    ),
+                                self.check_callable_params(
+                                    fty,
+                                    vec![params[0].clone(), elem_ty],
+                                    env,
+                                    smt_facts,
                                     args[2].span(),
+                                    "`fold`",
                                 );
+                                // The accumulator starts as the initial value and then takes each
+                                // result, so its type must hold for both.
+                                let acc = params[0].clone();
+                                if let Some(ref init_ty) = init_ty {
+                                    self.check_expr_satisfies_type(
+                                        &acc, &args[1], init_ty, env, smt_facts, args[1].span(),
+                                        "`fold` initial value",
+                                    );
+                                }
+                                self.check_secrecy(ret, &acc, args[2].span(), "`fold` closure result");
+                                self.check_subtype(
+                                    ret, &acc, env, smt_facts, args[2].span(), "`fold` closure result",
+                                );
+                                acc_ty = Some(acc);
                             }
                             self.check_stream_callable_effects(
                                 "fold",
@@ -7465,7 +7559,7 @@ impl Checker {
                         }
                     }
                 }
-                return (init_ty, Mode::global_shared());
+                return (acc_ty, Mode::global_shared());
             }
             "sum" => {
                 if args.len() != 1 {
@@ -7509,6 +7603,14 @@ impl Checker {
 
         // 2. Declared `fn`, `comptime fn`, or `extern fn`
         if let Some(sig) = self.fn_sigs.get(callee).cloned() {
+            // The declared type is checked below, but a backend may run the local variable.
+            if env.keys().any(|name| binders::display(name) == callee) {
+                self.emit(
+                    "E-Scope-Ambiguous",
+                    format!("`{callee}` is both a local variable and a function here; rename one"),
+                    span,
+                );
+            }
             // A1: Passing a capability to a helper function can invoke our enclosing handler and mutate captured vars.
             if !self.handler_mutated_stack.is_empty()
                 && arg_infos.iter().any(|ai| ai.cap_effect.is_some())
@@ -7521,32 +7623,7 @@ impl Checker {
                 fn_meta.performed_effects.insert(eff.clone());
                 if eff == "IO" {
                     checked_io_context = true;
-                    if ctx_universe == Universe::Obs0 {
-                        self.emit(
-                            "E-Obs0-Isolation",
-                            format!("effectful `! IO` function `{callee}` cannot be called in `Obs_0` context"),
-                            span,
-                        );
-                    } else if ctx_universe == Universe::Prop0 {
-                        self.emit(
-                            "E-FireTriangle",
-                            format!("effectful `! IO` function `{callee}` cannot be called in `Prop_0` context"),
-                            span,
-                        );
-                    } else if !allowed_effects.contains("IO") {
-                        self.emit(
-                            "E-Effect-Undeclared",
-                            format!("calling `{callee}` requires effect `! IO` in enclosing function signature"),
-                            span,
-                        );
-                    }
-                    if !self.multishot_outer_ids_stack.is_empty() {
-                        self.emit(
-                            "E-CFL-MultishotSideEffect",
-                            format!("cannot call `! IO` function `{callee}` inside a `Multishot` handler body"),
-                            span,
-                        );
-                    }
+                    self.check_io_call(callee, allowed_effects, ctx_universe, span);
                 }
             }
             // R5-4: Transitive console/I/O wrappers (`print_*` helpers) are also blocked in Obs_0, Prop_0, and Multishot!
@@ -7573,7 +7650,13 @@ impl Checker {
                 }
             }
             let tp_set: BTreeSet<String> = sig.type_params.iter().cloned().collect();
-            let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+            let arg_types = arg_infos.iter().map(|a| a.ty.as_ref());
+            let mut subst =
+                self.infer_type_args(&tp_set, BTreeMap::new(), sig.params.iter().zip(arg_types));
+            // A parameter of type `T` borrows its argument, whatever mode that has.
+            for ty in subst.values_mut() {
+                ty.mode = Mode::global_shared();
+            }
             if args.len() != sig.params.len() {
                 self.emit(
                     "E-Arity-Mismatch",
@@ -7585,54 +7668,25 @@ impl Checker {
                     span,
                 );
             } else {
-                let call_args = call_site_args(&sig.param_names, args, smt_facts);
+                let values: Vec<Expr> = args.iter().map(|a| self.resolve_lengths(a, env)).collect();
+                let call_args = call_site_args(&sig.param_names, &values, smt_facts);
                 let mut call_facts = Cow::Borrowed(&*smt_facts);
                 for (i, (param_ty, arg_info)) in sig.params.iter().zip(arg_infos.iter()).enumerate()
                 {
-                    let param_ty = &instantiate_type(param_ty, &call_args, TypePosition::Expected);
+                    let param_ty = &subst_type(
+                        &instantiate_type(param_ty, &call_args, TypePosition::Expected),
+                        &subst,
+                    );
                     if let Some(ref act_ty) = arg_info.ty {
-                        if tp_set.is_empty() {
-                            self.check_expr_satisfies_type(
-                                param_ty,
-                                &args[i],
-                                act_ty,
-                                env,
-                                &call_facts,
-                                args[i].span(),
-                                &format!("call to `{callee}` arg {}", i + 1),
-                            );
-                        } else if !self.unify_type_params(
+                        self.check_expr_satisfies_type(
                             param_ty,
+                            &args[i],
                             act_ty,
-                            &tp_set,
-                            &mut subst,
-                        ) {
-                            let expected_shown = if subst.is_empty() {
-                                param_ty.clone()
-                            } else {
-                                subst_type(param_ty, &subst)
-                            };
-                            self.check_expr_satisfies_type(
-                                &expected_shown,
-                                &args[i],
-                                act_ty,
-                                env,
-                                &call_facts,
-                                args[i].span(),
-                                &format!("call to `{callee}` arg {}", i + 1),
-                            );
-                        } else if matches!(param_ty.kind, TypeKind::Refined { .. }) {
-                            let expected_shown = subst_type(param_ty, &subst);
-                            self.check_refinement_predicate(
-                                &expected_shown,
-                                &args[i],
-                                act_ty,
-                                env,
-                                &call_facts,
-                                args[i].span(),
-                                &format!("call to `{callee}` arg {}", i + 1),
-                            );
-                        }
+                            env,
+                            &call_facts,
+                            args[i].span(),
+                            &format!("call to `{callee}` arg {}", i + 1),
+                        );
                     }
                     record_opaque_arg(
                         &sig.param_names[i],
@@ -7669,7 +7723,8 @@ impl Checker {
             } else {
                 subst_type(&sig.ret_ty, &subst)
             };
-            let result_args = stable_args(&sig.param_names, args, env);
+            let values: Vec<Expr> = args.iter().map(|a| self.resolve_lengths(a, env)).collect();
+            let result_args = stable_args(&sig.param_names, &values, env);
             let instantiated_ret =
                 instantiate_type(&instantiated_ret, &result_args, TypePosition::Result);
             let ret_mode = instantiated_ret.mode;
@@ -7682,7 +7737,13 @@ impl Checker {
         {
             if let Some(variant) = edecl.variants.iter().find(|v| v.name == variant_name) {
                 let tp_set: BTreeSet<String> = edecl.type_params.iter().cloned().collect();
-                let mut subst: BTreeMap<String, TypeExpr> = BTreeMap::new();
+                let arg_types: Vec<_> = arg_infos.iter().map(ExprInfo::value_type).collect();
+                let subst = self.infer_type_args(
+                    &tp_set,
+                    BTreeMap::new(),
+                    variant.fields.iter().zip(arg_types.iter().map(Option::as_ref)),
+                );
+                self.record_parts(args, arg_types);
                 let mut joined_locality = Locality::Global;
                 let mut joined_linearity = Linearity::Many;
                 let mut any_cap: Option<String> = None;
@@ -7716,43 +7777,15 @@ impl Checker {
                         }
                         uniq_inputs.push((arg_info, Some(fty)));
                         if let Some(ref act_ty) = arg_info.ty {
-                            if tp_set.is_empty() {
-                                self.check_expr_satisfies_type(
-                                    fty,
-                                    &args[i],
-                                    act_ty,
-                                    env,
-                                    smt_facts,
-                                    args[i].span(),
-                                    &format!("enum constructor `{callee}` field {}", i + 1),
-                                );
-                            } else if !self.unify_type_params(fty, act_ty, &tp_set, &mut subst) {
-                                let expected_shown = if subst.is_empty() {
-                                    fty.clone()
-                                } else {
-                                    subst_type(fty, &subst)
-                                };
-                                self.check_expr_satisfies_type(
-                                    &expected_shown,
-                                    &args[i],
-                                    act_ty,
-                                    env,
-                                    smt_facts,
-                                    args[i].span(),
-                                    &format!("enum constructor `{callee}` field {}", i + 1),
-                                );
-                            } else if matches!(fty.kind, TypeKind::Refined { .. }) {
-                                let expected_shown = subst_type(fty, &subst);
-                                self.check_refinement_predicate(
-                                    &expected_shown,
-                                    &args[i],
-                                    act_ty,
-                                    env,
-                                    smt_facts,
-                                    args[i].span(),
-                                    &format!("enum constructor `{callee}` field {}", i + 1),
-                                );
-                            }
+                            self.check_expr_satisfies_type(
+                                &subst_type(fty, &subst),
+                                &args[i],
+                                act_ty,
+                                env,
+                                smt_facts,
+                                args[i].span(),
+                                &format!("enum constructor `{callee}` field {}", i + 1),
+                            );
                         }
                         if ctx_universe == Universe::Exec {
                             let consume_mode = if arg_info.mode.uniqueness == Uniqueness::Unique {
@@ -7775,17 +7808,7 @@ impl Checker {
                     joined_locality = Locality::Local;
                     *out_contains_cap = any_cap;
                 }
-                let resolved_args: Vec<TypeExpr> = if !edecl.type_params.is_empty()
-                    && edecl.type_params.iter().all(|tp| subst.contains_key(tp))
-                {
-                    edecl
-                        .type_params
-                        .iter()
-                        .filter_map(|tp| subst.get(tp).cloned())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let resolved_args = type_args(&edecl.type_params, &subst);
                 return (
                     Some(TypeExpr::named_with_args(enum_name, resolved_args)),
                     Mode::new(result_uniqueness, joined_linearity, joined_locality),
@@ -7843,7 +7866,11 @@ impl Checker {
             }
             if let Some(ref bty) = binding.ty {
                 match &unwrap_refined(bty).kind {
-                    TypeKind::Fn { params, ret, .. } => {
+                    TypeKind::Fn { params, ret, effects, .. } => {
+                        fn_meta.performed_effects.extend(effects.iter().cloned());
+                        if effects.iter().any(|e| e == "IO") {
+                            self.check_io_call(callee, allowed_effects, ctx_universe, span);
+                        }
                         if args.len() != params.len() {
                             self.emit(
                                 "E-Arity-Mismatch",
@@ -7950,6 +7977,34 @@ impl Checker {
         }
     }
 
+    /// Checking an expression always records its parts again, so a lookup after the check cannot
+    /// find those of an earlier expression at the same address.
+    fn record_parts<T>(&mut self, parts: &[T], types: Vec<Option<TypeExpr>>) {
+        self.part_types.insert(parts_key(parts), types);
+    }
+
+    fn recorded_parts<T>(&self, parts: &[T]) -> Option<Vec<Option<TypeExpr>>> {
+        self.part_types.get(&parts_key(parts)).cloned()
+    }
+
+    /// Type arguments under which every argument can have its declared type. An argument that
+    /// does not fit any is reported when it is checked.
+    fn infer_type_args<'t>(
+        &self,
+        type_params: &BTreeSet<String>,
+        mut subst: BTreeMap<String, TypeExpr>,
+        args: impl IntoIterator<Item = (&'t TypeExpr, Option<&'t TypeExpr>)>,
+    ) -> BTreeMap<String, TypeExpr> {
+        if !type_params.is_empty() {
+            for (declared, actual) in args {
+                if let Some(actual) = actual {
+                    self.unify_type_params(declared, actual, type_params, &mut subst);
+                }
+            }
+        }
+        subst
+    }
+
     fn unify_type_params(
         &self,
         pattern: &TypeExpr,
@@ -7965,11 +8020,13 @@ impl Checker {
             && type_args.is_empty()
             && type_params.contains(name)
         {
-            if let Some(prev) = subst.get(name).cloned() {
-                return self.types_compatible(&prev, a);
-            }
-            subst.insert(name.clone(), a.clone());
-            return true;
+            let joined = match subst.get(name) {
+                Some(prev) => subtype::join(prev, a, &self.variances),
+                None => Some(a.clone()),
+            };
+            let unified = joined.is_some();
+            subst.extend(joined.map(|ty| (name.clone(), ty)));
+            return unified;
         }
         match (&p.kind, &a.kind) {
             (TypeKind::Tuple(t1), TypeKind::Tuple(t2)) => {
@@ -8145,6 +8202,15 @@ impl Checker {
         recorded_bindings: &mut Vec<(String, Grade, Mode)>,
         fn_meta: &mut FnZoomMeta,
     ) {
+        let hidden = scrut_ty.is_some_and(|t| subtype::hides(t) || self.is_type_param(t));
+        if hidden && !is_secret && !matches!(pat, Pattern::Var(..) | Pattern::Wildcard(_)) {
+            self.emit(
+                "E-CT-SecretBranch",
+                "cannot match a pattern against a `secret` value (timing side-channel leak; use branchless masks or `declassify_ct`)",
+                pat.span(),
+            );
+        }
+        let is_secret = is_secret || scrut_ty.is_some_and(subtype::hides);
         match pat {
             Pattern::Var(name, _) if name != "_" => {
                 let mut mode = scrut_mode;
@@ -8177,9 +8243,9 @@ impl Checker {
                     uniqueness_state: UniquenessState::initial(mode),
                     alias_root: scrut_alias,
                 };
-                fn_meta.bindings.insert(name.clone(), binding.clone());
+                fn_meta.bindings.insert(binders::display(name), binding.clone());
                 env.insert(name.clone(), binding);
-                recorded_bindings.push((name.clone(), Grade::Omega, mode));
+                recorded_bindings.push((binders::display(name), Grade::Omega, mode));
             }
             Pattern::Tuple(pats, _) => {
                 let elem_tys: Option<&[TypeExpr]> = scrut_ty.and_then(|t| match &unwrap_refined(t).kind {
@@ -8393,6 +8459,7 @@ impl Checker {
             match solver.solve_vc(&vc) {
                 SmtVerdict::Verified(_cert) => {}
                 SmtVerdict::Sat(model) => {
+                    let model = binders::display_model(&model);
                     self.emit(
                         "E-SMT-Refuted",
                         format!(
@@ -8441,36 +8508,32 @@ impl Checker {
         span: Span,
         context: &str,
     ) -> bool {
-        // Check tuple literals component-by-component so `(buf, next_head, len - 1)` verifies
-        // each element's `Nat` non-negativity and refinements individually.
-        if let (
-            TypeKind::Tuple(exp_elems),
-            Expr::Tuple(expr_elems, _),
-            TypeKind::Tuple(act_elems),
-        ) = (
-            &unwrap_refined(expected).kind,
-            expr,
-            &unwrap_refined(actual).kind,
-        ) && exp_elems.len() == expr_elems.len()
-            && exp_elems.len() == act_elems.len()
-        {
+        if !self.check_secrecy(actual, expected, span, context) {
+            return false;
+        }
+        // Literals are checked part by part, each against its own value (T-Sub).
+        if let Some(parts) = self.literal_parts(expected, expr, actual) {
+            let whole = expected;
             let mut all_ok = true;
-            for ((et, ee), at) in exp_elems
-                .iter()
-                .zip(expr_elems.iter())
-                .zip(act_elems.iter())
-            {
-                if !self.check_expr_satisfies_type(
-                    et,
-                    ee,
-                    at,
-                    env,
-                    smt_facts,
-                    ee.span(),
-                    context,
-                ) {
+            for (expected, part, actual) in &parts {
+                let expected = &subtype::with_secrecy(expected, subtype::hides(whole));
+                let crosses = |t: &TypeExpr| self.type_crosses_uniqueness_ty(Some(t));
+                let decls = Decls { variances: &self.variances, crosses: &crosses };
+                if let Err(reason) = subtype::check_mode(actual, expected, &decls) {
+                    let part = format!("{context} expects `{}` for `{part}`: {reason}", format_type_expr(expected));
+                    self.emit("E-Type-Mismatch", part, span);
                     all_ok = false;
                 }
+                all_ok &= self.check_expr_satisfies_type(
+                    expected, part, actual, env, smt_facts, part.span(), context,
+                );
+            }
+            if let Some(len) = array_len_expr(expected) {
+                // Only the length is left to compare.
+                let elem = array_elem_type(expected);
+                let sup = array_type_with_len(elem.clone(), Some(len.clone()));
+                let sub = array_type_with_len(elem, array_len_expr(actual).cloned());
+                all_ok &= self.check_subtype(&sub, &sup, env, smt_facts, span, context);
             }
             if all_ok && matches!(expected.kind, TypeKind::Refined { .. }) {
                 return self.check_refinement_predicate(
@@ -8479,42 +8542,17 @@ impl Checker {
             }
             return all_ok;
         }
+        if self.arms_satisfy(expected, expr, env, smt_facts) {
+            return true;
+        }
 
+        let expr = &self.resolve_lengths(expr, env);
+        let actual = &self.self_type(expr, actual, expected, env);
         let base_expected = unwrap_refined(expected);
-        let base_actual = unwrap_refined(actual);
-        let base_ok = if self.types_compatible(expected, actual) {
-            true
-        } else if matches!(
-            base_expected.kind,
-            TypeKind::Nat | TypeKind::U8 | TypeKind::U32 | TypeKind::U64 | TypeKind::Usize
-        ) && matches!(base_actual.kind, TypeKind::Int | TypeKind::I64)
-        {
-            match self.prove_expr_non_negative(expr, env, smt_facts) {
-                Ok(()) => true,
-                Err(reason) => {
-                    self.emit(
-                        "E-Type-Mismatch",
-                        format!(
-                            "{context} expects `{}`, found signed `{}` expression `{expr}` whose non-negativity (`>= 0`) could not be proved ({reason})",
-                            format_type_expr(expected),
-                            format_type_expr(actual),
-                        ),
-                        span,
-                    );
-                    false
-                }
-            }
+        let base_ok = if let (Some(_), Some((lo, hi))) = (int_range(actual), int_range(expected)) {
+            self.check_int_range(lo, hi, expected, expr, actual, env, smt_facts, span, context)
         } else {
-            self.emit(
-                "E-Type-Mismatch",
-                format!(
-                    "{context} expects `{}`, found `{}`",
-                    format_type_expr(expected),
-                    format_type_expr(actual)
-                ),
-                span,
-            );
-            false
+            self.check_subtype(actual, base_expected, env, smt_facts, span, context)
         };
 
         if !base_ok {
@@ -8528,6 +8566,481 @@ impl Checker {
         }
 
         true
+    }
+
+    /// S-Secret for a whole value: nothing but `declassify_ct` makes a secret public.
+    fn check_secrecy(&mut self, actual: &TypeExpr, expected: &TypeExpr, span: Span, context: &str) -> bool {
+        let ok = subtype::hides(expected) || !subtype::hides(actual);
+        if !ok {
+            self.emit(
+                "E-CT-SecretFlow",
+                format!("{context} is public, but its value is `secret`"),
+                span,
+            );
+        }
+        ok
+    }
+
+    /// A loop body is checked once, so an early read would miss a secret that the body stores later.
+    fn check_loop_secrecy(
+        &mut self,
+        public_before: &BTreeSet<u64>,
+        env: &BTreeMap<String, Binding>,
+        span: Span,
+    ) {
+        for b in env.values().filter(|b| b.is_secret && public_before.contains(&b.id)) {
+            self.emit(
+                "E-CT-SecretFlow",
+                format!(
+                    "`{}` becomes `secret` inside a loop; declare it `secret`",
+                    binders::display(&b.name)
+                ),
+                span,
+            );
+        }
+    }
+
+    fn emit_early_exit_comparison(&mut self, operation: &str, span: Span) {
+        self.emit(
+            "E-CT-VarTimeOp",
+            format!(
+                "{operation} may stop at the first difference, so its running time shows part of a `secret`; use `ct_eq`"
+            ),
+            span,
+        );
+    }
+
+    /// Builtins whose effect or running time shows an argument: output, lengths and loop counts.
+    fn check_public_builtin_args(&mut self, callee: &str, args: &[Expr], infos: &[ExprInfo]) {
+        if callee == "str_eq"
+            && let Some((arg, _)) = args.iter().zip(infos).find(|(_, i)| self.holds_secret(i))
+        {
+            self.emit_early_exit_comparison("`str_eq`", arg.span());
+        }
+        let public: &[usize] = match callee {
+            "print_int" | "print_str" | "print_float" | "read_file" | "Array::fill" => &[0],
+            "write_file" | "range" => &[0, 1],
+            "str_slice" => &[1, 2],
+            "filter" | "take" => &[1],
+            _ => return,
+        };
+        for &i in public {
+            let (Some(arg), Some(info)) = (args.get(i), infos.get(i)) else { continue };
+            // `filter` branches on what its predicate returns.
+            let result = info.ty.as_ref().and_then(|t| match &unwrap_refined(t).kind {
+                TypeKind::Fn { ret, .. } => Some(subtype::hides(ret)),
+                _ => None,
+            });
+            if result.unwrap_or_else(|| self.holds_secret(info)) {
+                self.emit(
+                    "E-CT-SecretFlow",
+                    format!("builtin `{callee}` arg {} is public, but its value is `secret`", i + 1),
+                    arg.span(),
+                );
+            }
+        }
+    }
+
+    /// Whether any part of a value is secret, or could be: a type parameter may stand for a
+    /// `secret` type, so a generic function cannot learn anything from a value of that type.
+    fn holds_secret(&self, info: &ExprInfo) -> bool {
+        info.is_secret
+            || info.ty.as_ref().is_some_and(|t| self.type_holds_secret(t, &mut BTreeSet::new()))
+    }
+
+    fn type_holds_secret(&self, ty: &TypeExpr, seen: &mut BTreeSet<String>) -> bool {
+        if ty.is_secret || self.is_type_param(ty) {
+            return true;
+        }
+        let mut any = |tys: &[TypeExpr]| tys.iter().any(|t| self.type_holds_secret(t, seen));
+        match &ty.kind {
+            TypeKind::Refined { base, .. } => any(std::slice::from_ref(base)),
+            TypeKind::Tuple(elems) => any(elems),
+            TypeKind::Lazy(inner) => any(std::slice::from_ref(inner)),
+            TypeKind::Fn { ret, .. } => any(std::slice::from_ref(ret)),
+            TypeKind::Named { name, type_args, .. } => {
+                if any(type_args) {
+                    return true;
+                }
+                if !seen.insert(name.clone()) {
+                    return false;
+                }
+                let (params, fields): (&[String], Vec<&TypeExpr>) =
+                    if let Some(decl) = self.structs.get(name) {
+                        (&decl.type_params, decl.fields.iter().map(|f| &f.ty).collect())
+                    } else if let Some(decl) = self.enums.get(name) {
+                        (&decl.type_params, decl.variants.iter().flat_map(|v| &v.fields).collect())
+                    } else {
+                        return false;
+                    };
+                // The declaration's own parameters were covered by `type_args`.
+                let open: BTreeMap<String, TypeExpr> =
+                    params.iter().map(|p| (p.clone(), TypeExpr::int())).collect();
+                fields.iter().any(|f| self.type_holds_secret(&subst_type(f, &open), seen))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_type_param(&self, ty: &TypeExpr) -> bool {
+        matches!(&unwrap_refined(ty).kind, TypeKind::Named { name, .. } if self.fn_type_params.contains(name))
+    }
+
+    /// Pairs each part of a literal with the type it must have and the type it was given. `None`
+    /// if `expr` is not a literal of the expected shape.
+    fn literal_parts<'e>(
+        &self,
+        expected: &TypeExpr,
+        expr: &'e Expr,
+        actual: &TypeExpr,
+    ) -> Option<Vec<(TypeExpr, &'e Expr, TypeExpr)>> {
+        let zip = |expected: Vec<TypeExpr>, exprs: Vec<&'e Expr>, actual: Vec<Option<TypeExpr>>| {
+            if expected.len() != exprs.len() || actual.len() != exprs.len() {
+                return None;
+            }
+            // A part with no known type was reported when it was checked.
+            let parts = expected.into_iter().zip(exprs).zip(actual);
+            Some(parts.filter_map(|((e, x), a)| Some((e, x, a?))).collect())
+        };
+        let expected = unwrap_refined(expected);
+        match (&expected.kind, expr) {
+            (TypeKind::Tuple(elems), Expr::Tuple(exprs, _)) => {
+                let TypeKind::Tuple(actual) = &unwrap_refined(actual).kind else {
+                    return None;
+                };
+                let actual = actual.iter().cloned().map(Some).collect();
+                zip(elems.clone(), exprs.iter().collect(), actual)
+            }
+            (TypeKind::Named { type_args, .. }, Expr::ArrayLit(exprs, _)) => {
+                array_len_or_elem(expected)?;
+                let elem = type_args.first()?;
+                let expected = vec![elem.clone(); exprs.len()];
+                zip(expected, exprs.iter().collect(), self.recorded_parts(exprs)?)
+            }
+            (TypeKind::Named { type_args, .. }, Expr::Call { callee, args, .. })
+                if callee == "Array::fill" && args.len() == 2 =>
+            {
+                array_len_or_elem(expected)?;
+                let actual = vec![array_elem_type(actual)];
+                zip(vec![type_args.first()?.clone()], vec![&args[1]], actual)
+            }
+            (TypeKind::Named { name, type_args, .. }, Expr::Call { callee, args, .. }) => {
+                let variant = callee.strip_prefix(name.as_str())?.strip_prefix("::")?;
+                let decl = self.enums.get(name)?;
+                let variant = decl.variants.iter().find(|v| v.name == variant)?;
+                let fields = instantiate_fields(&decl.type_params, type_args, &variant.fields)?;
+                zip(fields, args.iter().collect(), self.recorded_parts(args)?)
+            }
+            (
+                TypeKind::Named { name, type_args, .. },
+                Expr::StructLit { name: lit, fields, base: None, .. },
+            ) if name == lit => {
+                let decl = self.structs.get(name)?;
+                let declared = fields
+                    .iter()
+                    .map(|(f, _)| decl.fields.iter().find(|d| d.name == *f).map(|d| d.ty.clone()))
+                    .collect::<Option<Vec<_>>>()?;
+                let declared = instantiate_fields(&decl.type_params, type_args, &declared)?;
+                let exprs = fields.iter().map(|(_, e)| e).collect();
+                zip(declared, exprs, self.recorded_parts(fields)?)
+            }
+            _ => None,
+        }
+    }
+
+    /// T-Join against an expected type: every arm of a `match` has it.
+    fn arms_satisfy(
+        &mut self,
+        expected: &TypeExpr,
+        expr: &Expr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) -> bool {
+        let Expr::Match { arms, .. } = expr else {
+            return false;
+        };
+        let Some(arms) = self.recorded_parts(arms) else {
+            return false;
+        };
+        arms.iter().all(|arm| {
+            arm.as_ref().is_some_and(|arm| {
+                self.subtype_errors(arm, expected, &|n| env.contains_key(n), smt_facts).is_empty()
+            })
+        })
+    }
+
+    /// `self(V, A)` for what the solver can say about `V` beyond its type: the length of an array
+    /// variable, and the instance of a generic function that `expected` asks for.
+    fn self_type(
+        &self,
+        expr: &Expr,
+        actual: &TypeExpr,
+        expected: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+    ) -> TypeExpr {
+        let base = unwrap_refined(actual);
+        match (&base.kind, expr) {
+            (TypeKind::Named { .. }, _) if array_len_or_elem(base).is_some() => {
+                let array = match expr {
+                    Expr::MethodCall { receiver, method, .. } if method == "borrow" => receiver,
+                    _ => expr,
+                };
+                match array {
+                    Expr::Var(name, span) if env.contains_key(name) => {
+                        array_type_with_len(array_elem_type(base), self.length_of(name, *span, env))
+                    }
+                    _ => actual.clone(),
+                }
+            }
+            (TypeKind::Fn { params, .. }, Expr::Var(name, _)) if !env.contains_key(name) => {
+                let (Some(sig), TypeKind::Fn { params: wanted, .. }) =
+                    (self.fn_sigs.get(name), &unwrap_refined(expected).kind)
+                else {
+                    return actual.clone();
+                };
+                let type_params: BTreeSet<String> = sig.type_params.iter().cloned().collect();
+                let mut subst = BTreeMap::new();
+                for (param, wanted) in params.iter().zip(wanted) {
+                    self.unify_type_params(param, wanted, &type_params, &mut subst);
+                }
+                subst_type(actual, &subst)
+            }
+            _ => actual.clone(),
+        }
+    }
+
+    /// The length of array variable `name`: what its type says, or a symbol that stands for it.
+    /// A mutable variable can be given an array of another length, so it has no symbol.
+    fn length_of(&self, name: &str, span: Span, env: &BTreeMap<String, Binding>) -> Option<Expr> {
+        let binding = env.get(name)?;
+        let ty = binding.ty.as_ref()?;
+        array_len_or_elem(ty)?;
+        let known = array_len_expr(ty).filter(|len| in_scope(len, &|n| env.contains_key(n)));
+        known.cloned().or_else(|| {
+            (!binding.mutable).then(|| Expr::Var(format!("{name}{LENGTH_SYMBOL}"), span))
+        })
+    }
+
+    /// Replaces `a.len()` by the length of `a`, which the solver can reason about.
+    fn resolve_lengths(&self, expr: &Expr, env: &BTreeMap<String, Binding>) -> Expr {
+        match expr {
+            Expr::MethodCall { receiver, method, span, .. } if method == "len" => {
+                match receiver.as_ref() {
+                    Expr::Var(name, _) => self.length_of(name, *span, env),
+                    _ => None,
+                }
+                .unwrap_or_else(|| expr.clone())
+            }
+            Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+                op: *op,
+                lhs: Box::new(self.resolve_lengths(lhs, env)),
+                rhs: Box::new(self.resolve_lengths(rhs, env)),
+                span: *span,
+            },
+            _ => expr.clone(),
+        }
+    }
+
+    /// S-Num at a value: `lo` and `hi` bound the expected type.
+    #[allow(clippy::too_many_arguments)]
+    fn check_int_range(
+        &mut self,
+        lo: Option<i128>,
+        hi: Option<i128>,
+        expected: &TypeExpr,
+        expr: &Expr,
+        actual: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+        context: &str,
+    ) -> bool {
+        let (actual_lo, actual_hi) = int_range(actual).unwrap_or_default();
+        let value = lower_linear_expr(expr).filter(|l| l.coeffs.is_empty()).map(|l| l.constant);
+        let mut facts = None;
+        let mut by_type = |this: &mut Self, goal: &dyn Fn(LinearExpr) -> ArithAtom| {
+            let (sym, facts) = facts.get_or_insert_with(|| {
+                let sym = binders::marked("__qme_ref_v", 0);
+                let facts = this.value_facts(&sym, expr, actual, env, smt_facts);
+                (sym, facts)
+            });
+            this.proves(facts.clone(), vec![goal(LinearExpr::var(&*sym))])
+        };
+        if lo.is_some()
+            && actual_lo.is_none()
+            && let Err(reason) = self.prove_expr_non_negative(expr, env, smt_facts)
+            && !by_type(self, &|v| ArithAtom::ge(v, LinearExpr::constant(0)))
+        {
+            self.emit(
+                "E-Type-Mismatch",
+                format!(
+                    "{context} expects `{}`, found signed `{}` expression `{expr}` whose non-negativity (`>= 0`) could not be proved ({reason})",
+                    format_type_expr(expected),
+                    format_type_expr(actual),
+                ),
+                span,
+            );
+            return false;
+        }
+        if let Some(hi) = hi
+            && actual_hi.is_none_or(|a| a > hi)
+            && value.is_none_or(|v| v >= hi)
+            && !by_type(self, &|v| below(v, hi))
+        {
+            self.emit(
+                "E-Type-Mismatch",
+                format!(
+                    "{context} expects `{}`, found `{}` expression `{expr}` that could not be proved to fit (`< {hi}`)",
+                    format_type_expr(expected),
+                    format_type_expr(actual),
+                ),
+                span,
+            );
+            return false;
+        }
+        true
+    }
+
+    fn proves(&mut self, assumptions: Vec<ArithAtom>, goals: Vec<ArithAtom>) -> bool {
+        let vc = RefinementVc::new("subtype", assumptions, goals);
+        let proved = matches!(OxizSolver::new().solve_vc(&vc), SmtVerdict::Verified(_));
+        self.smt_discharged += usize::from(proved);
+        proved
+    }
+
+    /// Reports every way `sub` fails to be a subtype of `sup` (spec §5.4).
+    fn check_subtype(
+        &mut self,
+        sub: &TypeExpr,
+        sup: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+        context: &str,
+    ) -> bool {
+        let errors = self.subtype_errors(sub, sup, &|n| env.contains_key(n), smt_facts);
+        for (code, reason) in &errors {
+            let why = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+            self.emit(
+                code,
+                format!(
+                    "{context} expects `{}`, found `{}`{why}",
+                    format_type_expr(sup),
+                    format_type_expr(sub),
+                ),
+                span,
+            );
+        }
+        errors.is_empty()
+    }
+
+    /// Decides `Γ; Φ ⊢ sub <: sup`. Anything the solver does not prove is an error.
+    fn subtype_errors(
+        &mut self,
+        sub: &TypeExpr,
+        sup: &TypeExpr,
+        bound: &dyn Fn(&str) -> bool,
+        smt_facts: &SmtFactEnv,
+    ) -> Vec<(&'static str, String)> {
+        let crosses = |t: &TypeExpr| self.type_crosses_uniqueness_ty(Some(t));
+        let decls = Decls { variances: &self.variances, crosses: &crosses };
+        let describe = |path: &str, reason: String| match (path, reason.as_str()) {
+            ("", _) => reason,
+            (_, "") => format!("{path} differs"),
+            _ => format!("{path}: {reason}"),
+        };
+        let obligations = match subtype::subtype(sub, sup, &decls) {
+            Ok(obligations) => obligations,
+            Err(m) => return vec![("E-Type-Mismatch", describe(&m.path, m.reason))],
+        };
+        obligations
+            .into_iter()
+            .filter_map(|Obligation { path, goal }| {
+                let (code, reason) = match goal {
+                    Goal::Contains { sub, sup } => self.contains(&sub, &sup, smt_facts),
+                    Goal::Length { sub, sup } => self.same_length(sub, &sup, bound, smt_facts),
+                }
+                .err()?;
+                Some((code, describe(&path, reason)))
+            })
+            .collect()
+    }
+
+    /// Every value of integer type `sub` is a value of `sup` (S-Refine, S-Num).
+    fn contains(
+        &mut self,
+        sub: &TypeExpr,
+        sup: &TypeExpr,
+        smt_facts: &SmtFactEnv,
+    ) -> Result<(), (&'static str, String)> {
+        let sym = binders::marked("__qme_ref_v", 0);
+        let mut assumptions = smt_facts.build_assumptions();
+        type_facts(&sym, sub, &mut assumptions);
+        let (sub_lo, sub_hi) = int_range(sub).unwrap_or_default();
+        let (lo, hi) = int_range(sup).unwrap_or_default();
+        let v = || LinearExpr::var(&sym);
+        let fits = lo.is_none_or(|lo| {
+            sub_lo.is_some_and(|s| s >= lo)
+                || self.proves(assumptions.clone(), vec![ArithAtom::ge(v(), LinearExpr::constant(lo))])
+        }) && hi.is_none_or(|hi| {
+            sub_hi.is_some_and(|s| s <= hi)
+                || self.proves(assumptions.clone(), vec![below(v(), hi)])
+        });
+        if !fits {
+            let (sub, sup) = (format_type_expr(sub), format_type_expr(sup));
+            return Err(("E-Type-Mismatch", format!("`{sub}` may not fit in `{sup}`")));
+        }
+        let mut cur = sup;
+        while let TypeKind::Refined { var, base, pred } = &cur.kind {
+            let proved = !expr_mentions_float(pred, smt_facts)
+                && lower_assert_vcs(&subst_expr_var(pred, var, &sym)).is_some_and(|vcs| {
+                    !vcs.is_empty()
+                        && vcs.into_iter().all(|(extra, goals)| {
+                            let facts = assumptions.iter().cloned().chain(extra).collect();
+                            self.proves(facts, goals)
+                        })
+                });
+            if !proved {
+                return Err((
+                    "E-SMT-RefinementFailed",
+                    format!("`{pred}` does not follow from `{}`", describe_int_type(sub)),
+                ));
+            }
+            cur = base;
+        }
+        Ok(())
+    }
+
+    /// S-Array. A length that names nothing in scope means "some length" (ADR-042).
+    fn same_length(
+        &mut self,
+        sub: Option<Expr>,
+        sup: &Expr,
+        bound: &dyn Fn(&str) -> bool,
+        smt_facts: &SmtFactEnv,
+    ) -> Result<(), (&'static str, String)> {
+        if !in_scope(sup, bound) {
+            return Ok(());
+        }
+        let shown = |e: &Expr| e.to_string().replace(LENGTH_SYMBOL, ".len()").replace('@', "");
+        let Some(sub) = sub.filter(|len| in_scope(len, bound)) else {
+            return Err((
+                "E-SMT-RefinementFailed",
+                format!("the array's length is not known to be `{}`", shown(sup)),
+            ));
+        };
+        let sides = [&sub, sup].map(|e| lower_linear_expr(e).filter(|l| !smt_facts.mentions_float(l)));
+        let code = match &sides {
+            [Some(a), Some(b)] if a.coeffs.is_empty() && b.coeffs.is_empty() => "E-Type-Mismatch",
+            _ => "E-SMT-RefinementFailed",
+        };
+        if let [Some(a), Some(b)] = sides {
+            let goals = vec![ArithAtom::le(a.clone(), b.clone()), ArithAtom::ge(a, b)];
+            if self.proves(smt_facts.build_assumptions(), goals) {
+                return Ok(());
+            }
+        }
+        Err((code, format!("array length `{}` is not proved equal to `{}`", shown(&sub), shown(sup))))
     }
 
     fn prove_expr_non_negative(
@@ -8604,7 +9117,9 @@ impl Checker {
                     self.smt_discharged += 1;
                     Ok(())
                 }
-                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Sat(model) => {
+                    Err(format!("counterexample {{{}}}", binders::display_model(&model)))
+                }
                 SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
                 SmtVerdict::Unknown(tel) => Err(format!(
                     "SMT Unknown: {}",
@@ -8673,7 +9188,9 @@ impl Checker {
             );
             return match OxizSolver::new().solve_vc(&vc) {
                 SmtVerdict::Verified(_cert) => Ok(()),
-                SmtVerdict::Sat(model) => Err(format!("counterexample {{{model}}}")),
+                SmtVerdict::Sat(model) => {
+                    Err(format!("counterexample {{{}}}", binders::display_model(&model)))
+                }
                 SmtVerdict::Counterexample(msg) => Err(format!("counterexample {msg}")),
                 SmtVerdict::Unknown(tel) => Err(format!(
                     "SMT Unknown: {}",
@@ -8693,6 +9210,73 @@ impl Checker {
     ) -> bool {
         // Soundness: `0 <= x % m < m` requires `m > 0` to be statically proven (rejects `% 0` ex falso!).
         self.prove_expr_positive(rhs, env, smt_facts).is_ok()
+    }
+
+    /// What is known about the value of `expr` of type `actual`, stated about `sym`.
+    fn value_facts(
+        &mut self,
+        sym: &str,
+        expr: &Expr,
+        actual: &TypeExpr,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) -> Vec<ArithAtom> {
+        let mut assumptions = smt_facts.build_assumptions();
+        type_facts(sym, actual, &mut assumptions);
+
+        // Bind `sym` to `expr`'s arithmetic semantics.
+        if let Some(lin) = lower_linear_expr(expr)
+            && !smt_facts.mentions_float(&lin)
+        {
+            assumptions.push(ArithAtom::eq(LinearExpr::var(sym), lin));
+        } else if let Expr::Binary {
+            op: BinOp::Rem,
+            lhs,
+            rhs,
+            ..
+        } = expr
+            && let Some(rhs_lin) = lower_linear_expr(rhs)
+            && !smt_facts.mentions_float(&rhs_lin)
+            && self.is_valid_nonneg_modulus(rhs, env, smt_facts)
+        {
+            if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok() {
+                assumptions.push(ArithAtom::ge(
+                    LinearExpr::var(sym),
+                    LinearExpr::constant(0),
+                ));
+            }
+            assumptions.push(ArithAtom::lt(LinearExpr::var(sym), rhs_lin));
+        } else if let Expr::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+            ..
+        } = expr
+            && let Some(lhs_lin) = lower_linear_expr(lhs)
+            && !smt_facts.mentions_float(&lhs_lin)
+            && let Expr::Int(c, _) = rhs.as_ref()
+            && *c > 0
+            && self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
+            && let Ok(scaled_lo) = LinearExpr::var(sym).checked_scale(*c)
+            && let Ok(q_plus_1) =
+                LinearExpr::var(sym).checked_add(&LinearExpr::constant(1))
+            && let Ok(scaled_hi) = q_plus_1.checked_scale(*c)
+        {
+            assumptions.push(ArithAtom::ge(
+                LinearExpr::var(sym),
+                LinearExpr::constant(0),
+            ));
+            assumptions.push(ArithAtom::le(scaled_lo, lhs_lin.clone()));
+            assumptions.push(ArithAtom::lt(lhs_lin, scaled_hi));
+        } else if let Expr::Binary { op: BinOp::BitAnd, lhs, rhs, .. } = expr
+            && let (Expr::Int(mask, _), _) | (_, Expr::Int(mask, _)) = (lhs.as_ref(), rhs.as_ref())
+            && *mask >= 0
+        {
+            // `x & mask` keeps only bits of `mask`.
+            assumptions.push(ArithAtom::ge(LinearExpr::var(sym), LinearExpr::constant(0)));
+            assumptions.push(ArithAtom::le(LinearExpr::var(sym), LinearExpr::constant(*mask)));
+        }
+        assumptions
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8725,75 +9309,12 @@ impl Checker {
                 continue;
             }
 
-            let fresh_sym = format!("__qme_ref_{var}");
-            let mut assumptions = smt_facts.build_assumptions();
-
-            if is_non_negative_int_ty(base) || is_non_negative_int_ty(actual) {
-                assumptions.push(ArithAtom::ge(
-                    LinearExpr::var(&fresh_sym),
-                    LinearExpr::constant(0),
-                ));
-            }
-
-            // Propagate any refinement predicates already known on `actual`.
-            let mut act_cur = actual;
-            while let TypeKind::Refined {
-                var: av,
-                base: ab,
-                pred: ap,
-            } = &act_cur.kind
-            {
-                if !is_float_ty(ab) {
-                    let renamed = subst_expr_var(ap, av, &fresh_sym);
-                    extract_linear_conjuncts(&renamed, &mut assumptions);
-                }
-                act_cur = ab;
-            }
-
-            // Bind `fresh_sym` to `expr`'s arithmetic semantics.
-            if let Some(lin) = lower_linear_expr(expr)
-                && !smt_facts.mentions_float(&lin)
-            {
-                assumptions.push(ArithAtom::eq(LinearExpr::var(&fresh_sym), lin));
-            } else if let Expr::Binary {
-                op: BinOp::Rem,
-                lhs,
-                rhs,
-                ..
-            } = expr
-                && let Some(rhs_lin) = lower_linear_expr(rhs)
-                && !smt_facts.mentions_float(&rhs_lin)
-                && self.is_valid_nonneg_modulus(rhs, env, smt_facts)
-            {
-                if self.prove_expr_non_negative(lhs, env, smt_facts).is_ok() {
-                    assumptions.push(ArithAtom::ge(
-                        LinearExpr::var(&fresh_sym),
-                        LinearExpr::constant(0),
-                    ));
-                }
-                assumptions.push(ArithAtom::lt(LinearExpr::var(&fresh_sym), rhs_lin));
-            } else if let Expr::Binary {
-                op: BinOp::Div,
-                lhs,
-                rhs,
-                ..
-            } = expr
-                && let Some(lhs_lin) = lower_linear_expr(lhs)
-                && !smt_facts.mentions_float(&lhs_lin)
-                && let Expr::Int(c, _) = rhs.as_ref()
-                && *c > 0
-                && self.prove_expr_non_negative(lhs, env, smt_facts).is_ok()
-                && let Ok(scaled_lo) = LinearExpr::var(&fresh_sym).checked_scale(*c)
-                && let Ok(q_plus_1) =
-                    LinearExpr::var(&fresh_sym).checked_add(&LinearExpr::constant(1))
-                && let Ok(scaled_hi) = q_plus_1.checked_scale(*c)
-            {
-                assumptions.push(ArithAtom::ge(
-                    LinearExpr::var(&fresh_sym),
-                    LinearExpr::constant(0),
-                ));
-                assumptions.push(ArithAtom::le(scaled_lo, lhs_lin.clone()));
-                assumptions.push(ArithAtom::lt(lhs_lin, scaled_hi));
+            // Displays as `__qme_ref_v`; the mark keeps a variable of that name from matching it.
+            let fresh_sym = binders::marked(&format!("__qme_ref_{var}"), 0);
+            let mut assumptions = self.value_facts(&fresh_sym, expr, actual, env, smt_facts);
+            if is_non_negative_int_ty(base) {
+                let zero = LinearExpr::constant(0);
+                assumptions.push(ArithAtom::ge(LinearExpr::var(&fresh_sym), zero));
             }
 
             let subst_pred = subst_expr_var(pred, var, &fresh_sym);
@@ -8823,6 +9344,7 @@ impl Checker {
                 match solver.solve_vc(&vc) {
                     SmtVerdict::Verified(_cert) => {}
                     SmtVerdict::Sat(model) => {
+                        let model = binders::display_model(&model);
                         self.emit(
                             "E-SMT-RefinementFailed",
                             format!(
@@ -9057,6 +9579,99 @@ impl Checker {
             };
             self.emit(code, err.to_string(), expr.span());
         }
+    }
+
+    /// T-Clause: the clause accepts everything the operation can be performed with.
+    fn check_clause_params(
+        &mut self,
+        op: &EffectOp,
+        clause: &HandlerOpClause,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+    ) {
+        // Comparing the two as functions covers modes, grades and secrecy as well as types.
+        let as_fn = |params: Vec<TypeExpr>| TypeExpr {
+            kind: TypeKind::Fn {
+                closure_mode: Mode::global_shared(),
+                params,
+                ret: Box::new(TypeExpr::unit()),
+                effects: Vec::new(),
+            },
+            ..TypeExpr::unit()
+        };
+        for (i, (cp, ep)) in clause.params.iter().zip(&op.params).enumerate() {
+            let given = clause_view(&ep.ty, op, clause);
+            let bound = |n: &str| {
+                env.contains_key(n) || clause.params[..i].iter().any(|p| p.name == n)
+            };
+            let (sub, sup) = (as_fn(vec![cp.ty.clone()]), as_fn(vec![given.clone()]));
+            for (code, reason) in self.subtype_errors(&sub, &sup, &bound, smt_facts) {
+                self.emit(
+                    code,
+                    format!(
+                        "handler clause `op {}` param `{}` has type `{}`, but the operation passes `{}` ({reason})",
+                        clause.name,
+                        cp.name,
+                        format_type_expr(&cp.ty),
+                        format_type_expr(&given),
+                    ),
+                    cp.span,
+                );
+            }
+        }
+    }
+
+    /// The rules for using a function with effect `IO`, named or held in a variable.
+    fn check_io_call(
+        &mut self,
+        callee: &str,
+        allowed_effects: &BTreeSet<String>,
+        ctx_universe: Universe,
+        span: Span,
+    ) {
+        if ctx_universe == Universe::Obs0 {
+            self.emit(
+                "E-Obs0-Isolation",
+                format!("effectful `! IO` function `{callee}` cannot be called in `Obs_0` context"),
+                span,
+            );
+        } else if ctx_universe == Universe::Prop0 {
+            self.emit(
+                "E-FireTriangle",
+                format!("effectful `! IO` function `{callee}` cannot be called in `Prop_0` context"),
+                span,
+            );
+        } else if !allowed_effects.contains("IO") {
+            self.emit(
+                "E-Effect-Undeclared",
+                format!("calling `{callee}` requires effect `! IO` in enclosing function signature"),
+                span,
+            );
+        }
+        if !self.multishot_outer_ids_stack.is_empty() {
+            self.emit(
+                "E-CFL-MultishotSideEffect",
+                format!("cannot call `! IO` function `{callee}` inside a `Multishot` handler body"),
+                span,
+            );
+        }
+    }
+
+    /// A stream combinator passes its callable values of `given` types.
+    fn check_callable_params(
+        &mut self,
+        callable: &TypeExpr,
+        given: Vec<TypeExpr>,
+        env: &BTreeMap<String, Binding>,
+        smt_facts: &SmtFactEnv,
+        span: Span,
+        context: &str,
+    ) {
+        let mut wanted = unwrap_refined(callable).clone();
+        if let TypeKind::Fn { params, .. } = &mut wanted.kind {
+            *params = given;
+        }
+        self.check_subtype(callable, &wanted, env, smt_facts, span, context);
     }
 
     fn check_stream_callable_effects(
@@ -10067,6 +10682,28 @@ fn is_int_family(ty: &TypeExpr) -> bool {
     )
 }
 
+/// Whether `ct_eq` can compare an `a` with a `b`. It converts nothing, so both must be stored the
+/// same way.
+fn ct_comparable(a: &TypeExpr, b: &TypeExpr) -> Result<(), String> {
+    let (a, b) = (unwrap_refined(a), unwrap_refined(b));
+    let integer = |t: &TypeExpr| matches!(t.kind, TypeKind::Int | TypeKind::Nat);
+    if let (Some(x), Some(y)) = (array_elem_type(a), array_elem_type(b)) {
+        return ct_comparable(&x, &y);
+    }
+    match (&a.kind, &b.kind) {
+        (TypeKind::Tuple(xs), TypeKind::Tuple(ys)) if xs.len() == ys.len() => {
+            xs.iter().zip(ys).try_for_each(|(x, y)| ct_comparable(x, y))
+        }
+        (TypeKind::Bool, TypeKind::Bool) | (TypeKind::String, TypeKind::String) => Ok(()),
+        _ if integer(a) && integer(b) || is_int_family(a) && a.kind == b.kind => Ok(()),
+        _ => Err(format!(
+            "cannot compare `{}` with `{}`; it compares integers of the same type, `Bool`, `String`, and arrays and tuples of them (for a struct, compare tuples of its fields)",
+            format_type_expr(a),
+            format_type_expr(b)
+        )),
+    }
+}
+
 fn is_float_ty(ty: &TypeExpr) -> bool {
     matches!(unwrap_refined(ty).kind, TypeKind::Float)
 }
@@ -10092,6 +10729,35 @@ fn merge_int_result_ty(lhs: Option<&TypeExpr>, rhs: Option<&TypeExpr>) -> TypeEx
     TypeExpr::int()
 }
 
+/// `ty` with every `secret` removed that `declassify_ct` can remove: not those a struct or enum
+/// declares for its own fields, nor those a function promises.
+fn declassified(ty: &TypeExpr) -> TypeExpr {
+    let all = |tys: &[TypeExpr]| tys.iter().map(declassified).collect();
+    let kind = match &ty.kind {
+        TypeKind::Tuple(elems) => TypeKind::Tuple(all(elems)),
+        TypeKind::Refined { var, base, pred } => TypeKind::Refined {
+            var: var.clone(),
+            base: Box::new(declassified(base)),
+            pred: pred.clone(),
+        },
+        TypeKind::Named { name, type_args, value_indices } => TypeKind::Named {
+            name: name.clone(),
+            type_args: all(type_args),
+            value_indices: value_indices.clone(),
+        },
+        kind => kind.clone(),
+    };
+    TypeExpr { is_secret: false, kind, ..ty.clone() }
+}
+
+fn public_bindings(env: &BTreeMap<String, Binding>) -> BTreeSet<u64> {
+    env.values().filter(|b| !b.is_secret).map(|b| b.id).collect()
+}
+
+fn parts_key<T>(parts: &[T]) -> usize {
+    parts.as_ptr() as usize
+}
+
 fn subst_type(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
     if subst.is_empty() {
         return ty.clone();
@@ -10106,9 +10772,11 @@ fn subst_type(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
                 && value_indices.is_empty()
                 && let Some(replacement) = subst.get(name)
             {
+                // `T` is the argument with its mode, unless the use of `T` states another.
+                let unstated = ty.mode == Mode::global_shared();
                 return TypeExpr {
                     grade: ty.grade,
-                    mode: ty.mode,
+                    mode: if unstated { replacement.mode } else { ty.mode },
                     is_secret: ty.is_secret || replacement.is_secret,
                     kind: replacement.kind.clone(),
                 };
@@ -10178,7 +10846,9 @@ fn array_elem_type(ty: &TypeExpr) -> Option<TypeExpr> {
     match &unwrap_refined(ty).kind {
         TypeKind::Named {
             name, type_args, ..
-        } if matches!(name.as_str(), "Array" | "Vec" | "Seq") => type_args.first().cloned(),
+        } if subtype::is_array(name) => {
+            type_args.first().map(|t| subtype::with_secrecy(t, subtype::hides(ty)))
+        }
         _ => None,
     }
 }
@@ -10251,6 +10921,87 @@ fn array_len_expr(ty: &TypeExpr) -> Option<&Expr> {
     }
 }
 
+/// Follows an array variable's name in the symbol for its length. `@` keeps programs from spelling
+/// it, as in [`opaque_symbol`].
+const LENGTH_SYMBOL: &str = ".len@";
+
+/// `Some` if `ty` is an array, whether or not its type says anything more.
+fn array_len_or_elem(ty: &TypeExpr) -> Option<()> {
+    matches!(
+        &unwrap_refined(ty).kind,
+        TypeKind::Named { name, .. } if matches!(name.as_str(), "Array" | "Vec" | "Seq")
+    )
+    .then_some(())
+}
+
+/// `v < hi`, or something stronger: the solver gives up on constants that do not fit in 64 bits.
+fn below(v: LinearExpr, hi: i128) -> ArithAtom {
+    ArithAtom::lt(v, LinearExpr::constant(hi.min(1 << 62)))
+}
+
+/// Whether every name in `expr` means something here: a variable in scope or a checker symbol.
+fn in_scope(expr: &Expr, bound: &dyn Fn(&str) -> bool) -> bool {
+    expr_free_var_names(expr).iter().all(|name| name.contains('@') || bound(name))
+}
+
+/// A type from `op`'s declaration, stated in terms of the clause's own parameter names.
+fn clause_view(ty: &TypeExpr, op: &EffectOp, clause: &HandlerOpClause) -> TypeExpr {
+    let names = op
+        .params
+        .iter()
+        .zip(&clause.params)
+        .map(|(o, c)| (o.name.clone(), Some(Expr::Var(c.name.clone(), c.span))))
+        .collect();
+    instantiate_type(ty, &names, TypePosition::Expected)
+}
+
+/// Type arguments for a value of a generic type. One that nothing determines is left open, and
+/// the list is empty when none is known.
+fn type_args(type_params: &[String], subst: &BTreeMap<String, TypeExpr>) -> Vec<TypeExpr> {
+    if !type_params.iter().any(|p| subst.contains_key(p)) {
+        return Vec::new();
+    }
+    let open = TypeExpr { kind: TypeKind::Infer, ..TypeExpr::unit() };
+    type_params.iter().map(|p| subst.get(p).unwrap_or(&open).clone()).collect()
+}
+
+/// Declared field types at the given type arguments, or `None` if some argument is missing.
+fn instantiate_fields(
+    type_params: &[String],
+    type_args: &[TypeExpr],
+    fields: &[TypeExpr],
+) -> Option<Vec<TypeExpr>> {
+    if type_params.len() != type_args.len() {
+        return None;
+    }
+    let subst = type_params.iter().cloned().zip(type_args.iter().cloned()).collect();
+    Some(fields.iter().map(|f| subst_type(f, &subst)).collect())
+}
+
+/// What an integer type says about its value `sym`. An upper bound is left out: arithmetic on
+/// fixed-width operands is typed at that width without a range proof, so it may not hold.
+fn type_facts(sym: &str, ty: &TypeExpr, out: &mut Vec<ArithAtom>) {
+    if is_non_negative_int_ty(ty) {
+        out.push(ArithAtom::ge(LinearExpr::var(sym), LinearExpr::constant(0)));
+    }
+    let mut cur = ty;
+    while let TypeKind::Refined { var, base, pred } = &cur.kind {
+        if !is_float_ty(base) {
+            extract_linear_conjuncts(&subst_expr_var(pred, var, sym), out);
+        }
+        cur = base;
+    }
+}
+
+fn describe_int_type(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeKind::Refined { var, base, pred } => {
+            format!("{{ {var}: {} | {pred} }}", describe_int_type(base))
+        }
+        _ => format_type_expr(ty),
+    }
+}
+
 fn array_type_with_len(elem: Option<TypeExpr>, len: Option<Expr>) -> TypeExpr {
     TypeExpr {
         grade: Grade::Omega,
@@ -10297,7 +11048,7 @@ fn call_site_args(names: &[String], args: &[Expr], facts: &SmtFactEnv) -> ParamA
 fn stable_args(names: &[String], args: &[Expr], env: &BTreeMap<String, Binding>) -> ParamArgs {
     let stable = |arg: &Expr| match arg {
         Expr::Int(..) => true,
-        Expr::Var(v, _) => env.get(v).is_some_and(|b| !b.mutable),
+        Expr::Var(v, _) => v.ends_with(LENGTH_SYMBOL) || env.get(v).is_some_and(|b| !b.mutable),
         _ => false,
     };
     names
@@ -10336,6 +11087,12 @@ fn hide_param_names(
         .map(|p| instantiate_type(p, &hidden, TypePosition::Expected))
         .collect();
     (params, instantiate_type(ret, &hidden, TypePosition::Result))
+}
+
+/// A field's type is read wherever the field is used, so it forgets any length it cannot resolve:
+/// `cap` in `struct S { buf: Array<Int, cap>, cap: Nat }` is not the reader's `cap`.
+fn close_type(ty: &TypeExpr) -> TypeExpr {
+    instantiate_type(ty, &ParamArgs::new(), TypePosition::Result)
 }
 
 /// Restates `ty` in the caller's scope: array lengths and refinement predicates that name a callee
@@ -10378,11 +11135,10 @@ fn instantiate_type(ty: &TypeExpr, args: &ParamArgs, pos: TypePosition) -> TypeE
         } => TypeKind::Named {
             name: name.clone(),
             type_args: type_args.iter().map(recur).collect(),
-            // Forgetting a length is always safe. A result must forget one it cannot resolve: an
-            // unbound `n` means "some length", not the caller's `n`.
+            // An unbound `n` means "some length", not the caller's `n`.
             value_indices: value_indices
                 .iter()
-                .filter(|e| pos == TypePosition::Expected || resolves(e, args))
+                .filter(|e| resolves(e, args))
                 .map(|e| instantiate_expr(e, args, pos))
                 .collect::<Option<Vec<_>>>()
                 .unwrap_or_default(),
@@ -10432,7 +11188,7 @@ fn instantiate_type(ty: &TypeExpr, args: &ParamArgs, pos: TypePosition) -> TypeE
     TypeExpr { kind, ..ty.clone() }
 }
 
-fn subst_expr_var(expr: &Expr, from: &str, to: &str) -> Expr {
+pub(crate) fn subst_expr_var(expr: &Expr, from: &str, to: &str) -> Expr {
     if from == to {
         return expr.clone();
     }
@@ -10563,7 +11319,7 @@ fn collect_expr_free_vars_with_spans(
     }
 }
 
-fn expr_free_var_names(expr: &Expr) -> BTreeSet<String> {
+pub(crate) fn expr_free_var_names(expr: &Expr) -> BTreeSet<String> {
     let mut vars = Vec::new();
     collect_expr_free_vars_with_spans(expr, &mut BTreeSet::new(), &mut vars);
     vars.into_iter().map(|(n, _)| n).collect()
@@ -10774,14 +11530,14 @@ fn collect_strict_linear_conjuncts(expr: &Expr, out: &mut Vec<ArithAtom>) -> Opt
     }
 }
 
-fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
+pub(super) fn collect_assigned_vars_block(block: &Block) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     collect_assigned_vars_block_inner(block, &mut out);
     out
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+pub(super) fn collect_assigned_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Unit(_)
         | Expr::Int(_, _)
@@ -11547,6 +12303,32 @@ fn extract_negated_linear_conjuncts(
     }
 }
 
+/// The `then` and `else` blocks of the `if` that ends `block`, if it ends in one.
+fn ending_branches(block: &Block) -> Option<(&Block, &Block)> {
+    match (&block.tail_expr, block.stmts.last()) {
+        (None, Some(Stmt::If { then_block, else_block: Some(else_block), .. })) => {
+            Some((then_block, else_block))
+        }
+        _ => None,
+    }
+}
+
+/// Whether every path through `block` ends in a value or a `return`.
+fn block_yields(block: &Block) -> bool {
+    block.tail_expr.is_some()
+        || block_always_returns(block)
+        || ending_branches(block).is_some_and(|(t, e)| block_yields(t) && block_yields(e))
+}
+
+fn collect_result_branches(block: &Block, out: &mut BTreeSet<usize>) {
+    if let Some((then_block, else_block)) = ending_branches(block) {
+        for branch in [then_block, else_block] {
+            out.insert(std::ptr::from_ref(branch).addr());
+            collect_result_branches(branch, out);
+        }
+    }
+}
+
 fn block_always_returns(block: &Block) -> bool {
     block.stmts.iter().any(|s| match s {
         Stmt::Return { .. } => true,
@@ -11759,6 +12541,20 @@ struct ExprInfo {
 }
 
 impl ExprInfo {
+    /// A value is secret if its type says so, and then its type does say so.
+    fn with_known_secrecy(mut self) -> Self {
+        if let Some(ty) = &mut self.ty {
+            self.is_secret |= subtype::hides(ty);
+            ty.is_secret = self.is_secret;
+        }
+        self
+    }
+
+    /// The type of this value as a component of another, where its mode is part of the type.
+    fn value_type(&self) -> Option<TypeExpr> {
+        self.ty.clone().map(|ty| TypeExpr { mode: self.mode, ..ty })
+    }
+
     fn pure_exec() -> Self {
         Self {
             ty: None,
@@ -12092,7 +12888,7 @@ fn merge_prop0(
     (kind, u, a.2 || b.2, a.3 || b.3)
 }
 
-fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
+pub(super) fn collect_free_vars(expr: &Expr, bound: &mut BTreeSet<String>, out: &mut BTreeSet<String>) {
     match expr {
         Expr::Var(name, _) => {
             if !bound.contains(name) {

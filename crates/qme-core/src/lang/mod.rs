@@ -5,6 +5,7 @@
 //! using first-class parsed `Prop_0` AST expressions (zero opaque strings for logic).
 
 pub mod ast;
+mod binders;
 pub mod checker;
 pub mod comptime;
 pub mod debug_zoom;
@@ -12,6 +13,8 @@ pub mod eval;
 mod exhaustive;
 pub mod lexer;
 pub mod parser;
+mod subtype;
+mod values;
 
 pub use ast::{
     BinOp, Block, EffectDecl, EnumDecl, EnumVariant, Expr, FnDecl, Item, MatchArm, Param, Pattern,

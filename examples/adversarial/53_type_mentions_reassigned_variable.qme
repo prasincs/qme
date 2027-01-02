@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 53 (issue #28): `i`'s type means the value `m` had when the type was written, 1.
+// Reading the later value would "prove" 1 >= 100.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let mut m: Int = 1;
+  let i: { v: Int | v >= m } = 1;
+  m = 100;
+  return need(i);
+}

@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 61 (issue #28): `app` calls `need` with 1.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn app(f: fn(Int) -> Int) -> Int {
+  return f(1);
+}
+
+fn main() -> Int {
+  return app(need);
+}

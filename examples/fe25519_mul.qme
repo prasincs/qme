@@ -79,7 +79,7 @@ fn fe25519_carry_pass(
   raw: unique Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
-  let mut h: unique Array<Int, k> = raw;
+  let mut h: unique Array<Int> = raw;
 
   for i in 0..k {
     let sc: (Int, Int) = carry_split(h[i], radix[i]);
@@ -110,11 +110,11 @@ fn fe25519_mul(
   b: local Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
-  let offsets: unique Array<Int, k> = radix_offsets(radix);
+  let offsets: unique Array<Int> = radix_offsets(radix);
   let mut acc: unique Array<Int, k> = Array::fill(k, 0);
 
   let limb_count: Int = region r {
-    let va: local Array<Int, k> = a.borrow(r);
+    let va: local Array<Int> = a.borrow(r);
     va.len()
   };
   obs { #probe(limb_count, offsets); }
@@ -150,7 +150,7 @@ fn fe25519_reduce_canonical(
   raw: unique Array<Int, k>,
 ) -> unique Array<Int, k> {
   let k: Nat = radix.len();
-  let mut h: unique Array<Int, k> = fe25519_carry_pass(radix, raw);
+  let mut h: unique Array<Int> = fe25519_carry_pass(radix, raw);
 
   // Test h >= 2^255 - 19 by propagating +19 through `carry_split` across all `k` limbs.
   let mut q: Int = 19;
@@ -216,19 +216,19 @@ fn demo_multiarch_fe25519() -> (Bool, Bool, Bool) {
   let r51: unique Array<Int, 5> = radix_x86_64_u64();
   let mut nine51: unique Array<Int, 5> = Array::fill(5, 0);
   nine51 = nine51.set_inplace(0, 9);
-  let inv51: unique Array<Int, 5> = fe25519_inv(r51, nine51);
+  let inv51: unique Array<Int> = fe25519_inv(r51, nine51);
   let ok51: Bool = is_one(r51, fe25519_mul(r51, nine51, inv51));
 
   let r2625: unique Array<Int, 10> = radix_avx2_wasm32();
   let mut nine2625: unique Array<Int, 10> = Array::fill(10, 0);
   nine2625 = nine2625.set_inplace(0, 9);
-  let inv2625: unique Array<Int, 10> = fe25519_inv(r2625, nine2625);
+  let inv2625: unique Array<Int> = fe25519_inv(r2625, nine2625);
   let ok2625: Bool = is_one(r2625, fe25519_mul(r2625, nine2625, inv2625));
 
   let r42: unique Array<Int, 6> = radix_6x42();
   let mut nine42: unique Array<Int, 6> = Array::fill(6, 0);
   nine42 = nine42.set_inplace(0, 9);
-  let inv42: unique Array<Int, 6> = fe25519_inv(r42, nine42);
+  let inv42: unique Array<Int> = fe25519_inv(r42, nine42);
   let ok42: Bool = is_one(r42, fe25519_mul(r42, nine42, inv42));
 
   return (ok51, ok2625, ok42);
@@ -338,7 +338,7 @@ fn fe25519_as_bytes(
   a: local Array<Int, k>,
 ) -> unique Array<Int, 32> {
   let k: Nat = radix.len();
-  let c: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(a));
+  let c: unique Array<Int> = fe25519_reduce_canonical(radix, Array::clone(a));
   let mut out: unique Array<Int, 32> = Array::fill(32, 0);
   let mut byte: Nat = 0;
   let mut used: Int = 0;
@@ -370,8 +370,8 @@ fn fe25519_ct_eq(
   b: local Array<Int, k>,
 ) -> Int {
   let k: Nat = radix.len();
-  let ca: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(a));
-  let cb: unique Array<Int, k> = fe25519_reduce_canonical(radix, Array::clone(b));
+  let ca: unique Array<Int> = fe25519_reduce_canonical(radix, Array::clone(a));
+  let cb: unique Array<Int> = fe25519_reduce_canonical(radix, Array::clone(b));
   let mut diff: Int = 0;
   for i in 0..k {
     diff = diff | (ca[i] ^ cb[i]);
@@ -465,7 +465,7 @@ fn fe25519_batch_invert(
   let mut vals: unique Array<Int, m> = inputs;
   let mut scratch: unique Array<Int, m> = Array::fill(m, 0);
   let zero: unique Array<Int, k> = Array::fill(k, 0);
-  let mut acc: unique Array<Int, k> = Array::fill(k, 0);
+  let mut acc: unique Array<Int> = Array::fill(k, 0);
   acc = acc.set_inplace(0, 1);
 
   for e in 0..n {
@@ -478,7 +478,7 @@ fn fe25519_batch_invert(
       }
     }
     let skip: Int = fe25519_ct_eq(radix, x, zero);
-    let prod: unique Array<Int, k> = fe25519_mul(radix, acc, x);
+    let prod: unique Array<Int> = fe25519_mul(radix, acc, x);
     acc = fe25519_select(radix, prod, acc, skip);
   }
 
@@ -495,9 +495,9 @@ fn fe25519_batch_invert(
       }
     }
     let skip: Int = fe25519_ct_eq(radix, x, zero);
-    let tmp: unique Array<Int, k> = fe25519_mul(radix, acc, x);
-    let inverted: unique Array<Int, k> = fe25519_mul(radix, acc, s);
-    let out: unique Array<Int, k> = fe25519_select(radix, inverted, x, skip);
+    let tmp: unique Array<Int> = fe25519_mul(radix, acc, x);
+    let inverted: unique Array<Int> = fe25519_mul(radix, acc, s);
+    let out: unique Array<Int> = fe25519_select(radix, inverted, x, skip);
     for j in 0..k {
       let back: Int = (n - 1 - step) * k + j;
       if 0 <= back && back < m {

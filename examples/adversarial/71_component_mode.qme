@@ -1,0 +1,14 @@
+// expect-error: E-Type-Mismatch
+// Adversarial 71 (issue #28): putting a shared array in a tuple does not make it `unique`.
+
+fn f(p: (Array<Int, 2>, Int)) -> unique Array<Int, 2> {
+  let q: (unique Array<Int, 2>, Int) = p;
+  let (a, n): (unique Array<Int, 2>, Int) = q;
+  return a.set_inplace(0, n);
+}
+
+fn main() -> Int {
+  let xs: Array<Int, 2> = [1, 2];
+  let ys: unique Array<Int, 2> = f((xs, 9));
+  return xs[0];
+}

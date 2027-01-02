@@ -82,7 +82,7 @@ All 37 runnable programs live in [`examples/`](examples/) and 39 must-fail sound
 # Perceus in-place Sieve of Eratosthenes compiled directly to native x86-64 ELF via Cranelift -> 8
 ./target/release/qme run examples/sieve_of_eratosthenes.qme --backend cranelift --entry demo_sieve_20
 
-# 4-layer colorless-async bounded FIFO channel (L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3, 51 SMT VCs) -> (true, true, true)
+# 4-layer colorless-async bounded FIFO channel (L0 <=[TS] L1 <=[LIVE] L2 <=[LIVE] L3, 44 SMT VCs) -> (true, true, true)
 ./target/release/qme check examples/async_channel_l3.qme
 ./target/release/qme run examples/async_channel_l3.qme --entry demo_async_channel_l3
 
@@ -341,7 +341,7 @@ flowchart TB
 - **OxCaml 3-Axis Lifetime-Free Modes:** Independently tracks past aliasing (`unique`/`aliased`), future multiplicity (`once`/`many`), and region escape (`local`/`global`), enabling static Perceus-style in-place mutation on `unique` handles without `'a` lifetime parameters or runtime reference counts.
 - **User-Defined Lexical Algebraic Effects (`1.24–1.29 ns/resume`):** Modal effects (`LinearOneShot`, `AbortiveOneShot`, `Multishot`) checked under Control-Flow Linearity ($F^\circ_{\text{eff}}$) — statically rejecting `once`/`unique` handles live across multishot resumptions and enforcing abort-only LIFO `defer` cleanup.
 - **Rust-Compatible Functional & Lazy Surface (`ADR-027`):** Pipe operator (`|>`), single-expression bodies (`fn f(x: Int) -> Int = expr;`), FBIP functional struct updates (`Point { ..p, x: 10 }`), zero-alloc `local` closures (`|x| expr`), explicit CBPV `lazy { ... }` / `force(...)`, and fused zero-allocation lazy streams (`0.995×` vs. hand-written Rust loop).
-- **Source-Level Constant-Time Checking (`secret`):** Statically rejects secret-dependent branches (`E-CT-SecretBranch`), secret-indexed memory loads (`E-CT-SecretIndex`), floating-point ops, and variable-time `/` or `%` (`E-CT-VarTimeOp`), requiring explicit `declassify_ct(...)` audit boundaries.
+- **Source-Level Constant-Time Checking (`secret`):** Statically rejects secret-dependent branches (`E-CT-SecretBranch`), secret-indexed memory loads (`E-CT-SecretIndex`), floating-point ops, variable-time `/` or `%`, and comparisons that may stop early (`str_eq`, or `==` on strings, arrays, tuples and structs; `E-CT-VarTimeOp`; use `ct_eq`), and passing, returning or storing a secret where `secret` is not declared (`E-CT-SecretFlow`), requiring explicit `declassify_ct(...)` audit boundaries.
 - **Proof-Carrying Tier-1 SMT (`qme-smt`):** Pure-Rust `oxiz 0.3.4` isolated behind a small, fail-closed Rust Farkas/LRAT proof-checker kernel. Unverified `Unsat` verdicts fail closed to `E-SMT-Unproved`.
 - **Grade-0 Observational Isolation (`obs`):** Universe ordering $\text{Exec} \sqsubseteq \text{Prop}_0 \sqsubset \text{Obs}_0$ guarantees `obs { #probe(...); }` blocks cannot influence execution or proofs and erase with provably **`0 B`** native `.text`, Cranelift `.o`, and `wasm32` overhead.
 
@@ -361,7 +361,7 @@ All measurements are taken in `--release` on real compiled `.qme` programs again
 | **Incremental Salsa (`1M` LOC)** | 500 modules × 2,000 LOC (`100,000` fns), 2-tier signature/body cutoff | **`16.2–18.5 ms`** · **`0` downstream** | Persistent in-memory `QmeSalsaDb` (`<= 250 ms`, `0` spurious reloads; warm no-op `0.169 ms`) |
 | **WebAssembly `std` (`wasm32`)** | `combined_6_workloads` (`--crate-type=bin -Oz -C lto=fat -C panic=abort`) | **`1.127×` gzip** · **`0 B` Grade-0** | `18,604 B` gz vs. `16,510 B` Rust `std`; `async_channel_l3` live L0+L1+L2 `27,500 B == 27,500 B` (identical SHA-256) |
 | **WebAssembly `#![no_std]` (`ADR-028`)** | `combined_6_workloads --no-std` (`--crate-type=cdylib` vs. identical-flag Rust `cdylib`) | **`20,567 B` raw · `8,171 B` gz** | **`1.93×` smaller** than Rust `std` `cdylib` (`15,759 B` gz), **`0.978×`** Rust `no_std` `cdylib` (`8,355 B` gz); `0 B` Grade-0 diff (`fe25519_mul` `7,210 B == 7,210 B`) |
-| **Semantic Zoom (`L0/L3`)** | `examples/async_channel_l3.qme` (`382` L0 LOC / `13` L3 LOC) | **`29.38×`** · **`LIVE`** | `>= 10.0×` compression, `100%` badge coverage (`TS -> LIVE`), `51` `qme-smt` discharges |
+| **Semantic Zoom (`L0/L3`)** | `examples/async_channel_l3.qme` (`382` L0 LOC / `13` L3 LOC) | **`29.38×`** · **`LIVE`** | `>= 10.0×` compression, `100%` badge coverage (`TS -> LIVE`), `44` `qme-smt` discharges |
 
 ---
 
@@ -386,7 +386,7 @@ flowchart TB
   subgraph CERT["Certified Verification Receipts & Anti-Laundering Invariants"]
     direction LR
     M1["29.38× Compression<br/>382 L0 / 13 L3 LOC (≥ 10×)<br/>4 distinct Lean 4 models · WET"]:::proved
-    M2["51 Tier-1 SMT Discharges<br/>Farkas/LRAT proof kernel<br/>bounds · Nat · ring math"]:::smt
+    M2["44 Tier-1 SMT Discharges<br/>Farkas/LRAT proof kernel<br/>bounds · Nat · ring math"]:::smt
     M3["25 Erased obs Probes<br/>0 B native & wasm32 diff<br/>27,962 B == 27,962 B SHA-256"]:::obs
     M4["Badge Lattice: TI ≺ TS ≺ LIVE<br/>Meet κ₁ ⊓ κ₂ · 100% coverage<br/>TI warning never laundered"]:::warn
   end

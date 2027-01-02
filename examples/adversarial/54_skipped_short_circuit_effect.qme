@@ -1,0 +1,12 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 54 (issue #28): `&&` skips its right side here, so `n` is still 1.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let mut n: Int = 1;
+  let c: Bool = n >= 100 && { n = 100; true };
+  return need(n);
+}

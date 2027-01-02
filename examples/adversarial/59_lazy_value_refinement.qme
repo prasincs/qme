@@ -1,0 +1,12 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 59 (issue #28): forcing `b` gives 1.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let a: many Lazy<Int> = lazy { 1 };
+  let b: many Lazy<{ v: Int | v >= 100 }> = a;
+  return need(force(b));
+}

@@ -454,7 +454,8 @@ fn comptime_folding_evaluates_pure_ts_calls_and_rejects_impure_or_unbounded() {
 
         fn compute_runtime(x: Int) -> Int {
           comptime let limbs: Int = limb_count(255, 51);
-          let weights: Array<Int, limb_count(255, 51)> = make_weights(limbs);
+          let weights: Array<Int, 3> = make_weights(limbs);
+          let spare: Array<Int, limb_count(255, 51)> = Array::fill(limb_count(255, 51), 0);
           return weights[0] + weights[1] + weights[2] + x;
         }
 
@@ -701,7 +702,7 @@ fn adversarial_ct_secret_files_and_anti_laundering_regressions() {
             .any(|d| d.code == "E-CT-SecretIndex")
     );
 
-    // Secret laundering attempt via unannotated `let` + helper fn MUST still fail unless `declassify_ct` is used
+    // Laundering a secret through a helper fn MUST fail at the call unless `declassify_ct` is used
     let launder_attempt = r#"
         fn identity(x: Int) -> Int {
           return x;
@@ -718,7 +719,7 @@ fn adversarial_ct_secret_files_and_anti_laundering_regressions() {
         check_source(launder_attempt)
             .diagnostics
             .iter()
-            .any(|d| d.code == "E-CT-SecretBranch")
+            .any(|d| d.code == "E-CT-SecretFlow")
     );
 
     // Explicit `declassify_ct` clears taint cleanly

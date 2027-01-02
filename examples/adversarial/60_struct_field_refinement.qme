@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 60 (issue #28): a field's type is checked at every depth.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+struct S { p: ({ v: Int | v >= 100 }, Int) }
+
+fn main() -> Int {
+  let q: (Int, Int) = (1, 2);
+  let s: S = S { p: q };
+  return need(s.p.0);
+}

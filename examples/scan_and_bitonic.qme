@@ -165,8 +165,8 @@ fn bitonic_sort(xs: unique Array<Int, n>) -> unique Array<Int, n> {
 }
 
 fn scans_agree(monoid: Monoid, xs: local Array<Int, 8>) -> Bool {
-  let s1: unique Array<Int, 8> = scan_sequential(monoid, xs);
-  let s2: unique Array<Int, 8> = scan_blelloch(monoid, Array::clone(xs));
+  let s1: unique Array<Int> = scan_sequential(monoid, xs);
+  let s2: unique Array<Int> = scan_blelloch(monoid, Array::clone(xs));
   let mut ok: Bool = true;
   for i in 0..8 {
     if s1[i] != s2[i] {
@@ -193,7 +193,7 @@ fn demo_scan_and_bitonic() -> (Bool, Bool) {
   let xor_ok: Bool = scans_agree(Monoid::Xor, xs);
   let scan_ok: Bool = sum_ok && max_ok && xor_ok;
 
-  let sorted: unique Array<Int, 8> = bitonic_sort(xs);
+  let sorted: unique Array<Int> = bitonic_sort(xs);
   let mut sort_ok: Bool = true;
   for i in 0..7 {
     if sorted[i] > sorted[i + 1] {

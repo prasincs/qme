@@ -1714,6 +1714,7 @@ fn is_builtin_fn(s: &str) -> bool {
     matches!(
         s,
         "declassify_ct"
+            | "ct_eq"
             | "print_int"
             | "print_str"
             | "print_float"
@@ -2481,6 +2482,7 @@ fn builtin_hover_doc(ident: &str) -> Option<&'static str> {
         "obs" => Some("**Grade-0 Observation (`Obs_0`)**: Strictly observational probe/diagram block (`#probe(...)`) erased to `()` before MIR."),
         "zoom" | "zoom_chain" => Some("**Verified Semantic Zoom (`L0 <= L1 <= L2 <= L3`)**: Machine-checked refinement edge/chain with explicit liveness badge (`TI < TS < LIVE`), Event-B witnesses, and Asymmetric Mode Collapse."),
         "declassify_ct" => Some("**Explicit Constant-Time Audit Boundary (`declassify_ct`)**: Clears the `secret` taint at an audited release point."),
+        "ct_eq" => Some("**Constant-Time Equality (`ct_eq(a, b)`)**: Compares integers, `Bool`, `String`, and arrays and tuples of them without stopping early. Lengths are public; the result is `secret` if either side is."),
         "TI" => Some("**Liveness Badge (`TI`)**: Termination-Insensitive refinement (`TI < TS < LIVE`)."),
         "TS" => Some("**Liveness Badge (`TS`)**: Termination-Sensitive refinement (`TI < TS < LIVE`)."),
         "LIVE" => Some("**Liveness Badge (`LIVE`)**: Full progress/liveness preservation (`TI < TS < LIVE`)."),
@@ -2579,6 +2581,7 @@ const COMPLETION_TYPES: &[(&str, &str)] = &[
 
 const COMPLETION_BUILTINS: &[(&str, &str)] = &[
     ("declassify_ct", "clear secret taint at explicit audit boundary"),
+    ("ct_eq", "constant-time equality of strings, arrays and tuples"),
     ("print_int", "print integer (IO)"),
     ("print_str", "print string (IO)"),
     ("print_float", "print float (IO)"),

@@ -215,7 +215,7 @@ fn demo_boxless_tree_layouts() -> (Bool, Bool) {
     xs = xs.set_inplace(i, i * 4 - 20);
   }
 
-  let eytz: unique Array<Int, 26> = build_eytzinger(xs);
+  let eytz: unique Array<Int> = build_eytzinger(xs);
   let b4: unique Array<Int, cap> = build_btree4(xs);
 
   let mut eq_eytz: Bool = true;

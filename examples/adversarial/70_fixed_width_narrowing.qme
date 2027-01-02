@@ -1,0 +1,11 @@
+// expect-error: E-Type-Mismatch
+// Adversarial 70 (issue #28): 300 does not fit in a `U8`.
+
+fn f(x: U8) -> Int {
+  return x;
+}
+
+fn main() -> Int {
+  let n: Nat = 300;
+  return f(n);
+}

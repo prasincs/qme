@@ -643,3 +643,142 @@ Status legend:
   - Confined to `checker.rs`; no syntax or codegen change.
 
 ---
+
+## ADR-040: A Variable Is Its Binder, Not Its Name
+- **Decision ID & Status:** `ADR-040` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Types, solver facts and the environment all refer to variables by name, so a second binder with the same name changed what existing types meant (issue #28, cause 1). `lang/binders.rs` now gives every local binder in a function a distinct name before checking, so equal names mean equal variables:
+  1. **Renaming.** A binder that reuses a name gets a suffix the lexer rejects. Diagnostics, recorded bindings and overflow keys show the source name. Evaluation and codegen still use the original AST.
+  2. **Solver symbols.** The symbol for a refined value (`__qme_ref_v`) carries the same mark, so no program can spell it.
+  3. **Field types are closed.** In `struct S { buf: Array<Int, cap>, cap: Nat }`, `cap` used to be captured by any local `cap` where the field was read. A struct or enum field now forgets a length it cannot resolve.
+  - Alternative considered: carry binding ids through `LinearExpr` and `SmtFactEnv`. Same guarantee, but every site that handles a name must be right, not just one pass.
+  - Tests: renaming every local leaves the checker's report unchanged on every example (`lang/binders.rs`); `crates/qme-core/tests/binder_identity.rs`; `examples/adversarial/49`–`51`.
+- **Assumptions / Backtrack Triggers:**
+  1. Stricter than before: rebinding a name no longer hides an unconsumed linear value.
+  2. `async_channel_l3.qme` reports 50 SMT discharges, not 51. The lost one proved an index against a local `cap` that had captured the field's length. Trigger to revisit: dependent field types (`ch.buf : Array<Int, ch.cap>`) would prove it properly.
+  3. Not addressed: argument evaluation order (`ADR-041`) and handler clause types (issue #28, cause 3).
+- **Backtrack / Migration Path:**
+  - One pass and one call site; no syntax, evaluation or codegen change.
+
+---
+
+## ADR-041: Types and Operands Mention Only Values
+- **Decision ID & Status:** `ADR-041` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The calculus lets types range over pure values, but the checker also let them mention a `let mut`, so an assignment changed what a type or an earlier operand meant (issue #28, cause 2). After `ADR-040`'s renaming, `lang/values.rs` names the value instead. The checker sees the left side as the right:
+  - `let i: { v: Int | v >= m } = 1` becomes `let m' = m; let i: { v: Int | v >= m' } = 1`
+  - `g(n, { n = 5; 1 })` becomes `{ let n' = n; g(n', { n = 5; 1 }) }`
+  1. **Operands** are named only when a later one may assign what they read, directly or through a call that runs a handler or closure. Evaluation order is kept.
+  2. **Signatures** mean the parameters as passed. A body that assigns a parameter its signature mentions gets a copy.
+  3. **Assignment starts a new version.** Facts about the old value are kept under a new name instead of deleted.
+  4. **Short circuits.** The right side of `&&` and `||` may not run, so what it assigns is unknown afterwards, and what it consumes does not count as consumed.
+  - Evaluation and codegen still use the original AST. Error messages show source text.
+  - Alternative considered: convert every function to A-normal form. Same guarantee, but it would rename operands in every program to fix the few that need it.
+  - Tests: `crates/qme-core/tests/value_restriction.rs` runs every accepted program from a small grammar and checks its contracts; `examples/adversarial/52`–`54`.
+- **Assumptions / Backtrack Triggers:**
+  1. Naming an operand binds it with `let`, so a linear operand before a conflicting one may be rejected. Trigger to revisit: a real program that needs it.
+  2. Not addressed: refinements inside tuple, function and handler clause types are not compared (issue #28, cause 3).
+- **Backtrack / Migration Path:**
+  - One pass, one solver operation and the `&&`/`||` case in `checker.rs`; no syntax, evaluation or codegen change.
+
+---
+
+## ADR-042: One Dependent Subtyping Judgment
+- **Decision ID & Status:** `ADR-042` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The spec had submoding but no subtyping, and the checker compared types with refinements erased and with effects, modes, grades and secrecy inside function types ignored. `Array<Int>` passed as `Array<{v >= 100}>`, `fn(Int) -> Int ! IO` as `fn(Int) -> Int`, and `Nat` as `U8` (issue #28, cause 3). Spec §5.4 now defines `A <: B`, and `lang/subtype.rs` implements it.
+  - The module is pure. It returns a mismatch or the queries left to prove, so it cannot read "unknown" as "yes". Equal types need no query.
+  - Every use of a value goes through it (`T-Sub`), as do branches (including those of a final `if`) and array elements (`T-Join`) and handler clauses (`T-Clause`). The old comparison remains for inference and operators.
+  - A function name used as a value used to have no type, so nothing about it was checked. It now has its declared type. A closure that performs `IO` says so in its type, and calling a function variable with `IO` needs `! IO`.
+  - Components carry their mode, so a shared array cannot become `unique` by passing through a tuple, array or `Box`. A type argument keeps its mode too, except that a generic function borrows arguments of type `T`.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | A length that names nothing in scope (`Array<T, cap>`) means "some length" | 210 uses in `examples/` keep working | It claims nothing, so a misspelled length is not reported. Indexing is still bounds-checked at run time |
+    | An array of unknown length is rejected where a length is expected | No false static length | 10 examples had such annotations. Most now say `Array<Int>`; one, `BitmapC`'s 4 words, was false |
+    | Proofs live in `proofs/CoreQME/Subtyping.lean`, outside the frozen challenge | Nothing frozen is re-frozen | The comparator does not pin the theorem statements yet |
+    | Unknown, timeout and non-linear queries reject | Sound | Some true programs need a simpler refinement |
+    | `I64` and `Int` are interchangeable | Matches the default 64-bit `Int` | With `--int-width i128`, `I64` is not range-checked |
+    | A clause's result annotation must equal the operation's | `resume` and `perform` agree | A tighter annotation is rejected |
+    | Inferred type arguments keep no refinement, as before | Simple inference | `apply(f, x)` with a refined parameter needs a non-generic wrapper |
+    | A comptime call in a length equals only the same call | Checking stays before folding | Write the number, or the same call on both sides |
+    | Differing refinements are dropped when a join has no expected type | No disjunctive types | Annotate the binding to keep one |
+  - Alternative considered: fix each hole in the old comparison. It had 20 call sites and no statement of what it should accept.
+  - Tests: `lang/subtype.rs` compares the judgment with inclusion of value sets; `crates/qme-core/tests/subtyping.rs`; `examples/adversarial/55`–`71`.
+- **Assumptions / Backtrack Triggers:**
+  1. Arrays are covariant because passing a `unique` array consumes it. Trigger to revisit: a mutable borrow that returns the array, which would need invariance.
+  2. Lengths should become real implicit parameters. Trigger: a program that needs `f(xs: Array<T, n>) -> Array<T, n>` to keep `n`.
+  3. Not addressed: arithmetic on fixed-width integers keeps the operand type without a range proof (`U8` `255 + 1` is a `U8` holding 256). Upper bounds of these types are therefore never used as facts about a value.
+  4. `async_channel_l3.qme` reports 44 SMT discharges, not 50. The other 6 proved indices against a length of `ch.buf` that nothing established. Dependent field types (`ADR-040`) would prove them.
+  5. Not addressed: `Lazy<T>` has no effect row, so forcing a thunk someone else built can perform `IO` its type does not mention.
+  6. S-Secret was enforced for components only. `ADR-043` covers whole values.
+- **Backtrack / Migration Path:**
+  - One module, its callers in `checker.rs`, and one additive spec section. No syntax, evaluation or codegen change; emitted Rust for every example is byte-identical.
+
+---
+
+## ADR-043: `secret` Is Part of the Type
+- **Decision ID & Status:** `ADR-043` — **Accepted (Reversible)**
+- **Context & Tradeoff:** Secrecy was taint on variables inside one function (`ADR-018`), separate from types. A `secret Int` could be passed to an `Int` parameter and branched on there, and reading a field, element or payload declared `secret` gave a public value (issue #33). Now a value is secret exactly when its type says so, and S-Secret (spec §5.4) applies to whole values: a secret goes only where `secret` is declared. Otherwise the checker reports `E-CT-SecretFlow`.
+  - It is checked where `T-Sub` is, so it covers arguments, results, fields, closures, effect operations, handler clauses, `resume` and `extern fn`. Builtins that show an argument through output, a length or a loop count take it as public.
+  - A call's result is as secret as the function declares, not as secret as its arguments, because the function's own check enforces that. `declassify_ct` is still the only way out.
+  - The length of an array is public, so `secret Array<A>` and `Array<secret A>` are the same type.
+  - Calling a name that is both a local variable and a function is an error (`E-Scope-Ambiguous`). It was checked against the function, but the local closure ran, so a secret could reach a closure with a public parameter.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Parameters are marked `secret`; functions are not polymorphic in secrecy | No new syntax, and the signature shows who handles secrets | A helper used on public data too has a `secret` result, which needs `declassify_ct` |
+    | `T` may stand for a `secret` type | `id(key)` and generic containers work | matching a `T` against a literal counts as a branch on a secret, and `==` on a `T` is rejected (`ADR-044`) |
+    | Locals need no annotation | `let x: Int = key;` is still accepted, and `x` is secret | The annotation does not show it |
+    | A variable that becomes secret inside a loop must be declared `secret` | One pass over the body is enough | `let mut acc = 0` needs `let mut acc: secret Int = 0` |
+  - Alternative considered: secrecy-polymorphic functions. They can be added later without rejecting anything accepted now.
+  - Tests: `crates/qme-core/tests/secrecy.rs` crosses every route to a local with every use that leaks it; `examples/adversarial/72`–`74`.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to revisit: helpers duplicated for public and secret data. Add secrecy polymorphism.
+  2. Not addressed: `&&` and `||` skip their right side depending on a secret left side (issue #37).
+  3. Not mechanized. `subtyping_sound` does not cover secrecy, and non-interference is tested, not proved.
+- **Backtrack / Migration Path:**
+  - Checker only. No syntax, evaluation or codegen change.
+
+---
+
+## ADR-044: Comparing Secrets Without Stopping Early
+- **Decision ID & Status:** `ADR-044` — **Accepted (Reversible)**
+- **Context & Tradeoff:** `str_eq`, and `==` on strings, tuples, arrays and structs, compile to Rust comparisons that stop at the first difference. Their running time shows how much of a guess matches a `secret` (issue #38). They now report `E-CT-VarTimeOp` if either side holds a secret. `==` on integers and `Bool` is one machine operation, and stays allowed.
+  - The new builtin `ct_eq(a, b)` reads every element, combines the differences with `|`, and tests the result once. The result is `secret` if either side is.
+  - In Rust the combined difference goes through `core::hint::black_box`. The optimizer must produce its exact value, so it cannot stop early. The Cranelift backend branches only on lengths. The evaluator makes no timing promise.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Lengths are public, for strings too | Same contract as Go's `subtle.ConstantTimeCompare` | A secret whose length matters must be padded or hashed first |
+    | `==` on a type parameter `T` is rejected | `T` may stand for `secret String` | Generic code cannot compare two `T`s |
+    | Both sides must have the same type (`Int` and `Nat` count as one) | No conversion can drop bits | `ct_eq(byte, 7)` is rejected; `byte == 7` is allowed |
+    | No structs, enums or floats | No generated code per type; enums have no comparison without a branch | For a struct, compare tuples of its fields |
+  - Tests: `crates/qme-harness/tests/ct_eq.rs` compares the backends on every single change to short arrays and strings; `crates/qme-core/tests/secrecy.rs`; `examples/adversarial/76`–`77`.
+- **Assumptions / Backtrack Triggers:**
+  1. `black_box` is documented as best effort. Like the rest of `secret`, this is a source-level guarantee, not one about machine code.
+  2. Trigger to revisit: a measured timing difference, or a need for `ct_eq` on structs.
+- **Backtrack / Migration Path:**
+  - One builtin and two checks. Programs that compare secrets switch to `ct_eq`.
+
+---
+
+## ADR-045: Operations on Integers of Two Types Are Exact
+- **Decision ID & Status:** `ADR-045` — **Accepted (Reversible)**
+- **Context & Tradeoff:** The checker reasons about integers as mathematical values. Both native backends cast an `Int` down to the fixed width of the other operand, so `256 < b` was true for a `U8` `b` of 7, and a value could break a bound the solver had proved (issue #40). A mixed operation is now computed in a type that holds every value of both operands: `Int` if it does, otherwise 128 bits.
+  - Comparisons are exact. Arithmetic still has the fixed-width type (S-Num), and traps only if the exact result does not fit it. `a - b` with a `Nat` of 300 and a `U8` of 200 is 100; it does not trap because 300 is not a `U8`.
+  - A shift has the type of its left operand. The checker used to give `nat << byte` the type `U8`, which let 526 pass for a `U8`. Such a result now needs a proof that it fits.
+  - A literal takes the type of the other operand only if it is a value of that type, so `byte == 7` still compiles to one narrow comparison.
+  - **Trade-offs taken:**
+
+    | Choice | Gain | Cost |
+    |---|---|---|
+    | Widen instead of trapping when an operand does not fit | Agrees with the evaluator and the solver | `Int` with `U64` or `Usize` needs 128-bit operations |
+    | Keep the fixed-width result type | Only shifts change their type | The evaluator gives the exact result where compiled code traps, until issue #34 is settled |
+  - Tests: `crates/qme-harness/tests/mixed_width.rs` compares all three backends with exact arithmetic around the limits of every width, in both orders and at both `--int-width`s.
+- **Assumptions / Backtrack Triggers:**
+  1. Trigger to revisit: issue #34. If a mixed sum becomes an `Int`, the final check goes away.
+- **Backtrack / Migration Path:**
+  - Code generation only. The Rust emitted for the 32 non-adversarial examples that build is unchanged.
+
+---

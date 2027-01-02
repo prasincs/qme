@@ -94,7 +94,7 @@ fn channel_l0_next_slot(idx: Nat, cap: Nat) -> Nat {
 
 fn channel_l0_new(cap: Nat) -> unique ChannelL0 {
   let safe_cap: Nat = channel_l0_normalize_cap(cap);
-  let buf: unique Array<Int, cap> = Array::fill(safe_cap, 0);
+  let buf: unique Array<Int, safe_cap> = Array::fill(safe_cap, 0);
   let init_count: Nat = 0;
   if safe_cap > 0 {
     proof {
@@ -176,7 +176,7 @@ fn channel_l0_send(ch: unique ChannelL0, v: Int) -> (unique ChannelL0, SendResul
   let recv_waiters: Nat = ch.recv_waiters;
   let total_sent: Nat = ch.total_sent;
   let total_recvd: Nat = ch.total_recvd;
-  let mut buf: unique Array<Int, cap> = ch.buf;
+  let mut buf: unique Array<Int> = ch.buf;
 
   if closed {
     obs { #probe(count, cap, v); }
@@ -262,12 +262,12 @@ fn channel_l0_recv(ch: unique ChannelL0) -> (unique ChannelL0, RecvResult) {
   let recv_waiters: Nat = ch.recv_waiters;
   let total_sent: Nat = ch.total_sent;
   let total_recvd: Nat = ch.total_recvd;
-  let mut buf: unique Array<Int, cap> = ch.buf;
+  let mut buf: unique Array<Int> = ch.buf;
 
   if count > 0 && cap > 0 {
     let slot: { i: Nat | i < cap } = head % cap;
     let val: Int = region r {
-      let view: local Array<Int, cap> = buf.borrow(r);
+      let view: local Array<Int> = buf.borrow(r);
       view.get(slot)
     };
     buf[slot] = 0;
@@ -346,7 +346,7 @@ fn channel_l0_close_tx(ch: unique ChannelL0) -> unique ChannelL0 {
   let send_waiters: Nat = ch.send_waiters;
   let total_sent: Nat = ch.total_sent;
   let total_recvd: Nat = ch.total_recvd;
-  let buf: unique Array<Int, cap> = ch.buf;
+  let buf: unique Array<Int> = ch.buf;
 
   if count <= cap {
     proof {
@@ -375,16 +375,16 @@ fn channel_l0_close_rx(ch: unique ChannelL0) -> (unique ChannelL0, unique Array<
   let cap: Nat = ch.cap;
   let total_sent: Nat = ch.total_sent;
   let total_recvd: Nat = ch.total_recvd;
-  let mut buf: unique Array<Int, cap> = ch.buf;
+  let mut buf: unique Array<Int> = ch.buf;
   let safe_cap: Nat = channel_l0_normalize_cap(cap);
-  let mut drained: unique Array<Int, cap> = Array::fill(safe_cap, 0);
+  let mut drained: unique Array<Int, safe_cap> = Array::fill(safe_cap, 0);
 
   let mut drained_count: Nat = 0;
   if cap > 0 && count <= cap {
     for i in 0..count {
       let slot: { k: Nat | k < cap } = (head + i) % cap;
       let item: Int = region r {
-        let view: local Array<Int, cap> = buf.borrow(r);
+        let view: local Array<Int> = buf.borrow(r);
         view.get(slot)
       };
       drained[i] = item;
@@ -706,7 +706,7 @@ fn channel_l0_test_close_semantics(cap: Nat) -> Bool {
     ok = false;
   }
 
-  let (ch9, drained, dlen): (unique ChannelL0, unique Array<Int, cap>, Nat) = channel_l0_close_rx(ch);
+  let (ch9, drained, dlen): (unique ChannelL0, unique Array<Int>, Nat) = channel_l0_close_rx(ch);
   let st_final: ChannelStats = channel_l0_stats(ch9);
   let drain_ok: Bool = dlen == 3
     && drained[0] == 303

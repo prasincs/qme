@@ -551,19 +551,19 @@ fn upstream_native_driver() -> (Array<Int, 32>, Array<Int, 32>, Array<Int, 32>, 
     4, 254, 223, 152, 167, 250, 10, 104, 132, 146, 189, 89, 8, 7, 167, 3,
     158, 209, 246, 242, 225, 217, 226, 164, 164, 81, 71, 54, 243, 195, 169, 23
   ];
-  let a: unique Array<Int, 5> = fe25519_from_bytes(r, bytes);
+  let a: unique Array<Int> = fe25519_from_bytes(r, bytes);
   let mut pair: unique Array<Int, 10> = Array::fill(10, 0);
-  let sq2: unique Array<Int, 5> = fe25519_sq2(r, a);
+  let sq2: unique Array<Int> = fe25519_sq2(r, a);
   for j in 0..5 {
     pair = pair.set_inplace(j, a[j]);
   }
-  let inv: unique Array<Int, 10> = fe25519_batch_invert(r, pair, 2);
+  let inv: unique Array<Int> = fe25519_batch_invert(r, pair, 2);
   let mut first: unique Array<Int, 5> = Array::fill(5, 0);
   for j in 0..5 {
     first = first.set_inplace(j, inv[j]);
   }
-  let res: (Int, unique Array<Int, 5>) = fe25519_sqrt_ratio_i(r, a, sq2);
-  let negated: unique Array<Int, 5> = fe25519_conditional_negate(r, a, 1);
+  let res: (Int, unique Array<Int>) = fe25519_sqrt_ratio_i(r, a, sq2);
+  let negated: unique Array<Int> = fe25519_conditional_negate(r, a, 1);
   return (
     fe25519_as_bytes(r, first),
     fe25519_as_bytes(r, res.1),

@@ -324,7 +324,7 @@ fn roaring_bitmap_incremental_infotree_and_latency() {
     let mut db = QmeSalsaDb::new();
     db.set_module_source(module, src.clone());
     let r1 = db.check_module(module).expect("roaring check");
-    assert!(r1.is_ok());
+    assert!(r1.is_ok(), "{:?}", r1.diagnostics);
     assert_eq!(r1.functions.len(), baseline.functions.len());
     assert_eq!(r1.verified_edges.len(), baseline.verified_edges.len());
 

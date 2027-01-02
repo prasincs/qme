@@ -1,0 +1,14 @@
+// expect-error: E-SMT-RefinementFailed
+// Adversarial 58 (issue #28): `Box<Int>` is not a box of large integers.
+
+fn need(x: { v: Int | v >= 100 }) -> Int {
+  return x;
+}
+
+enum Box<T> { Of(T) }
+
+fn main() -> Int {
+  let a: Box<Int> = Box::Of(1);
+  let b: Box<{ v: Int | v >= 100 }> = a;
+  return match b { Box::Of(x) => need(x) };
+}

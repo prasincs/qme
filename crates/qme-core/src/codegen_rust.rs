@@ -454,6 +454,81 @@ fn count_grade0_in_expr(expr: &Expr) -> usize {
 // Lowered Type System & Metadata
 // ============================================================================
 
+/// `__qme_ct_eq` reads every element, so its running time depends on lengths and not on contents.
+/// `black_box` must receive the exact combined difference, so the optimizer cannot stop early.
+const CT_EQ_RUNTIME: &str = r#"
+trait __QmeCtDiff {
+    /// Zero exactly when the two values are equal.
+    fn __qme_ct_diff(&self, other: &Self) -> u64;
+}
+
+macro_rules! __qme_ct_diff_scalar {
+    ($($t:ty),*) => {$(impl __QmeCtDiff for $t {
+        #[inline(always)]
+        fn __qme_ct_diff(&self, other: &Self) -> u64 {
+            let d = (*self as u128) ^ (*other as u128);
+            (d as u64) | ((d >> 64) as u64)
+        }
+    })*};
+}
+__qme_ct_diff_scalar!(bool, u8, u32, u64, usize, i64, i128);
+
+impl<T: __QmeCtDiff> __QmeCtDiff for [T] {
+    #[inline]
+    fn __qme_ct_diff(&self, other: &Self) -> u64 {
+        if self.len() != other.len() {
+            return 1;
+        }
+        self.iter().zip(other).fold(0, |d, (a, b)| d | a.__qme_ct_diff(b))
+    }
+}
+
+impl<T: __QmeCtDiff> __QmeCtDiff for Vec<T> {
+    #[inline]
+    fn __qme_ct_diff(&self, other: &Self) -> u64 {
+        self[..].__qme_ct_diff(&other[..])
+    }
+}
+
+impl __QmeCtDiff for str {
+    #[inline]
+    fn __qme_ct_diff(&self, other: &Self) -> u64 {
+        self.as_bytes().__qme_ct_diff(other.as_bytes())
+    }
+}
+
+impl __QmeCtDiff for String {
+    #[inline]
+    fn __qme_ct_diff(&self, other: &Self) -> u64 {
+        self[..].__qme_ct_diff(&other[..])
+    }
+}
+
+macro_rules! __qme_ct_diff_tuple {
+    ($($t:ident $i:tt),+) => {
+        impl<$($t: __QmeCtDiff),+> __QmeCtDiff for ($($t,)+) {
+            #[inline]
+            fn __qme_ct_diff(&self, other: &Self) -> u64 {
+                0 $(| self.$i.__qme_ct_diff(&other.$i))+
+            }
+        }
+    };
+}
+__qme_ct_diff_tuple!(A 0);
+__qme_ct_diff_tuple!(A 0, B 1);
+__qme_ct_diff_tuple!(A 0, B 1, C 2);
+__qme_ct_diff_tuple!(A 0, B 1, C 2, D 3);
+__qme_ct_diff_tuple!(A 0, B 1, C 2, D 3, E 4);
+__qme_ct_diff_tuple!(A 0, B 1, C 2, D 3, E 4, F 5);
+__qme_ct_diff_tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+__qme_ct_diff_tuple!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+#[inline(never)]
+fn __qme_ct_eq<T: __QmeCtDiff + ?Sized>(a: &T, b: &T) -> bool {
+    core::hint::black_box(a.__qme_ct_diff(b)) == 0
+}
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LoweredTy {
     Unit,
@@ -1552,6 +1627,9 @@ impl<'a> RustEmitter<'a> {
             }
         }
 
+        if out.contains("__qme_ct_eq(") {
+            out.push_str(CT_EQ_RUNTIME);
+        }
         Ok(out)
     }
 
@@ -4008,6 +4086,87 @@ impl<'a> RustEmitter<'a> {
         }
     }
 
+    fn literal_fits(&self, expr: &Expr, ty: &LoweredTy) -> bool {
+        matches!(expr, Expr::Int(n, _) if lowered_int_range(ty, self.opts.int_width)
+            .is_some_and(|(lo, hi, _)| (lo..=hi).contains(n)))
+    }
+
+    /// An operation on integers of two types. It is computed in a type that holds every value of
+    /// both, so no operand loses bits. Arithmetic then traps if its result does not fit.
+    fn emit_mixed_int_op(
+        &self,
+        op: BinOp,
+        l: &str,
+        l_ty: &LoweredTy,
+        r: &str,
+        r_ty: &LoweredTy,
+    ) -> String {
+        let it = self.int_ty();
+        let range = |t: &LoweredTy| lowered_int_range(t, self.opts.int_width);
+        let holds_both = |t: &&LoweredTy| match (range(t), range(l_ty), range(r_ty)) {
+            (Some(t), Some(l), Some(r)) => t.0 <= l.0.min(r.0) && t.1 >= l.1.max(r.1),
+            _ => false,
+        };
+        let wide = [&LoweredTy::Int, l_ty, r_ty]
+            .into_iter()
+            .find(holds_both)
+            .map_or_else(|| "i128".to_string(), |t| t.to_owned_rust(it));
+        let (l, r) = (format!("(({l}) as {wide})"), format!("(({r}) as {wide})"));
+        let trap = self.trap();
+        let exact = match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                return format!("({l} {op} {r})");
+            }
+            BinOp::Add if trap => format!("__qme_add({l}, {r})"),
+            BinOp::Sub if trap => format!("__qme_sub({l}, {r})"),
+            BinOp::Mul if trap => format!("__qme_mul({l}, {r})"),
+            _ => format!("({l} {op} {r})"),
+        };
+        let result = if l_ty.is_fixed_int() { l_ty } else { r_ty }.to_owned_rust(it);
+        if trap {
+            format!("(match <{result}>::try_from({exact}) {{ Ok(v) => v, Err(_) => __qme_overflow() }})")
+        } else {
+            format!("({exact} as {result})")
+        }
+    }
+
+    /// `ct_eq(a, b)`. Integers and `Bool` need no helper: the processor compares them in one step.
+    fn emit_ct_eq(
+        &self,
+        a: &Expr,
+        b: &Expr,
+        env: &BTreeMap<String, VarInfo>,
+        live_after: &LiveSet,
+        tmp_counter: &mut usize,
+    ) -> Result<String, String> {
+        let ty = self.infer_expr_ty(a, env);
+        if ty.is_any_int() || ty == LoweredTy::Bool {
+            let eq = Expr::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(a.clone()),
+                rhs: Box::new(b.clone()),
+                span: a.span(),
+            };
+            return self.emit_expr(&eq, env, live_after, tmp_counter);
+        }
+        let mut live_after_a = live_after.clone();
+        add_expr_reads(b, &mut live_after_a);
+        let mut operand = |expr: &Expr, live: &LiveSet| {
+            let borrowed =
+                matches!(expr, Expr::Var(v, _) if env.get(v).is_some_and(|i| i.is_borrowed));
+            let s = self.emit_expr(expr, env, live, tmp_counter)?;
+            Ok::<_, String>(match ty {
+                LoweredTy::Str => format!("&*({s})"),
+                LoweredTy::Array(_) => format!("&({s})[..]"),
+                _ if borrowed => s,
+                _ => format!("&({s})"),
+            })
+        };
+        let a = operand(a, &live_after_a)?;
+        let b = operand(b, live_after)?;
+        Ok(format!("__qme_ct_eq({a}, {b})"))
+    }
+
     fn emit_expr_owned(
         &self,
         expr: &Expr,
@@ -4149,14 +4308,18 @@ impl<'a> RustEmitter<'a> {
                 let r_ty = self.infer_expr_ty(rhs, env);
                 let mut l = self.emit_expr(lhs, env, &live_after_lhs, tmp_counter)?;
                 let mut r = self.emit_expr(rhs, env, live_after, tmp_counter)?;
-                if !matches!(
-                    op,
-                    BinOp::And | BinOp::Or | BinOp::Implies | BinOp::Shl | BinOp::Shr
-                ) {
-                    if l_ty.is_fixed_int() && r_ty == LoweredTy::Int {
+                // The amount of a shift keeps its own type.
+                if l_ty != r_ty
+                    && l_ty.is_any_int()
+                    && r_ty.is_any_int()
+                    && !matches!(op, BinOp::Shl | BinOp::Shr)
+                {
+                    if self.literal_fits(rhs, &l_ty) {
                         r = self.coerce_int_str(r, &r_ty, &l_ty);
-                    } else if r_ty.is_fixed_int() && l_ty == LoweredTy::Int {
+                    } else if self.literal_fits(lhs, &r_ty) {
                         l = self.coerce_int_str(l, &l_ty, &r_ty);
+                    } else {
+                        return Ok(self.emit_mixed_int_op(*op, &l, &l_ty, &r, &r_ty));
                     }
                 }
                 // Refinement-guided strength reduction: for proven non-negative `Nat` / loop-index
@@ -5475,6 +5638,9 @@ impl<'a> RustEmitter<'a> {
             let a = self.emit_expr(&args[0], env, &live_after_a, tmp_counter)?;
             let b = self.emit_expr(&args[1], env, live_after, tmp_counter)?;
             return Ok(format!("format!(\"{{}}{{}}\", {a}, {b})"));
+        }
+        if callee == "ct_eq" && args.len() == 2 {
+            return self.emit_ct_eq(&args[0], &args[1], env, live_after, tmp_counter);
         }
         if callee == "str_eq" && args.len() == 2 {
             // Zero-allocation fast path: `str_eq(str_slice(s, lo, hi), "lit")`
@@ -7155,7 +7321,7 @@ impl<'a> RustEmitter<'a> {
                         LoweredTy::Float
                     } else if lt.is_fixed_int() {
                         lt
-                    } else if rt.is_fixed_int() {
+                    } else if rt.is_fixed_int() && !matches!(op, BinOp::Shl | BinOp::Shr) {
                         rt
                     } else {
                         LoweredTy::Int
@@ -7175,7 +7341,7 @@ impl<'a> RustEmitter<'a> {
                 if matches!(callee.as_str(), "read_file" | "str_slice" | "str_concat") {
                     return LoweredTy::Str;
                 }
-                if matches!(callee.as_str(), "write_file" | "str_eq") {
+                if matches!(callee.as_str(), "write_file" | "str_eq" | "ct_eq") {
                     return LoweredTy::Bool;
                 }
                 if callee == "vec_new" {
@@ -9360,6 +9526,7 @@ fn expr_needs_owned(
                         | "str_slice"
                         | "str_concat"
                         | "str_eq"
+                        | "ct_eq"
                         | "vec_new"
                         | "vec_len"
                         | "vec_get"

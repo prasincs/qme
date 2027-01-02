@@ -737,7 +737,7 @@ impl<'a> FnLowerer<'a> {
                             MirType::Float
                         } else if l_ty.is_fixed_int() {
                             l_ty
-                        } else if r_ty.is_fixed_int() {
+                        } else if r_ty.is_fixed_int() && !matches!(op, BinOp::Shl | BinOp::Shr) {
                             r_ty
                         } else {
                             l_ty
@@ -1247,7 +1247,7 @@ impl<'a> FnLowerer<'a> {
             "sqrt_f64" | "int_to_float" => MirType::Float,
             "float_to_int" => MirType::Int(self.int_width),
             "read_file" | "str_slice" | "str_concat" => MirType::String,
-            "write_file" | "str_eq" => MirType::Bool,
+            "write_file" | "str_eq" | "ct_eq" => MirType::Bool,
             "str_len" | "str_byte_at" => MirType::Int(self.int_width),
             "vec_len" => MirType::Nat,
             "print_str" | "print_int" | "print_float" | "print_bool" => MirType::Unit,

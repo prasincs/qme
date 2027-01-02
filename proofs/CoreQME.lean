@@ -4,6 +4,7 @@ import CoreQME.Effects
 import CoreQME.CBPV
 import CoreQME.Zoom
 import CoreQME.Metatheory
+import CoreQME.Subtyping
 import SemanticZoom.ChannelL0L3
 import SemanticZoom.FairLiveness
 import SemanticZoom.QttSplitting
@@ -20,6 +21,7 @@ Aggregates all M1 & M3 mechanized Core-QME calculus and Semantic Zoom soundness 
   Asymmetric Mode Collapse, context-local handler exclusion, behavioral transitivity & WET
 - `CoreQME.Metatheory`: De Bruijn CBPV small-step semantics, Progress, Preservation, Type Safety,
   and bidirectional `Obs_0` Erasure Equivalence
+- `CoreQME.Subtyping`: Dependent subtyping `Γ; Φ ⊢ A <: B` is sound, reflexive and transitive (`ADR-042`)
 - `SemanticZoom.ChannelL0L3`: Concrete ring-buffer `L0` to functional `Seq` `L3` refinement & exact FIFO drain
 - `SemanticZoom.FairLiveness`: Cooperative 2-fiber fair-scheduler `LIVE` progress & 4-layer `L0..L3` WET chain
 - `SemanticZoom.QttSplitting`: Genuine QTT context-splitting weakening, scaled substitution, & linearity bounds

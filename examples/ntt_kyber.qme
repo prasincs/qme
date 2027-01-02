@@ -315,8 +315,8 @@ fn poly_mul_ntt(
   // Select comptime parameters for chosen modular reduction strategy
   let red: Reduction = reduction_for(q, red_mode);
 
-  let fa: unique Array<Int, n> = ntt_forward(a, q, psi, log_n, red);
-  let fb: unique Array<Int, n> = ntt_forward(b, q, psi, log_n, red);
+  let fa: unique Array<Int> = ntt_forward(a, q, psi, log_n, red);
+  let fb: unique Array<Int> = ntt_forward(b, q, psi, log_n, red);
   let mut fc: unique Array<Int, n> = Array::fill(n, 0);
   for i in 0..n {
     fc = fc.set_inplace(i, mod_mul_poly(fa[i], fb[i], q, red));
@@ -480,9 +480,9 @@ fn demo_ntt_reduction_polymorphic() -> (Bool, Bool) {
     b = b.set_inplace(i, (i * 521 + 7) % q);
   }
 
-  let c_exact: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 0);
-  let c_barrett: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 1);
-  let c_mont: unique Array<Int, 8> = poly_mul_ntt(a, b, q, psi, 3, 2);
+  let c_exact: unique Array<Int> = poly_mul_ntt(a, b, q, psi, 3, 0);
+  let c_barrett: unique Array<Int> = poly_mul_ntt(a, b, q, psi, 3, 1);
+  let c_mont: unique Array<Int> = poly_mul_ntt(a, b, q, psi, 3, 2);
 
   let mut eq_barrett: Bool = true;
   let mut eq_mont: Bool = true;

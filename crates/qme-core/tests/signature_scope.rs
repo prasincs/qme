@@ -133,7 +133,7 @@ fn effect_operations_follow_the_same_rule() {
              fn main() -> Int {{
                let lo: Int = 0;
                return provide a : Cap<Ask> with {{
-                 op ask(x: Int, y: Int) -> Int {{ return {resumed}; }}
+                 op ask(x: Int, y: Int) -> {{ r: Int | r >= x }} {{ return {resumed}; }}
                }} in {{ return perform a.ask(5, {arg}); }};
              }}"
         )
